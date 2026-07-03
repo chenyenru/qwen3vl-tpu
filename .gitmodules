@@ -1,0 +1,16 @@
+[submodule "vendor/tpu-inference"]
+	path = vendor/tpu-inference
+	url = git@github.com:CLRT19/tpu-inference.git
+	branch = qwen3-inference
+[submodule "vendor/vllm"]
+	path = vendor/vllm
+	url = git@github.com:chenyenru/vllm.git
+	branch = tpu-local-requirements
+[submodule "vendor/tpu-vero-eval"]
+	path = vendor/tpu-vero-eval
+	url = git@github.com:chenyenru/tpu-vero-eval.git
+	branch = main
+[submodule "vendor/tunix"]
+	path = vendor/tunix
+	url = git@github.com:CLRT19/tunix.git
+	branch = setup-repo-extraction

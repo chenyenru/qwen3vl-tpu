@@ -1,0 +1,20 @@
+# Local, operator-specific config (copied from config.example.sh) — never commit.
+config.sh
+
+# Logs / run artifacts
+*.log
+logs/
+
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+
+# Locally staged model weights (huge; staged from HF/GCS, not tracked)
+models/
+*.safetensors
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
