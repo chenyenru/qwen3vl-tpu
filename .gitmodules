@@ -12,5 +12,5 @@
 	branch = main
 [submodule "vendor/tunix"]
 	path = vendor/tunix
-	url = git@github.com:CLRT19/tunix.git
+	url = git@github.com:chenyenru/tunix.git
 	branch = setup-repo-extraction
