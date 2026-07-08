@@ -115,7 +115,7 @@ git fetch --quiet origin "$REPO_REF" 2>/dev/null || git fetch --quiet origin 2>/
 git checkout --quiet "$REPO_REF"
 git pull --quiet origin "$REPO_REF" 2>/dev/null || true   # no-op for a detached commit
 git submodule sync --recursive
-git submodule update --init --recursive
+git submodule update --init --recursive --force
 echo "[config] submodules:"
 git submodule status
 cd - >/dev/null
