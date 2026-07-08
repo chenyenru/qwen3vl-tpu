@@ -114,6 +114,7 @@ git remote set-url origin "$REPO_URL" 2>/dev/null || true
 git fetch --quiet origin "$REPO_REF" 2>/dev/null || git fetch --quiet origin 2>/dev/null || true
 git checkout --quiet "$REPO_REF"
 git pull --quiet origin "$REPO_REF" 2>/dev/null || true   # no-op for a detached commit
+git submodule sync --recursive
 git submodule update --init --recursive
 echo "[config] submodules:"
 git submodule status
