@@ -982,9 +982,18 @@ def main():
     logger.info('[wandb] logging to project=%s name=%s',
                 os.environ.get('WANDB_PROJECT', 'qwen3vl-grpo-verify'),
                 os.environ.get('RUN_NAME', 'qwen3vl-grpo'))
-  total_updates = 0  # optimizer.update() calls so far (for the LR schedule)
+  # Offset-resume: when warm-started from a checkpoint (RESUME_FROM), continue
+  # the OUTER step counter from RESUME_FROM_STEP instead of restarting at 1, so
+  # checkpoint numbering + wandb steps stay monotonic and the run finishes at
+  # MAX_STEPS rather than training MAX_STEPS *more* steps. Seed total_updates
+  # past warmup so the LR schedule doesn't re-warm-up on resume.
+  start_step = RESUME_FROM_STEP if (RESUME_FROM and RESUME_FROM_STEP) else 0
+  total_updates = start_step * NUM_SPLITS  # optimizer.update() calls so far (LR schedule)
+  if start_step:
+    logger.info('[resume] continuing from step %d -> %d (offset step counter)',
+                start_step, MAX_STEPS)
 
-  for step in range(1, MAX_STEPS + 1):
+  for step in range(start_step + 1, MAX_STEPS + 1):
     # 1. Sample NUM_PROMPTS prompts on each process (or reuse the fixed
     # batch when running in overfit mode).
     if fixed_batch is not None:
