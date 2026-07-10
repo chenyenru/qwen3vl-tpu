@@ -105,8 +105,62 @@ LEARNING_RATE = float(os.environ.get('QWEN3VL_LR', '1e-6'))
 # Global-norm gradient clip. 0 disables. A small clip (~1.0) keeps the
 # overfit curve from overshooting into divergence once advantages spike.
 GRAD_CLIP = float(os.environ.get('QWEN3VL_GRAD_CLIP', '0'))
+# Linear LR warmup over N optimizer-update steps (0 disables, flat LR as
+# before). Note: this counts optimizer.update() calls, i.e. mini-batch
+# updates, not outer rollout steps -- with QWEN3VL_MINI_BATCH_SIZE splitting
+# each rollout into K updates, N warmup steps = N/K outer steps.
+LR_WARMUP_STEPS = int(os.environ.get('QWEN3VL_LR_WARMUP_STEPS', '0'))
+# PPO-style clipped-surrogate bounds (both required together, or neither --
+# unset means today's plain -A*logp loss with zero extra compute). Mirrors
+# tunix/rl/grpo/grpo_learner.py's epsilon/epsilon_high.
+_clip_eps_low_str = os.environ.get('QWEN3VL_CLIP_EPS_LOW')
+_clip_eps_high_str = os.environ.get('QWEN3VL_CLIP_EPS_HIGH')
+if (_clip_eps_low_str is None) != (_clip_eps_high_str is None):
+  raise ValueError(
+      'Set both QWEN3VL_CLIP_EPS_LOW and QWEN3VL_CLIP_EPS_HIGH, or neither.'
+  )
+CLIP_EPS_LOW = float(_clip_eps_low_str) if _clip_eps_low_str is not None else None
+CLIP_EPS_HIGH = float(_clip_eps_high_str) if _clip_eps_high_str is not None else None
+# KL penalty coefficient against a frozen reference model (0 disables --
+# no reference model is loaded at all). Mirrors grpo_learner.py's beta,
+# using the same low-variance KL estimator as tunix/rl/common.py.
+KL_COEFF = float(os.environ.get('QWEN3VL_KL_COEFF', '0'))
+# Split each rollout's local batch into GLOBAL_BATCH/MINI_BATCH sequential
+# gradient updates (mini-batch epochs over one rollout, mirroring
+# grpo_learner.py's num_iterations). Unset -> 1 split (today's behavior).
+_mini_batch_size_str = os.environ.get('QWEN3VL_MINI_BATCH_SIZE')
+# Split rollout generation itself into LOCAL_BATCH/ROLLOUT_BATCH sequential
+# `rollout.generate()` calls -- rollout is per-host (no cross-process
+# concatenation), so this is in *local* units, unlike QWEN3VL_MINI_BATCH_SIZE
+# above. The vanilla sampler's KV cache is allocated proportional to the
+# whole batch passed to one generate() call (qwen3vl/sampler.py's
+# `init_cache(batch_size, cache_size, ...)`), so a larger G can blow the
+# per-chip memory budget at rollout even when the *train* step (which
+# QWEN3VL_MINI_BATCH_SIZE already splits) would fit. Unset -> 1 split
+# (today's exact single-call behavior).
+_rollout_batch_size_str = os.environ.get('QWEN3VL_ROLLOUT_BATCH_SIZE')
+# Shard the per-host rollout model across ALL local chips (fsdp axis)
+# instead of replicating the whole ~16GB bf16 copy on local_devices()[0].
+# Frees ~12GB on chip 0 -- the chip that otherwise carries the full replica
+# on top of its share of the actor+optimizer, and whose memory ceiling is
+# what the step-2 train-step OOM keeps hitting. Costs per-token all-gathers
+# during decode. tp stays 1 either way (no hidden-dim sharding, preserving
+# the vision-embedding scatter correctness constraint). 0 -> today's exact
+# single-device behavior.
+ROLLOUT_FSDP = os.environ.get('QWEN3VL_ROLLOUT_FSDP', '0') == '1'
 MAX_STEPS = int(os.environ.get('QWEN3VL_MAX_STEPS', '4'))
 CKPT_EVERY_N_STEPS = int(os.environ.get('QWEN3VL_CKPT_EVERY_N_STEPS', '2'))
+# How many checkpoints the manager retains (older ones are deleted). Raise
+# for long runs where intermediate checkpoints should survive for later
+# evaluation/comparison.
+CKPT_MAX_TO_KEEP = int(os.environ.get('QWEN3VL_CKPT_MAX_TO_KEEP', '3'))
+
+# wandb logging of verl-style RLVR training-health metrics (score/entropy/
+# clipfrac/grad_norm/response_length/...). Off by default = zero extra compute.
+# When on, ALL hosts compute the extra metrics (SPMD-uniform: gated by this
+# global flag, NOT is_primary, so every process compiles the same graph) but
+# only process 0 calls wandb.init/log. Auth: WANDB_API_KEY; project: WANDB_PROJECT.
+WANDB_ENABLED = os.environ.get('QWEN3VL_WANDB', '0') == '1'
 
 CKPT_DIR = os.environ.get(
     'QWEN3VL_CKPT_DIR', '/tmp/qwen3vl_grpo_chartqa_ckpts'
@@ -230,16 +284,129 @@ def _apply_chat_template(processor: AutoProcessor, question: str) -> str:
 
 
 def _make_local_rollout_mesh() -> jax.sharding.Mesh:
-  """Single local-device mesh for per-host rollout generation."""
-  device = jax.local_devices()[0]
+  """Local mesh for per-host rollout generation.
+
+  Default: a single local device -- the rollout model lives whole on
+  local_devices()[0] (today's proven behavior). With
+  QWEN3VL_ROLLOUT_FSDP=1: all local devices on the fsdp axis, so the
+  rollout model's params are sharded 1/N per chip instead of one chip
+  holding the entire replica. Either way the mesh is fully addressable
+  (local devices only), so rollout stays a per-host single-process
+  computation with no cross-host collectives.
+  """
+  if ROLLOUT_FSDP:
+    devices = jax.local_devices()
+  else:
+    devices = [jax.local_devices()[0]]
   return jax.sharding.Mesh(
-      np.asarray([device], dtype=object).reshape((1, 1)), ('fsdp', 'tp')
+      np.asarray(devices, dtype=object).reshape((len(devices), 1)),
+      ('fsdp', 'tp'),
+  )
+
+
+def _generate_in_chunks(
+    rollout: qwen3vl_vanilla_rollout.Qwen3VLVanillaRollout,
+    prompt_strs: list[str],
+    images: list[Any],
+    rollout_config: base_rollout.RolloutConfig,
+    num_splits: int,
+) -> base_rollout.RolloutOutput:
+  """Splits rollout generation into `num_splits` sequential calls.
+
+  The vanilla sampler's KV cache is allocated proportional to the whole
+  batch passed to one generate() call, so a large local batch (big G) can
+  blow the per-chip memory budget even when the *train* step (already
+  split by QWEN3VL_MINI_BATCH_SIZE) would fit. Each chunk gets its own seed
+  so sub-batches don't share identical sampling randomness. Padding/
+  truncation to `rollout_config.max_prompt_length` already happens inside
+  `rollout.generate()` per call, so chunks arrive pre-aligned and just need
+  concatenating. Identical to a single call when num_splits == 1.
+  """
+  if num_splits == 1:
+    return rollout.generate(
+        prompts=prompt_strs, rollout_config=rollout_config, images=images
+    )
+  local_batch_size = len(prompt_strs)
+  chunk_size = local_batch_size // num_splits
+  base_seed = rollout_config.seed
+  texts: list[str] = []
+  tokens: list[np.ndarray] = []
+  prompt_tokens_chunks: list[np.ndarray] = []
+  prompt_seq_len = None
+  for i in range(num_splits):
+    lo, hi = i * chunk_size, (i + 1) * chunk_size
+    rollout_config.seed = base_seed * 1000 + i
+    out = rollout.generate(
+        prompts=prompt_strs[lo:hi],
+        rollout_config=rollout_config,
+        images=images[lo:hi],
+    )
+    texts.extend(out.text)
+    tokens.extend(out.tokens)
+    prompt_tokens_chunks.append(out.left_padded_prompt_tokens)
+    if prompt_seq_len is None:
+      prompt_seq_len = out.prompt_seq_len
+    elif prompt_seq_len != out.prompt_seq_len:
+      raise RuntimeError(
+          f'rollout sub-batch prompt_seq_len mismatch: chunk 0 got '
+          f'{prompt_seq_len}, chunk {i} got {out.prompt_seq_len}.'
+      )
+  rollout_config.seed = base_seed
+  return base_rollout.RolloutOutput(
+      text=texts,
+      logits=None,
+      tokens=tokens,
+      left_padded_prompt_tokens=np.concatenate(prompt_tokens_chunks, axis=0),
+      logprobs=None,
+      prompt_seq_len=prompt_seq_len,
   )
 
 
 # ---------------------------------------------------------------------------
 # Loss
 # ---------------------------------------------------------------------------
+
+
+def _log_wandb_step(wandb, step, rewards, answer_rewards, format_rewards,
+                    advantages_np, group_std, chunk_metrics, resp_lens,
+                    loss, lr):
+  """Assemble the verl-style metric dict for one outer step and wandb.log it.
+
+  chunk_metrics: list of (aux-dict, grad_norm) over the mini-batch chunks;
+  resp_lens: list of per-sample completion-token-count arrays. All reductions
+  are host-side floats (min/max/mean) so wandb sees plain scalars.
+  """
+  def mmm(a, prefix):
+    a = np.asarray(a, dtype=np.float64).reshape(-1)
+    return {f'{prefix}/mean': float(a.mean()),
+            f'{prefix}/min': float(a.min()),
+            f'{prefix}/max': float(a.max())}
+
+  aux_list = [a for a, _ in chunk_metrics]
+  gnorms = [g for _, g in chunk_metrics]
+  agg = lambda key, fn: float(fn([a[key] for a in aux_list])) if aux_list else 0.0
+  resp = np.concatenate(resp_lens) if resp_lens else np.zeros(1)
+
+  m = {}
+  m.update(mmm(rewards, 'actor_critic/score'))
+  m.update(mmm(answer_rewards, 'actor_critic/rewards/answer'))
+  m.update(mmm(format_rewards, 'actor_critic/rewards/format'))
+  m.update(mmm(advantages_np, 'advantages'))
+  m['advantages/collapse_frac'] = float(
+      (np.asarray(group_std, dtype=np.float64).reshape(-1) < 1e-6).mean())
+  m.update(mmm(resp, 'response_length'))
+  m['actor/entropy/mean'] = agg('entropy_mean', np.mean)
+  m['actor/entropy/min'] = agg('entropy_min', np.min)
+  m['actor/entropy/max'] = agg('entropy_max', np.max)
+  m['actor/pg_clipfrac'] = agg('clipfrac', np.mean)
+  m['actor/ppo_kl/mean'] = agg('ppo_kl', np.mean)
+  m['actor/ppo_kl/min'] = agg('ppo_kl', np.min)
+  m['actor/ppo_kl/max'] = agg('ppo_kl', np.max)
+  m['actor/grad_norm'] = float(np.mean(gnorms)) if gnorms else 0.0
+  m['policy/logp_mean'] = agg('logp_mean', np.mean)
+  m['loss'] = float(loss)
+  m['optim/lr'] = float(lr)
+  wandb.log(m, step=step)
 
 
 def grpo_loss_fn(
@@ -251,11 +418,27 @@ def grpo_loss_fn(
     padding_mask: jax.Array,  # [B, L]
     completion_mask: jax.Array,  # [B, L] — 1 where loss applies
     advantages: jax.Array,  # [B]
-) -> jax.Array:
+    old_per_token_logps: jax.Array | None = None,  # [B, L-1]
+    ref_per_token_logps: jax.Array | None = None,  # [B, L-1]
+    clip_eps_low: float | None = None,
+    clip_eps_high: float | None = None,
+    kl_coeff: float = 0.0,
+    log_metrics: bool = False,
+) -> tuple[jax.Array, dict]:
   """Advantage-weighted per-token NLL on completion tokens.
 
-  Single-iteration GRPO with no KL: loss = -E[A * log pi(a|s)], masked to
-  completion tokens. Equivalent to REINFORCE with group-relative baseline.
+  Default (clip_eps_low=None): today's plain single-iteration GRPO, no KL --
+  loss = -E[A * log pi(a|s)], masked to completion tokens. Equivalent to
+  REINFORCE with group-relative baseline.
+
+  When clip_eps_low/high are set, switches to a PPO-style clipped surrogate
+  with optional KL penalty against a frozen reference, mirroring
+  tunix/rl/grpo/grpo_learner.py's grpo_loss_fn and tunix/rl/common.py's
+  low_var_kl estimator. If old_per_token_logps is None (single-iteration
+  case, no mini-batch epochs), the ratio is computed against
+  stop_gradient(per_token_logps) -- evaluates to exactly 1 at this point, so
+  the clipped objective degenerates to the same gradient as the plain loss
+  above whenever the clip bounds don't bind.
   """
   logits, _ = model(
       input_tokens,
@@ -273,9 +456,55 @@ def grpo_loss_fn(
   )[..., 0]  # [B, L-1]
 
   mask = completion_mask[:, 1:].astype(jnp.float32)  # [B, L-1]
-  per_token_loss = -jnp.expand_dims(advantages, 1) * per_token_logps
+
+  if clip_eps_low is None:
+    per_token_loss = -jnp.expand_dims(advantages, 1) * per_token_logps
+    clipped = jnp.zeros_like(per_token_logps)
+    ppo_kl_tok = jnp.zeros_like(per_token_logps)
+  else:
+    old = (
+        jax.lax.stop_gradient(per_token_logps)
+        if old_per_token_logps is None
+        else old_per_token_logps
+    )
+    adv = jnp.expand_dims(advantages, 1)
+    coef_1 = jnp.exp(per_token_logps - old)
+    coef_2 = jnp.clip(coef_1, 1 - clip_eps_low, 1 + clip_eps_high)
+    per_token_loss = -jnp.minimum(coef_1 * adv, coef_2 * adv)
+    # verl actor/pg_clipfrac: token clipped when the ratio leaves the trust band.
+    clipped = (
+        (coef_1 < 1 - clip_eps_low) | (coef_1 > 1 + clip_eps_high)
+    ).astype(jnp.float32)
+    # verl actor/ppo_kl: approx KL between new and old policy per token.
+    ppo_kl_tok = old - per_token_logps
+    if ref_per_token_logps is not None and kl_coeff > 0:
+      # Schulman low-variance unbiased KL estimator (tunix's "low_var_kl"):
+      # kl = ref_logp - logp; exp(kl) - kl - 1.
+      kl_diff = ref_per_token_logps - per_token_logps
+      kl = jnp.exp(kl_diff) - kl_diff - 1.0
+      per_token_loss = per_token_loss + kl_coeff * kl
+
   denom = jnp.clip(jnp.sum(mask), min=1.0)
-  return jnp.sum(per_token_loss * mask) / denom
+  loss = jnp.sum(per_token_loss * mask) / denom
+
+  # --- verl-style training-health metrics (masked to completion tokens) ---
+  # Only the CHEAP [B,L-1] reductions live here. The expensive full-vocab
+  # entropy is computed in a SEPARATE no-grad forward (_entropy_step) so its
+  # [B,L-1,V] intermediate never coexists with this fn's autodiff activations
+  # -- stacking them peaked HBM ~90% and SIGABRT'd the run. Gated by the static
+  # `log_metrics` flag: unset -> exactly today's compute.
+  def _m_mean(x):
+    return jnp.sum(x * mask) / denom
+  if log_metrics:
+    aux = {
+        'logp_mean': _m_mean(per_token_logps),
+        'clipfrac': _m_mean(clipped),
+        'ppo_kl': _m_mean(ppo_kl_tok),
+    }
+  else:
+    z = jnp.zeros(())
+    aux = {'logp_mean': z, 'clipfrac': z, 'ppo_kl': z}
+  return loss, aux
 
 
 # ---------------------------------------------------------------------------
@@ -293,8 +522,20 @@ def _train_step_impl(
     padding_mask: jax.Array,
     completion_mask: jax.Array,
     advantages: jax.Array,
-) -> jax.Array:
-  """Single grad step. Mutates `model` and `optimizer` in place."""
+    old_per_token_logps: jax.Array | None = None,
+    ref_per_token_logps: jax.Array | None = None,
+    clip_eps_low: float | None = None,
+    clip_eps_high: float | None = None,
+    kl_coeff: float = 0.0,
+    log_metrics: bool = False,
+) -> tuple[jax.Array, dict, jax.Array]:
+  """Single grad step. Mutates `model` and `optimizer` in place.
+
+  Returns (loss, aux-metrics, grad_global_norm). aux is populated only when
+  log_metrics is True (a static arg -> separate compiled variant, no default
+  overhead). grad_norm is the RAW grad norm, before the optimizer's internal
+  clip_by_global_norm -- so grad_norm > GRAD_CLIP means clipping bound.
+  """
 
   def loss_only(m):
     return grpo_loss_fn(
@@ -306,27 +547,128 @@ def _train_step_impl(
         padding_mask=padding_mask,
         completion_mask=completion_mask,
         advantages=advantages,
+        old_per_token_logps=old_per_token_logps,
+        ref_per_token_logps=ref_per_token_logps,
+        clip_eps_low=clip_eps_low,
+        clip_eps_high=clip_eps_high,
+        kl_coeff=kl_coeff,
+        log_metrics=log_metrics,
     )
 
-  loss, grads = nnx.value_and_grad(loss_only)(model)
+  (loss, aux), grads = nnx.value_and_grad(loss_only, has_aux=True)(model)
+  grad_norm = optax.global_norm(grads)
   optimizer.update(model, grads)
-  return loss
+  return loss, aux, grad_norm
 
 
 # Jitted version, donating the optimizer state in place. Mirrors
-# tunix.sft.peft_trainer's jit_train_and_eval_step pattern.
-_train_step = nnx.jit(_train_step_impl, donate_argnames=('optimizer',))
+# tunix.sft.peft_trainer's jit_train_and_eval_step pattern. clip_eps_low/high
+# and kl_coeff are fixed hyperparameters for the whole run (read once from
+# env vars at module load), so they're marked static rather than traced.
+_train_step = nnx.jit(
+    _train_step_impl,
+    donate_argnames=('optimizer',),
+    static_argnames=('clip_eps_low', 'clip_eps_high', 'kl_coeff', 'log_metrics'),
+)
+
+
+def _logps_step_impl(
+    model: model_lib.Qwen3VL,
+    input_tokens: jax.Array,
+    positions: jax.Array,
+    pixel_values: jax.Array,
+    vision_grid,
+    padding_mask: jax.Array,
+) -> jax.Array:
+  """Per-token logps for `model` with no gradient tracking. Used to cache
+  old-policy (pre-update) and reference-policy logps once per outer step,
+  before any mini-batch gradient update -- mirrors grpo_learner.py's
+  get_old_per_token_logps/get_ref_per_token_logps, computed once and reused
+  across all inner iterations."""
+  logits, _ = model(
+      input_tokens,
+      positions,
+      pixel_values,
+      vision_grid,
+      cache=None,
+      padding_mask=padding_mask,
+  )
+  logits = logits[:, :-1, :].astype(jnp.float32)
+  targets = input_tokens[:, 1:]
+  log_probs = jax.nn.log_softmax(logits, axis=-1)
+  per_token_logps = jnp.take_along_axis(
+      log_probs, targets[..., None], axis=-1
+  )[..., 0]
+  return jax.lax.stop_gradient(per_token_logps)
+
+
+_logps_step = nnx.jit(_logps_step_impl)
+
+
+def _entropy_step_impl(
+    model: model_lib.Qwen3VL,
+    input_tokens: jax.Array,
+    positions: jax.Array,
+    pixel_values: jax.Array,
+    vision_grid,
+    padding_mask: jax.Array,
+    completion_mask: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Per-token policy entropy over completion tokens (masked mean/min/max),
+  computed in a SEPARATE no-gradient forward. Kept out of grpo_loss_fn on
+  purpose: the full-vocab entropy intermediate is [B, L-1, V] f32 (~7GB/chip at
+  V=151936), and stacking it on the train step's autodiff activations peaked HBM
+  ~90% and SIGABRT'd the run. Run alone (no backward tape) its peak is below the
+  plain train step's, so the two big forwards run sequentially -> peak = max, not
+  sum. Only invoked when wandb logging is enabled."""
+  logits, _ = model(
+      input_tokens,
+      positions,
+      pixel_values,
+      vision_grid,
+      cache=None,
+      padding_mask=padding_mask,
+  )
+  logits = logits[:, :-1, :].astype(jnp.float32)
+  log_probs = jax.nn.log_softmax(logits, axis=-1)
+  entropy_tok = -jnp.sum(jnp.exp(log_probs) * log_probs, axis=-1)  # [B, L-1]
+  mask = completion_mask[:, 1:].astype(jnp.float32)
+  denom = jnp.clip(jnp.sum(mask), min=1.0)
+  ent_mean = jnp.sum(entropy_tok * mask) / denom
+  ent_min = jnp.min(jnp.where(mask > 0, entropy_tok, jnp.inf))
+  ent_max = jnp.max(jnp.where(mask > 0, entropy_tok, -jnp.inf))
+  return (
+      jax.lax.stop_gradient(ent_mean),
+      jax.lax.stop_gradient(ent_min),
+      jax.lax.stop_gradient(ent_max),
+  )
+
+
+_entropy_step = nnx.jit(_entropy_step_impl)
 
 
 def _shard_optimizer_state(optimizer: nnx.Optimizer, mesh: jax.sharding.Mesh):
   """Apply sharding constraints to the optimizer state. Mirrors
   ``tunix.sft.peft_trainer.PeftTrainer._shard_optimizer``. Without this,
   the first jit call compiles twice and may put state on a single device.
+
+  Scalar leaves (e.g. an LR-schedule's step counter, present only when
+  QWEN3VL_LR_WARMUP_STEPS>0) are forced onto an explicit fully-replicated
+  PartitionSpec rather than whatever nnx.get_partition_spec derives for
+  them -- a cross-host CoreHalt was observed with schedule-based optimizers
+  that this makes disappear, consistent with those 0-d leaves otherwise
+  getting a spec that isn't identical (by construction) across hosts.
   """
   if mesh.empty:
     return
   optimizer_state = nnx.state(optimizer, nnx.optimizer.OptState)
   optimizer_pspecs = nnx.get_partition_spec(optimizer_state)
+  replicated = jax.sharding.PartitionSpec()
+  optimizer_pspecs = jax.tree.map(
+      lambda leaf, pspec: replicated if leaf.ndim == 0 else pspec,
+      optimizer_state,
+      optimizer_pspecs,
+  )
   optimizer_sharded_state = jax.lax.with_sharding_constraint(
       optimizer_state, optimizer_pspecs
   )
@@ -355,6 +697,53 @@ def main():
   if is_primary:
     os.makedirs(CKPT_DIR, exist_ok=True)
 
+  # --- Mini-batch epoch splitting (mirrors grpo_learner.py's num_iterations:
+  # split one rollout's local batch into NUM_SPLITS sequential gradient
+  # updates). Unset QWEN3VL_MINI_BATCH_SIZE -> NUM_SPLITS=1 (today's
+  # behavior: one rollout, one gradient step).
+  local_batch_size = NUM_PROMPTS * NUM_GENERATIONS
+  if _mini_batch_size_str is None:
+    NUM_SPLITS = 1
+  else:
+    mini_batch_global = int(_mini_batch_size_str)
+    global_batch = local_batch_size * jax.process_count()
+    if global_batch % mini_batch_global != 0:
+      raise ValueError(
+          f'global train batch {global_batch} (NUM_PROMPTS={NUM_PROMPTS} * '
+          f'NUM_GENERATIONS={NUM_GENERATIONS} * '
+          f'process_count={jax.process_count()}) not divisible by '
+          f'QWEN3VL_MINI_BATCH_SIZE={mini_batch_global}'
+      )
+    NUM_SPLITS = global_batch // mini_batch_global
+    if local_batch_size % NUM_SPLITS != 0:
+      raise ValueError(
+          f'local batch {local_batch_size} not divisible by '
+          f'NUM_SPLITS={NUM_SPLITS}'
+      )
+  logger.info(
+      '[minibatch] num_splits=%d (local_batch=%d, mini_batch_local=%d)',
+      NUM_SPLITS, local_batch_size, local_batch_size // NUM_SPLITS,
+  )
+
+  # --- Rollout sub-batching (local units -- rollout is per-host, no
+  # cross-process concatenation like the train-side mini-batch above).
+  # Unset QWEN3VL_ROLLOUT_BATCH_SIZE -> ROLLOUT_SPLITS=1 (today's exact
+  # single-call behavior).
+  if _rollout_batch_size_str is None:
+    ROLLOUT_SPLITS = 1
+  else:
+    rollout_batch_local = int(_rollout_batch_size_str)
+    if local_batch_size % rollout_batch_local != 0:
+      raise ValueError(
+          f'local batch {local_batch_size} not divisible by '
+          f'QWEN3VL_ROLLOUT_BATCH_SIZE={rollout_batch_local}'
+      )
+    ROLLOUT_SPLITS = local_batch_size // rollout_batch_local
+  logger.info(
+      '[rollout] rollout_splits=%d (local_batch=%d, rollout_batch_local=%d)',
+      ROLLOUT_SPLITS, local_batch_size, local_batch_size // ROLLOUT_SPLITS,
+  )
+
   # --- Mesh + model ---
   config = getattr(model_lib.ModelConfig, f'qwen3vl_{MODEL_SIZE}')()
   logger.info('[model] size=%s (from QWEN3VL_MODEL_SIZE)', MODEL_SIZE)
@@ -382,6 +771,18 @@ def main():
       model_dir, config, mesh=mesh, dtype=jnp.bfloat16
   )
   show_hbm_usage()
+
+  # Frozen KL reference model -- loaded from the pretrained weights directly
+  # (NOT through RESUME_FROM below, which only applies to the trainable
+  # actor), only when KL_COEFF>0. Never synced from the actor (unlike
+  # rollout_model below); mirrors grpo_learner.py's reference-model role.
+  ref_model = None
+  if KL_COEFF > 0:
+    logger.info('[kl] loading frozen reference model (kl_coeff=%.4g)', KL_COEFF)
+    ref_model = params_lib.create_model_from_safe_tensors(
+        model_dir, config, mesh=mesh, dtype=jnp.bfloat16
+    )
+    show_hbm_usage()
 
   # Optional warm-start from a previous checkpoint. Restores ONLY model
   # params (the saver writes plain PyTreeSave(nnx.state(model))), so the
@@ -500,7 +901,35 @@ def main():
       rollout.sync_from_actor(nnx.state(model, nnx.Param))
 
   # --- Optimizer (constructed and sharded inside the mesh) ---
-  tx = optax.adamw(LEARNING_RATE)
+  if LR_WARMUP_STEPS > 0:
+    # Linear 0 -> LEARNING_RATE over LR_WARMUP_STEPS optimizer-update calls,
+    # then flat. optax.linear_schedule/join_schedules are long-standing
+    # stable APIs (safer than newer warmup helpers that may not exist in
+    # this pinned optax version).
+    lr_schedule = optax.join_schedules(
+        schedules=[
+            optax.linear_schedule(
+                init_value=0.0,
+                end_value=LEARNING_RATE,
+                transition_steps=LR_WARMUP_STEPS,
+            ),
+            optax.linear_schedule(
+                init_value=LEARNING_RATE,
+                end_value=LEARNING_RATE,
+                transition_steps=1,
+            ),
+        ],
+        boundaries=[LR_WARMUP_STEPS],
+    )
+    logger.info(
+        '[optim] lr warmup: linear 0 -> %.3g over %d optimizer updates, '
+        'then flat', LEARNING_RATE, LR_WARMUP_STEPS,
+    )
+    tx = optax.adamw(lr_schedule)
+    lr_fn = lr_schedule
+  else:
+    tx = optax.adamw(LEARNING_RATE)
+    lr_fn = lambda _count: LEARNING_RATE
   if GRAD_CLIP > 0:
     # Clip first, then adam — bounds the per-step update so a reward spike
     # can't kick the policy into divergence (the step-5 overfit collapse).
@@ -526,9 +955,34 @@ def main():
       directory=CKPT_DIR,
       options=ocp.CheckpointManagerOptions(
           save_interval_steps=CKPT_EVERY_N_STEPS,
-          max_to_keep=3,
+          max_to_keep=CKPT_MAX_TO_KEEP,
       ),
   )
+
+  # --- wandb (process 0 only; every host still computes metrics when enabled) ---
+  wandb = None
+  if WANDB_ENABLED and is_primary:
+    import wandb as _wandb
+    wandb = _wandb
+    wandb.init(
+        project=os.environ.get('WANDB_PROJECT', 'qwen3vl-grpo-verify'),
+        entity=os.environ.get('WANDB_ENTITY') or None,
+        name=os.environ.get('RUN_NAME', 'qwen3vl-grpo'),
+        config={
+            'model_size': MODEL_SIZE, 'lr': LEARNING_RATE,
+            'grad_clip': GRAD_CLIP, 'lr_warmup_steps': LR_WARMUP_STEPS,
+            'clip_eps_low': CLIP_EPS_LOW, 'clip_eps_high': CLIP_EPS_HIGH,
+            'kl_coeff': KL_COEFF, 'num_prompts': NUM_PROMPTS,
+            'num_generations': NUM_GENERATIONS, 'max_steps': MAX_STEPS,
+            'mini_batch_size': os.environ.get('QWEN3VL_MINI_BATCH_SIZE'),
+            'max_new_tokens': MAX_NEW_TOKENS, 'overfit': OVERFIT,
+            'rollout_fsdp': ROLLOUT_FSDP,
+        },
+    )
+    logger.info('[wandb] logging to project=%s name=%s',
+                os.environ.get('WANDB_PROJECT', 'qwen3vl-grpo-verify'),
+                os.environ.get('RUN_NAME', 'qwen3vl-grpo'))
+  total_updates = 0  # optimizer.update() calls so far (for the LR schedule)
 
   for step in range(1, MAX_STEPS + 1):
     # 1. Sample NUM_PROMPTS prompts on each process (or reuse the fixed
@@ -550,10 +1004,8 @@ def main():
     rollout_config.seed = step
     logger.info('[step %d] rolling out %d completions', step, len(prompt_strs))
     _t_roll = time.perf_counter()
-    rollout_out = rollout.generate(
-        prompts=prompt_strs,
-        rollout_config=rollout_config,
-        images=images,
+    rollout_out = _generate_in_chunks(
+        rollout, prompt_strs, images, rollout_config, ROLLOUT_SPLITS
     )
     logger.info(
         '[step %d] rollout_sec=%.2f (engine=%s, %d completions)',
@@ -632,47 +1084,127 @@ def main():
         float(advantages_np.max()),
     )
 
-    # 6. Build training inputs: prompt + completion conversations.
-    conversations = []
-    for q, img, comp in zip(questions, images, rollout_out.text):
-      conversations.append([
-          {'role': 'system', 'content': SYSTEM_PROMPT},
-          {
-              'role': 'user',
-              'content': [
-                  {'type': 'image', 'image': img},
-                  {'type': 'text', 'text': q},
-              ],
-          },
-          {'role': 'assistant', 'content': comp},
-      ])
-    encoded = encode_messages(
-        processor,
-        conversations,
-        loss_roles={'assistant'},
-        vcfg=config.vision_config,
-        max_seq_len=MAX_SEQ_LEN,
-        padding='max_length',
-        truncation=True,
-    )
-
-    advantages = jnp.array(advantages_np, dtype=jnp.float32)
-
-    # 7. Grad step (jitted, optimizer donated in place).
-    with mesh:
-      loss = _train_step(
-          model,
-          optimizer,
-          input_tokens=jnp.array(encoded.input_tokens),
-          positions=jnp.array(encoded.positions),
-          pixel_values=jnp.array(encoded.pixel_values, dtype=jnp.bfloat16),
-          vision_grid=encoded.vision_grid,
-          padding_mask=jnp.array(encoded.input_mask).astype(jnp.bool_),
-          completion_mask=jnp.array(encoded.completion_mask),
-          advantages=advantages,
+    # 6. Split the local tiled batch into NUM_SPLITS contiguous mini-batch
+    # chunks and build one set of training inputs (prompt + completion
+    # conversations) per chunk. Each chunk gets its own encode_messages call
+    # -- vision_grid bakes cu_seqlens/position data jointly over its batch,
+    # so a pre-built EncodedBatch can't be sliced after the fact.
+    mini_bs = local_batch_size // NUM_SPLITS
+    chunks = []
+    for i in range(NUM_SPLITS):
+      lo, hi = i * mini_bs, (i + 1) * mini_bs
+      conversations = []
+      for q, img, comp in zip(
+          questions[lo:hi], images[lo:hi], rollout_out.text[lo:hi]
+      ):
+        conversations.append([
+            {'role': 'system', 'content': SYSTEM_PROMPT},
+            {
+                'role': 'user',
+                'content': [
+                    {'type': 'image', 'image': img},
+                    {'type': 'text', 'text': q},
+                ],
+            },
+            {'role': 'assistant', 'content': comp},
+        ])
+      encoded = encode_messages(
+          processor,
+          conversations,
+          loss_roles={'assistant'},
+          vcfg=config.vision_config,
+          max_seq_len=MAX_SEQ_LEN,
+          padding='max_length',
+          truncation=True,
       )
+      chunks.append({
+          'encoded': encoded,
+          'advantages': jnp.array(advantages_np[lo:hi], dtype=jnp.float32),
+      })
+
+    # 6b. Old-policy (and reference-policy) logps -- computed ONCE per
+    # chunk, before any gradient update this step, using the pre-update
+    # actor params. Skipped entirely when clipping is disabled (matches
+    # today's zero-extra-forward-pass cost).
+    if CLIP_EPS_LOW is not None:
+      with mesh:
+        for c in chunks:
+          e = c['encoded']
+          logps_kwargs = dict(
+              input_tokens=jnp.array(e.input_tokens),
+              positions=jnp.array(e.positions),
+              pixel_values=jnp.array(e.pixel_values, dtype=jnp.bfloat16),
+              vision_grid=e.vision_grid,
+              padding_mask=jnp.array(e.input_mask).astype(jnp.bool_),
+          )
+          c['old_logps'] = _logps_step(model, **logps_kwargs)
+          c['ref_logps'] = (
+              _logps_step(ref_model, **logps_kwargs)
+              if ref_model is not None
+              else None
+          )
+
+    # 7. Sequential mini-batch gradient updates, all from this one rollout
+    # (jitted, optimizer donated in place).
+    last_loss = None
+    chunk_metrics = [] if WANDB_ENABLED else None  # (aux, grad_norm) per chunk
+    resp_lens = [] if WANDB_ENABLED else None       # completion tokens per sample
+    with mesh:
+      for c in chunks:
+        e = c['encoded']
+        common_kwargs = dict(
+            input_tokens=jnp.array(e.input_tokens),
+            positions=jnp.array(e.positions),
+            pixel_values=jnp.array(e.pixel_values, dtype=jnp.bfloat16),
+            vision_grid=e.vision_grid,
+            padding_mask=jnp.array(e.input_mask).astype(jnp.bool_),
+            completion_mask=jnp.array(e.completion_mask),
+            advantages=c['advantages'],
+        )
+        # Pre-update policy entropy in a separate no-grad forward, pulled to
+        # host BEFORE the train step so its full-vocab buffers free first (the
+        # two big forwards must not coexist -- see _entropy_step).
+        ent_stats = None
+        if WANDB_ENABLED:
+          em, emin, emax = _entropy_step(
+              model,
+              input_tokens=common_kwargs['input_tokens'],
+              positions=common_kwargs['positions'],
+              pixel_values=common_kwargs['pixel_values'],
+              vision_grid=common_kwargs['vision_grid'],
+              padding_mask=common_kwargs['padding_mask'],
+              completion_mask=common_kwargs['completion_mask'],
+          )
+          ent_stats = (float(em), float(emin), float(emax))
+        if CLIP_EPS_LOW is not None:
+          last_loss, aux, gnorm = _train_step(
+              model,
+              optimizer,
+              **common_kwargs,
+              old_per_token_logps=c['old_logps'],
+              ref_per_token_logps=c['ref_logps'],
+              clip_eps_low=CLIP_EPS_LOW,
+              clip_eps_high=CLIP_EPS_HIGH,
+              kl_coeff=KL_COEFF,
+              log_metrics=WANDB_ENABLED,
+          )
+        else:
+          last_loss, aux, gnorm = _train_step(
+              model, optimizer, **common_kwargs, log_metrics=WANDB_ENABLED)
+        total_updates += 1
+        if WANDB_ENABLED:
+          aux_h = {k: float(v) for k, v in aux.items()}
+          aux_h['entropy_mean'], aux_h['entropy_min'], aux_h['entropy_max'] = (
+              ent_stats)
+          chunk_metrics.append((aux_h, float(gnorm)))
+          resp_lens.append(np.asarray(e.completion_mask).sum(axis=1))
     rollout.sync_from_actor(nnx.state(model, nnx.Param))
-    logger.info('[step %d] loss=%.4f', step, float(loss))
+    logger.info('[step %d] loss=%.4f', step, float(last_loss))
+    if WANDB_ENABLED and is_primary and wandb is not None:
+      _log_wandb_step(
+          wandb, step, rewards, answer_rewards, format_rewards,
+          advantages_np, std, chunk_metrics, resp_lens,
+          float(last_loss), float(lr_fn(total_updates)))
 
     # 7b. Characterize peak HBM after step 1 (rollout + train step both
     # done) so we know our margin to OOM. Cheap; one-shot.
@@ -689,6 +1221,8 @@ def main():
       ckpt_mgr.wait_until_finished()
 
   ckpt_mgr.close()
+  if wandb is not None:
+    wandb.finish()
   logger.info('GRPO smoke complete. Checkpoints in %s', CKPT_DIR)
 
 

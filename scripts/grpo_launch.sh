@@ -52,12 +52,13 @@ DATE_TIME_STR="$(date -u +%Y%m%dT%H%M%SZ)"
 RUN_ROOT="$BUCKET_MOUNT/tunix_runs/${RUN_NAME}/${DATE_TIME_STR}"
 QWEN3VL_CKPT_DIR="${QWEN3VL_CKPT_DIR:-${RUN_ROOT}/checkpoints}"
 LOCAL_LOG_DIR="${LOCAL_LOG_DIR:-$(pwd)/logs/${DATE_TIME_STR}_${RUN_NAME}}"
-REMOTE_LOG="/tmp/qwen3vl_grpo_run.log"
+REMOTE_LOG="/tmp/qwen3vl_grpo_run_$(whoami).log"
 mkdir -p "$LOCAL_LOG_DIR"
 
 echo "[grpo] TPU=$TPU_NAME zone=$ZONE  engine=$ENGINE  venv=$VENV_PYTHON"
 echo "[grpo] model=$MODEL_DIR size=$QWEN3VL_MODEL_SIZE  mesh=$QWEN3VL_MESH_SHAPE"
 echo "[grpo] N_prompts=$QWEN3VL_NUM_PROMPTS  G=$QWEN3VL_NUM_GENERATIONS  steps=$QWEN3VL_MAX_STEPS  lr=$QWEN3VL_LR  clip=$QWEN3VL_GRAD_CLIP  overfit=${QWEN3VL_OVERFIT:-0}"
+echo "[grpo] lr_warmup_steps=${QWEN3VL_LR_WARMUP_STEPS:-0}  kl_coeff=${QWEN3VL_KL_COEFF:-0}  clip_eps=[${QWEN3VL_CLIP_EPS_LOW:-unset},${QWEN3VL_CLIP_EPS_HIGH:-unset}]  mini_batch_size=${QWEN3VL_MINI_BATCH_SIZE:-unset}"
 echo "[grpo] ckpt=$QWEN3VL_CKPT_DIR"
 echo "[grpo] jax_cache=$JAX_COMPILATION_CACHE_DIR  local_log=$LOCAL_LOG_DIR/launcher.log"
 
@@ -70,6 +71,29 @@ RESUME_EXPORT_LINES=""
 if [ -n "${QWEN3VL_RESUME_FROM:-}" ]; then
   RESUME_EXPORT_LINES="export QWEN3VL_RESUME_FROM='${QWEN3VL_RESUME_FROM}'; export QWEN3VL_RESUME_FROM_STEP='${QWEN3VL_RESUME_FROM_STEP:-}';"
   echo "[grpo] resume_from=$QWEN3VL_RESUME_FROM step=${QWEN3VL_RESUME_FROM_STEP:-}"
+fi
+CLIP_EXPORT_LINES=""
+if [ -n "${QWEN3VL_CLIP_EPS_LOW:-}" ] || [ -n "${QWEN3VL_CLIP_EPS_HIGH:-}" ]; then
+  CLIP_EXPORT_LINES="export QWEN3VL_CLIP_EPS_LOW='${QWEN3VL_CLIP_EPS_LOW:-}'; export QWEN3VL_CLIP_EPS_HIGH='${QWEN3VL_CLIP_EPS_HIGH:-}';"
+  echo "[grpo] clip_eps_low=${QWEN3VL_CLIP_EPS_LOW:-} clip_eps_high=${QWEN3VL_CLIP_EPS_HIGH:-}"
+fi
+MINI_BATCH_EXPORT=""
+if [ -n "${QWEN3VL_MINI_BATCH_SIZE:-}" ]; then
+  MINI_BATCH_EXPORT="export QWEN3VL_MINI_BATCH_SIZE='${QWEN3VL_MINI_BATCH_SIZE}';"
+  echo "[grpo] mini_batch_size=$QWEN3VL_MINI_BATCH_SIZE"
+fi
+ROLLOUT_BATCH_EXPORT=""
+if [ -n "${QWEN3VL_ROLLOUT_BATCH_SIZE:-}" ]; then
+  ROLLOUT_BATCH_EXPORT="export QWEN3VL_ROLLOUT_BATCH_SIZE='${QWEN3VL_ROLLOUT_BATCH_SIZE}';"
+  echo "[grpo] rollout_batch_size=$QWEN3VL_ROLLOUT_BATCH_SIZE"
+fi
+# Only forward WANDB_API_KEY when it's set in the launch env; otherwise leave it
+# unset on the workers so wandb falls back to ~/.netrc (from `wandb login` on
+# worker 0). Forcing an empty value would clobber that netrc lookup.
+WANDB_KEY_EXPORT=""
+if [ -n "${WANDB_API_KEY:-}" ]; then
+  WANDB_KEY_EXPORT="export WANDB_API_KEY='${WANDB_API_KEY}';"
+  echo "[grpo] WANDB_API_KEY forwarded from launch env"
 fi
 
 REMOTE_CMD="set -euo pipefail; \
@@ -91,20 +115,34 @@ REMOTE_CMD="set -euo pipefail; \
   export QWEN3VL_MAX_IMAGE_SIZE='${QWEN3VL_MAX_IMAGE_SIZE}'; \
   export QWEN3VL_LR='${QWEN3VL_LR}'; \
   export QWEN3VL_GRAD_CLIP='${QWEN3VL_GRAD_CLIP}'; \
+  export QWEN3VL_LR_WARMUP_STEPS='${QWEN3VL_LR_WARMUP_STEPS:-0}'; \
+  export QWEN3VL_KL_COEFF='${QWEN3VL_KL_COEFF:-0}'; \
   export QWEN3VL_MAX_STEPS='${QWEN3VL_MAX_STEPS}'; \
   export QWEN3VL_CKPT_EVERY_N_STEPS='${QWEN3VL_CKPT_EVERY_N_STEPS}'; \
+  export QWEN3VL_CKPT_MAX_TO_KEEP='${QWEN3VL_CKPT_MAX_TO_KEEP:-3}'; \
   export QWEN3VL_CKPT_DIR='${QWEN3VL_CKPT_DIR}'; \
   export HF_DATASETS_CACHE='${HF_DATASETS_CACHE}'; \
   export JAX_COMPILATION_CACHE_DIR='${JAX_COMPILATION_CACHE_DIR}'; \
   export QWEN3VL_OVERFIT='${QWEN3VL_OVERFIT:-0}'; \
   export QWEN3VL_TEMPERATURE='${QWEN3VL_TEMPERATURE:-1.0}'; \
   export QWEN3VL_TOP_P='${QWEN3VL_TOP_P:-0.95}'; \
+  export QWEN3VL_ROLLOUT_FSDP='${QWEN3VL_ROLLOUT_FSDP:-0}'; \
+  export XLA_FLAGS='${XLA_FLAGS:-}'; \
+  export QWEN3VL_WANDB='${QWEN3VL_WANDB:-0}'; \
+  ${WANDB_KEY_EXPORT} \
+  export WANDB_PROJECT='${WANDB_PROJECT:-qwen3vl-grpo-verify}'; \
+  export WANDB_ENTITY='${WANDB_ENTITY:-}'; \
+  export WANDB_MODE='${WANDB_MODE:-online}'; \
+  export RUN_NAME='${RUN_NAME:-qwen3vl-grpo}'; \
   ${SYS_PROMPT_EXPORT} \
   ${RESUME_EXPORT_LINES} \
+  ${CLIP_EXPORT_LINES} \
+  ${MINI_BATCH_EXPORT} \
+  ${ROLLOUT_BATCH_EXPORT} \
   if [ -d '${REPO_DIR}' ]; then cd '${REPO_DIR}'; fi; \
   '${VENV_PYTHON}' -m qwen3vl.grpo_example > ${REMOTE_LOG} 2>&1; \
   exit_code=\$?; \
-  echo \"[\$(hostname)] exit=\${exit_code}; log=${REMOTE_LOG}\"; \
+  echo \\\"[\$(hostname)] exit=\${exit_code}; log=${REMOTE_LOG}\\\"; \
   tail -40 ${REMOTE_LOG}; \
   exit \${exit_code}"
 
