@@ -1,17 +1,3 @@
-# Copyright 2026 Google LLC
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     https://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 """GRPO smoke for Qwen3-VL on ChartQA.
 
 Standalone training loop modeled on ``train_example.py`` (SFT). Bypasses
@@ -52,6 +38,7 @@ from flax import nnx
 from grain import python as grain
 import jax
 import jax.numpy as jnp
+from jax._src import distributed as jax_distributed
 from jax.experimental import multihost_utils
 import numpy as np
 import optax
@@ -78,11 +65,12 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 MODEL_ID = os.environ.get('QWEN3VL_MODEL_DIR', 'Qwen/Qwen3-VL-4B-Instruct')
-# Model size selects the tunix ModelConfig preset (qwen3vl_4b / qwen3vl_8b); it
-# MUST match the weights at QWEN3VL_MODEL_DIR. 8B is untied (has lm_head); 4B is tied.
+"""
+Mode Size selects the tunix ModelConfig preset (qwen3vl_4b / qwen3vl_8b)
+It must match the weights at QWEN3VL_MODEL_DIR. 8B is untied because it has lm_head; 4B is tied.
+"""
 MODEL_SIZE = os.environ.get('QWEN3VL_MODEL_SIZE', '4b').lower()
-# Rollout engine: 'vanilla' (proven pure-JAX sampler, default) or 'vllm'
-# (in-process vLLM, jax 0.9.2 env). Vanilla stays the fallback.
+"""'vanilla' works. 'vllm' requires vLLM for inference and JAX for training. Gets OOM quickly."""
 ROLLOUT_ENGINE = os.environ.get('QWEN3VL_ROLLOUT_ENGINE', 'vanilla').lower()
 DATASET_ID = os.environ.get('QWEN3VL_DATASET', 'HuggingFaceM4/ChartQA')
 DATASET_SPLIT = os.environ.get('QWEN3VL_DATASET_SPLIT', 'train')
@@ -92,27 +80,33 @@ NUM_GENERATIONS = int(os.environ.get('QWEN3VL_NUM_GENERATIONS', '4'))
 MAX_NEW_TOKENS = int(os.environ.get('QWEN3VL_MAX_NEW_TOKENS', '128'))
 MAX_SEQ_LEN = int(os.environ.get('QWEN3VL_MAX_SEQ_LEN', '1536'))
 ROLLOUT_CACHE_SIZE = int(os.environ.get('QWEN3VL_ROLLOUT_CACHE_SIZE', '1536'))
-# Forced prompt length for the sampler. Required for multi-host SPMD:
-# each process pads to the same boundary, so the decode JIT compiles a
-# single graph cluster-wide. Should cover system+chat-template tokens +
-# vision image-pad tokens (256 for 512x512 image) + question text +
-# generation-prompt suffix. Default 768 leaves ~256 tokens for the
-# question and template overhead.
+"""forced prompt length for the sampler.
+required for multi-host SPMD.
+Each process pads to the same boundary -> decode JIT compiles a single graph for all workers.
+Cover system,chat-template,vision image-pad tokens (256 for 512x512 image),question text,
+generation-propmt suffix.
+Default (768) leaves ~256 tokens for the question+template."""
 ROLLOUT_PROMPT_LEN = int(os.environ.get('QWEN3VL_ROLLOUT_PROMPT_LEN', '768'))
 MAX_IMAGE_SIZE = int(os.environ.get('QWEN3VL_MAX_IMAGE_SIZE', '512'))
 
 LEARNING_RATE = float(os.environ.get('QWEN3VL_LR', '1e-6'))
-# Global-norm gradient clip. 0 disables. A small clip (~1.0) keeps the
-# overfit curve from overshooting into divergence once advantages spike.
+"""global-norm gradient clip.
+A small clip (~1.0) keeps the overfit curve from diverging when advantages spike."""
 GRAD_CLIP = float(os.environ.get('QWEN3VL_GRAD_CLIP', '0'))
-# Linear LR warmup over N optimizer-update steps (0 disables, flat LR as
-# before). Note: this counts optimizer.update() calls, i.e. mini-batch
-# updates, not outer rollout steps -- with QWEN3VL_MINI_BATCH_SIZE splitting
-# each rollout into K updates, N warmup steps = N/K outer steps.
+"""linear LR warmup over N optimizer-update steps
+steps measured in terms of minibatch.
+i.e. with BATCH_SIZE/MINI_BATCH_SIZE=K -> N warmup steps -> N/K outer steps. 
+
+If you're thinking "I want 100 rollout steps of warmup"
+you need N = 100xK, not N = 100.
+Otherwise you'll warmup much faster (or slower) than intended."""
 LR_WARMUP_STEPS = int(os.environ.get('QWEN3VL_LR_WARMUP_STEPS', '0'))
-# PPO-style clipped-surrogate bounds (both required together, or neither --
-# unset means today's plain -A*logp loss with zero extra compute). Mirrors
-# tunix/rl/grpo/grpo_learner.py's epsilon/epsilon_high.
+
+"""
+PPO-style clipped surrogate bounds.
+Unset means plain -A*logp loss.
+Mirrors tunix/rl/grpo/grpo_learner.py epsilon/epsilon_high.
+"""
 _clip_eps_low_str = os.environ.get('QWEN3VL_CLIP_EPS_LOW')
 _clip_eps_high_str = os.environ.get('QWEN3VL_CLIP_EPS_HIGH')
 if (_clip_eps_low_str is None) != (_clip_eps_high_str is None):
@@ -121,14 +115,23 @@ if (_clip_eps_low_str is None) != (_clip_eps_high_str is None):
   )
 CLIP_EPS_LOW = float(_clip_eps_low_str) if _clip_eps_low_str is not None else None
 CLIP_EPS_HIGH = float(_clip_eps_high_str) if _clip_eps_high_str is not None else None
-# KL penalty coefficient against a frozen reference model (0 disables --
-# no reference model is loaded at all). Mirrors grpo_learner.py's beta,
-# using the same low-variance KL estimator as tunix/rl/common.py.
+"""
+Whether KL loss is enabled. 
+If disabled -> reference model loaded.
+Mirrors grpo_learner.py's beta. Uses the same low-variance KL estimator as tunix/rl/common.py
+"""
 KL_COEFF = float(os.environ.get('QWEN3VL_KL_COEFF', '0'))
-# Split each rollout's local batch into GLOBAL_BATCH/MINI_BATCH sequential
-# gradient updates (mini-batch epochs over one rollout, mirroring
-# grpo_learner.py's num_iterations). Unset -> 1 split (today's behavior).
+"""
+Split each rollout's local batch into GLOBAL_BATCH/MINI_BATCH sequential gradient update.
+i.e., Mini-Batch epochs over one rollout. Mirrors grpo_learner.py's `num_iterations`
+"""
 _mini_batch_size_str = os.environ.get('QWEN3VL_MINI_BATCH_SIZE')
+"""
+Split the rollout generation into LOCAL_BATCH/ROLLOUT_BATCH sequential `rollout.generate()` calls.
+Vanilla sampler's KV cache is allocated proportional to 
+the whole batch passed to one `generate()` call.
+-> A larger G can blow up per-chip memory budget at rollout even when the train step fits.
+"""
 # Split rollout generation itself into LOCAL_BATCH/ROLLOUT_BATCH sequential
 # `rollout.generate()` calls -- rollout is per-host (no cross-process
 # concatenation), so this is in *local* units, unlike QWEN3VL_MINI_BATCH_SIZE
@@ -139,14 +142,13 @@ _mini_batch_size_str = os.environ.get('QWEN3VL_MINI_BATCH_SIZE')
 # QWEN3VL_MINI_BATCH_SIZE already splits) would fit. Unset -> 1 split
 # (today's exact single-call behavior).
 _rollout_batch_size_str = os.environ.get('QWEN3VL_ROLLOUT_BATCH_SIZE')
-# Shard the per-host rollout model across ALL local chips (fsdp axis)
-# instead of replicating the whole ~16GB bf16 copy on local_devices()[0].
-# Frees ~12GB on chip 0 -- the chip that otherwise carries the full replica
-# on top of its share of the actor+optimizer, and whose memory ceiling is
-# what the step-2 train-step OOM keeps hitting. Costs per-token all-gathers
-# during decode. tp stays 1 either way (no hidden-dim sharding, preserving
-# the vision-embedding scatter correctness constraint). 0 -> today's exact
-# single-device behavior.
+"""
+if enabled, shard per-host rollout model across all local chips (fsdp axis).
+if disabled, will store the whole ~16gb bf16 copy on local_devices()[0].
+pros: save chip0 ~12gb, avoid OOM
+cons: require per-token all-gathers during decode.
+note: tp=1 is unaffected <-> no hidden-dim sharding. vision-embedding correctly stored.
+"""
 ROLLOUT_FSDP = os.environ.get('QWEN3VL_ROLLOUT_FSDP', '0') == '1'
 MAX_STEPS = int(os.environ.get('QWEN3VL_MAX_STEPS', '4'))
 CKPT_EVERY_N_STEPS = int(os.environ.get('QWEN3VL_CKPT_EVERY_N_STEPS', '2'))
@@ -173,11 +175,12 @@ CKPT_DIR = os.environ.get(
 RESUME_FROM = os.environ.get('QWEN3VL_RESUME_FROM') or None
 RESUME_FROM_STEP_STR = os.environ.get('QWEN3VL_RESUME_FROM_STEP')
 RESUME_FROM_STEP = int(RESUME_FROM_STEP_STR) if RESUME_FROM_STEP_STR else None
-# Overfit mode: when set, capture NUM_PROMPTS prompts once at start-up
-# and reuse the same batch for every training step. Used to demonstrate
-# the GRPO loop actually optimises (reward should climb toward 1.0 over
-# a few dozen steps) — mirrors gs1693's qwen3 simplereward_overfit_128
-# experiment in spirit, scaled down for this trainer.
+"""
+if overfit, capture NUM_PROMPTS prompts at start-up and reuse the same batch
+for all training steps.
+Goal: verify GRPO's optimization. reward should climb to 1.0 over a few dozen steps.
+Mirrors gs1693's qwen3 simplereward_overfit_128 experiment.
+"""
 OVERFIT = os.environ.get('QWEN3VL_OVERFIT', '0') in ('1', 'true', 'True')
 MESH_SHAPE = tuple(
     int(x) for x in os.environ.get('QWEN3VL_MESH_SHAPE', '1,1').split(',')
@@ -1020,6 +1023,29 @@ def main():
         '[step %d] rollout_sec=%.2f (engine=%s, %d completions)',
         step, time.perf_counter() - _t_roll, ROLLOUT_ENGINE, len(prompt_strs),
     )
+
+    # 3a. Host-side barrier before ANY global collective. The vanilla rollout
+    # runs eagerly on a per-host local mesh, and per-host rollout time
+    # diverges; a fast host that dispatches a global collective (the step-1
+    # allgather below, or the train step's FSDP ops) while a slow host is
+    # still inside eager encode_vision wedges that host's local TPU Execute
+    # permanently (async-dispatch deadlock — hit twice on the 8-host pod,
+    # 2026-07-12/13). The coordination-service barrier is pure host RPC (no
+    # TPU op), so it cannot wedge; a host stuck >30 min raises loudly instead.
+    _dist_client = jax_distributed.global_state.client
+    if _dist_client is not None:
+      logger.info('[step %d] waiting at post-rollout barrier', step)
+      _t_bar = time.perf_counter()
+      _dist_client.wait_at_barrier(f'post_rollout_{step}', 1_800_000)
+      logger.info(
+          '[step %d] post-rollout barrier_sec=%.2f',
+          step, time.perf_counter() - _t_bar,
+      )
+    else:
+      logger.warning(
+          '[step %d] NO distributed client -- post-rollout barrier skipped,'
+          ' async-dispatch deadlock protection is OFF', step,
+      )
 
     # 3b. One-time cluster-wide assertion that every host padded the
     # prompt to the same forced length. The Phase 4 silent-death failure
