@@ -224,6 +224,71 @@ def compute_grid_data(grid_thw, spec: "VisionModelConfig") -> VisionGridData:
   )
 
 
+def pad_vision_inputs(
+    pixel_values: "np.ndarray | jax.Array",
+    data: VisionGridData,
+    *,
+    target_patches: int,
+    target_windows: int,
+    target_hw: int,
+) -> "tuple[jax.Array, VisionGridData]":
+  """Pad pixel_values + VisionGridData to fixed shapes for a multi-host rollout.
+
+  WHY: in an SPMD rollout every host encodes its *own* image shard, whose patch
+  count, attention-window count and hw (pos-embed) count all vary with the
+  images it happened to receive. Under an FSDP-sharded rollout model the vision
+  forward runs eagerly and issues a cross-host collective per primitive, so
+  hosts that compile differently-shaped vision graphs desynchronise and
+  deadlock (worker 0 stuck mid-``encode_vision`` while the rest have moved on).
+  Padding every ragged dimension to a fixed size makes all hosts run the
+  identical graph. This is the vision analogue of ``forced_prompt_length``.
+
+  The padded patches are made numerically inert:
+    * they occupy their OWN attention window -- an extra ``cu_seqlens`` boundary
+      at ``target_patches`` isolates them from every real patch
+      (``_create_attention_mask`` would otherwise argmax them into window 0);
+    * ``pos_embed_gather`` for the pad region is 0 (its output is discarded);
+    * RoPE is identity there (cos=1, sin=0);
+    * the text-injection site (``_inject`` in model.py) already drops surplus
+      vision embeddings via ``size=num_vis, fill_value=-1``, so padded patches
+      never reach the language model.
+
+  Caps must satisfy ``target_windows >= real_windows + 1`` (room for the pad
+  window) and be identical across hosts. Derive them from the rollout config
+  (max images/prompt * max patches/image at ``QWEN3VL_MAX_IMAGE_SIZE``).
+
+  Returns padded ``(pixel_values, VisionGridData)``.
+  """
+  n = int(pixel_values.shape[0])
+  w = int(data.cu_seqlens.shape[0])          # real windows + 1
+  hw = int(data.pos_embed_idx.shape[1])
+  if n > target_patches or w > target_windows or hw > target_hw:
+    raise ValueError(
+        'vision shard exceeds forced caps: '
+        f'patches {n}/{target_patches}, cu_seqlens {w}/{target_windows}, '
+        f'hw {hw}/{target_hw}. Raise the caps (they must bound the largest '
+        'per-host image shard).'
+    )
+  dp = target_patches - n
+  pv = jnp.pad(jnp.asarray(pixel_values), [(0, dp), (0, 0)])
+  cos = jnp.pad(data.cos, [(0, dp), (0, 0)], constant_values=1.0)
+  sin = jnp.pad(data.sin, [(0, dp), (0, 0)], constant_values=0.0)
+  gather = jnp.pad(data.pos_embed_gather, [(0, dp)])            # -> index 0
+  idx = jnp.pad(data.pos_embed_idx, [(0, 0), (0, target_hw - hw)])
+  wts = jnp.pad(data.pos_embed_weights, [(0, 0), (0, target_hw - hw)])
+  # Close the pad window at target_patches, then fill to the fixed window count
+  # with target_patches (yielding empty [target_patches, target_patches) windows
+  # that own no positions). ``data.cu_seqlens`` currently ends at n.
+  fill = jnp.full(
+      (target_windows + 1 - w,), target_patches, dtype=data.cu_seqlens.dtype
+  )
+  cu = jnp.concatenate([data.cu_seqlens, fill])
+  return pv, VisionGridData(
+      cos=cos, sin=sin, cu_seqlens=cu,
+      pos_embed_idx=idx, pos_embed_weights=wts, pos_embed_gather=gather,
+  )
+
+
 @dataclasses.dataclass
 class VisionModelConfig:
   hidden_size: int

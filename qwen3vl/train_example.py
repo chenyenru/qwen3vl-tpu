@@ -116,10 +116,28 @@ def _maybe_initialize_jax_distributed():
   timeout_seconds = int(
       os.environ.get('TUNIX_JAX_DISTRIBUTED_INIT_TIMEOUT_SECONDS', '300')
   )
-  logger.info(
-      'Initializing JAX distributed runtime with automatic cluster detection.'
-  )
-  jax.distributed.initialize(initialization_timeout=timeout_seconds)
+  coordinator_address = os.environ.get('JAX_COORDINATOR_ADDRESS')
+  num_processes = os.environ.get('JAX_PROCESS_COUNT')
+  process_id = os.environ.get('JAX_PROCESS_ID')
+  if coordinator_address and num_processes and process_id:
+    logger.info(
+        'Initializing JAX distributed runtime explicitly: '
+        'coordinator=%s process_id=%s/%s.',
+        coordinator_address,
+        process_id,
+        num_processes,
+    )
+    jax.distributed.initialize(
+        coordinator_address=coordinator_address,
+        num_processes=int(num_processes),
+        process_id=int(process_id),
+        initialization_timeout=timeout_seconds,
+    )
+  else:
+    logger.info(
+        'Initializing JAX distributed runtime with automatic cluster detection.'
+    )
+    jax.distributed.initialize(initialization_timeout=timeout_seconds)
 
 # ---------------------------------------------------------------------------
 # Model ID / directory resolution

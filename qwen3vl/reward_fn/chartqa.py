@@ -45,6 +45,11 @@ _ANSWER_RE = re.compile(
 
 _NUMERIC_TOKEN_RE = re.compile(r"-?\d+(?:[,\d]*)(?:\.\d+)?")
 
+_BOOLEAN_ALIASES = {
+    "true": "yes",
+    "false": "no",
+}
+
 
 def _extract_answer(completion: str) -> str:
   """Pull text from <answer>...</answer>; fall back to the whole completion."""
@@ -59,7 +64,7 @@ def _normalize_text(s: str) -> str:
   s = s.strip().lower()
   s = re.sub(r"\s+", " ", s)
   s = s.rstrip(".,!?;:")
-  return s
+  return _BOOLEAN_ALIASES.get(s, s)
 
 
 def _parse_number(s: str):

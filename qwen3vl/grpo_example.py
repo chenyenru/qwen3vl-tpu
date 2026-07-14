@@ -28,6 +28,7 @@ Usage::
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import socket
@@ -170,6 +171,10 @@ RUN_ID = os.environ.get('QWEN3VL_RUN_ID', 'default')
 CKPT_DIR = os.environ.get(
     'QWEN3VL_CKPT_DIR', '/tmp/qwen3vl_grpo_chartqa_ckpts'
 )
+SAMPLE_DUMP_DIR = os.environ.get('QWEN3VL_SAMPLE_DUMP_DIR')
+if SAMPLE_DUMP_DIR is None:
+  SAMPLE_DUMP_DIR = os.path.join(os.path.dirname(CKPT_DIR), 'samples')
+SAMPLE_DUMP_ENABLED = SAMPLE_DUMP_DIR not in ('', '0', 'false', 'False')
 # Optional resume-from-checkpoint: point at a manager directory (the
 # parent of step subdirs) and pass the step number separately. Only
 # model params are restored — optimizer state is NOT saved by this
@@ -366,6 +371,50 @@ def _generate_in_chunks(
       logprobs=None,
       prompt_seq_len=prompt_seq_len,
   )
+
+
+def _dump_step_samples(
+    step: int,
+    batch: list[dict[str, Any]],
+    prompt_strs: list[str],
+    completions: list[str],
+    answer_rewards: np.ndarray,
+    format_rewards: np.ndarray,
+    rewards: np.ndarray,
+) -> None:
+  """Append grouped rollout samples for offline reward/prompt analysis."""
+  if not SAMPLE_DUMP_ENABLED:
+    return
+
+  os.makedirs(SAMPLE_DUMP_DIR, exist_ok=True)
+  path = os.path.join(
+      SAMPLE_DUMP_DIR, f'process_{jax.process_index():05d}.jsonl'
+  )
+  with open(path, 'a', encoding='utf-8') as f:
+    for prompt_idx, item in enumerate(batch):
+      lo = prompt_idx * NUM_GENERATIONS
+      hi = lo + NUM_GENERATIONS
+      responses = []
+      for generation_idx, idx in enumerate(range(lo, hi)):
+        responses.append({
+            'generation_index': generation_idx,
+            'text': completions[idx],
+            'answer_reward': float(answer_rewards[idx]),
+            'format_reward': float(format_rewards[idx]),
+            'reward': float(rewards[idx]),
+        })
+      f.write(json.dumps({
+          'run_id': RUN_ID,
+          'step': step,
+          'process_index': jax.process_index(),
+          'process_count': jax.process_count(),
+          'prompt_index': prompt_idx,
+          'num_generations': NUM_GENERATIONS,
+          'question': item['question'],
+          'label': item['label'],
+          'prompt': prompt_strs[lo],
+          'responses': responses,
+      }, ensure_ascii=False) + '\n')
 
 
 def _block_until_ready(tree: Any) -> None:
@@ -1331,6 +1380,16 @@ def main():
         dtype=np.float32,
     )
     rewards = answer_rewards + format_rewards
+
+    _dump_step_samples(
+        step,
+        batch,
+        prompt_strs,
+        rollout_out.text,
+        answer_rewards,
+        format_rewards,
+        rewards,
+    )
 
     # Diagnostic: show what the model actually produced for the first
     # completion so we can tell empty/truncated/no-format apart.

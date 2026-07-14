@@ -66,6 +66,19 @@ class CheckAnswerTest(unittest.TestCase):
     )
     self.assertEqual(rewards, [1.0])
 
+  def test_boolean_aliases_match_yes_no(self):
+    rewards = chartqa.check_answer(
+        prompts=[None, None, None, None],
+        completions=[
+            _wrap("true"),
+            _wrap("false"),
+            _wrap("Yes"),
+            _wrap("No"),
+        ],
+        label=[["Yes"], ["No"], ["true"], ["false"]],
+    )
+    self.assertEqual(rewards, [1.0, 1.0, 1.0, 1.0])
+
   def test_label_is_string_not_list(self):
     # The HF schema is list[str] but some callers may pass a single str.
     rewards = chartqa.check_answer(

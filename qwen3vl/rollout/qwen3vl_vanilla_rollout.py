@@ -34,7 +34,9 @@ never called on this rollout; it raises ``NotImplementedError`` for now.
 from __future__ import annotations
 
 import functools
+import logging
 import operator
+import time
 from typing import Any, Optional, Sequence, Tuple
 
 from flax import nnx
@@ -46,6 +48,8 @@ from qwen3vl import sampler as qwen3vl_sampler_lib
 from tunix.rl import reshard
 from tunix.rl import utils
 from tunix.rl.rollout import base_rollout
+
+logger = logging.getLogger(__name__)
 
 
 def _gather_non_addressable_leaf(value: Any) -> Any:
@@ -111,6 +115,13 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
       **kwargs,
   ) -> base_rollout.RolloutOutput:
     """Generate completions for ``prompts``, optionally with images."""
+    rollout_start = time.perf_counter()
+    logger.info(
+        '[rollout] proc=%d stage=generate_start prompts=%d max_tokens=%d',
+        jax.process_index(),
+        len(prompts),
+        rollout_config.max_tokens_to_generate,
+    )
     images = kwargs.get('images')
     if images is None:
       images = self.consume_pending_images()
@@ -135,6 +146,12 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
     else:  # jax.Array — fold into a Python int for the sampler's PRNGKey path.
       seed_int = int(np.array(jax.random.bits(seed, shape=(), dtype=jax.numpy.uint32)))
 
+    logger.info(
+        '[rollout] proc=%d stage=sampler_generate_start images=%s elapsed_sec=%.2f',
+        jax.process_index(),
+        images is not None,
+        time.perf_counter() - rollout_start,
+    )
     out = self._sampler.generate_with_tokens(
         prompts=prompts,
         max_new_tokens=rollout_config.max_tokens_to_generate,
@@ -149,9 +166,21 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
         # same multiple-of-128 boundary regardless of local data shard.
         forced_prompt_length=rollout_config.max_prompt_length,
     )
+    logger.info(
+        '[rollout] proc=%d stage=sampler_generate_done elapsed_sec=%.2f',
+        jax.process_index(),
+        time.perf_counter() - rollout_start,
+    )
 
     target_prompt_len = rollout_config.max_prompt_length
     prompt_tokens = out['prompt_tokens']
+    logger.info(
+        '[rollout] proc=%d stage=prompt_token_pad_start prompt_shape=%s target=%d elapsed_sec=%.2f',
+        jax.process_index(),
+        getattr(prompt_tokens, 'shape', None),
+        target_prompt_len,
+        time.perf_counter() - rollout_start,
+    )
     if target_prompt_len > prompt_tokens.shape[1]:
       pad_value = self.pad_id()
       pad_width = target_prompt_len - prompt_tokens.shape[1]
@@ -163,6 +192,12 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
     elif target_prompt_len < prompt_tokens.shape[1]:
       prompt_tokens = prompt_tokens[:, -target_prompt_len:]
 
+    logger.info(
+        '[rollout] proc=%d stage=generate_done prompt_shape=%s elapsed_sec=%.2f',
+        jax.process_index(),
+        getattr(prompt_tokens, 'shape', None),
+        time.perf_counter() - rollout_start,
+    )
     return base_rollout.RolloutOutput(
         text=out['texts'],
         logits=None,
