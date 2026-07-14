@@ -30,6 +30,9 @@ from __future__ import annotations
 
 import logging
 import os
+import socket
+import subprocess
+import threading
 import time
 from typing import Any
 
@@ -163,7 +166,7 @@ CKPT_MAX_TO_KEEP = int(os.environ.get('QWEN3VL_CKPT_MAX_TO_KEEP', '3'))
 # global flag, NOT is_primary, so every process compiles the same graph) but
 # only process 0 calls wandb.init/log. Auth: WANDB_API_KEY; project: WANDB_PROJECT.
 WANDB_ENABLED = os.environ.get('QWEN3VL_WANDB', '0') == '1'
-
+RUN_ID = os.environ.get('QWEN3VL_RUN_ID', 'default')
 CKPT_DIR = os.environ.get(
     'QWEN3VL_CKPT_DIR', '/tmp/qwen3vl_grpo_chartqa_ckpts'
 )
@@ -365,6 +368,198 @@ def _generate_in_chunks(
   )
 
 
+def _block_until_ready(tree: Any) -> None:
+  """Wait for all pending JAX work represented by arrays in a pytree."""
+  for leaf in jax.tree.leaves(tree):
+    block_until_ready = getattr(leaf, 'block_until_ready', None)
+    if block_until_ready is not None:
+      block_until_ready()
+
+  # Wait for pending side-effectful JAX computations as well.
+  jax.effects_barrier()
+
+
+_MODEL_LOAD_BARRIER_TIMEOUT_MS = int(
+    os.environ.get('QWEN3VL_MODEL_LOAD_BARRIER_TIMEOUT_MS', '180000')
+)
+
+_POST_ROLLOUT_BARRIER_TIMEOUT_MS = int(
+    os.environ.get(
+        'QWEN3VL_POST_ROLLOUT_BARRIER_TIMEOUT_MS',
+        '180000',  # 3 minutes
+    )
+)
+
+
+def _start_pyspy_timeout(stage: str, timeout_sec: int):
+  """Dump this process with py-spy if a stage does not complete in time."""
+  if os.environ.get('QWEN3VL_MODEL_LOAD_PYSPY', '1') != '1':
+    return lambda: None
+  if timeout_sec <= 0:
+    return lambda: None
+
+  done = threading.Event()
+  pid = os.getpid()
+  proc = jax.process_index()
+  worker_id = os.environ.get('JAX_PROCESS_ID', 'unknown')
+  pyspy = os.environ.get(
+      'PYSPY', '/home/rebecca/.venvs/qwen3vl-grpo-vllm/bin/py-spy'
+  )
+  out_path = (
+      f'/tmp/qwen3vl_pyspy_{RUN_ID}_{stage}_'
+      f'jaxproc{proc}_worker{worker_id}_pid{pid}.txt'
+  )
+
+  def _dump_if_still_waiting():
+    if done.wait(timeout_sec):
+      return
+    logger.error(
+        '[pyspy timeout] stage=%s marker not reached after %ds; '
+        'dumping pid=%d to %s identity=%s',
+        stage,
+        timeout_sec,
+        pid,
+        out_path,
+        _runtime_identity(),
+    )
+    cmd = ['sudo', pyspy, 'dump', '--pid', str(pid), '--native']
+    try:
+      with open(out_path, 'w', encoding='utf-8') as f:
+        f.write(
+            f'stage={stage} pid={pid} proc={proc} '
+            f'worker={worker_id} identity={_runtime_identity()}\n'
+        )
+        f.flush()
+        subprocess.run(
+            cmd,
+            stdout=f,
+            stderr=subprocess.STDOUT,
+            timeout=int(os.environ.get('QWEN3VL_PYSPY_TIMEOUT_SEC', '180')),
+            check=False,
+        )
+    except Exception:
+      logger.exception(
+          '[pyspy timeout] failed to dump stage=%s pid=%d to %s',
+          stage,
+          pid,
+          out_path,
+      )
+
+  threading.Thread(
+      target=_dump_if_still_waiting,
+      name=f'pyspy-timeout-{stage}',
+      daemon=True,
+  ).start()
+  return done.set
+
+
+def _runtime_identity() -> str:
+  """Returns process/env identity for multi-host barrier diagnostics."""
+  env_keys = (
+      'TPU_WORKER_ID',
+      'TPU_WORKER_HOSTNAMES',
+      'MEGASCALE_COORDINATOR_ADDRESS',
+      'JAX_COORDINATOR_ADDRESS',
+      'JAX_PROCESS_ID',
+      'JAX_PROCESS_COUNT',
+      'QWEN3VL_RUN_ID',
+      'RUN_NAME',
+  )
+  env = ' '.join(f'{k}={os.environ.get(k)!r}' for k in env_keys)
+  return (
+      f'host={socket.gethostname()} '
+      f'jax_proc={jax.process_index()}/{jax.process_count()} '
+      f'local_devices={jax.local_device_count()} devices={jax.device_count()} '
+      f'{env}'
+  )
+
+
+def _post_rollout_barrier(step: int) -> None:
+  if jax.process_count() == 1:
+    return
+
+  client = jax_distributed.global_state.client
+  if client is None:
+    raise RuntimeError(
+        'Multi-host run has no JAX distributed coordination client.'
+    )
+
+  barrier_name = f'{RUN_ID}_post_rollout_{step}'
+  proc = jax.process_index()
+
+  logger.info(
+      '[step %d] BARRIER ARRIVAL name=%s proc=%d/%d identity=%s',
+      step,
+      barrier_name,
+      proc,
+      jax.process_count(),
+      _runtime_identity(),
+  )
+
+  start = time.perf_counter()
+  try:
+    client.wait_at_barrier(
+        barrier_name,
+        _POST_ROLLOUT_BARRIER_TIMEOUT_MS,
+    )
+  except Exception:
+    logger.exception(
+        '[step %d] BARRIER FAILED name=%s proc=%d/%d elapsed_sec=%.2f '
+        'identity=%s',
+        step,
+        barrier_name,
+        proc,
+        jax.process_count(),
+        time.perf_counter() - start,
+        _runtime_identity(),
+    )
+    raise
+
+  logger.info(
+      '[step %d] BARRIER EXIT name=%s proc=%d/%d elapsed_sec=%.2f '
+      'identity=%s',
+      step,
+      barrier_name,
+      proc,
+      jax.process_count(),
+      time.perf_counter() - start,
+      _runtime_identity(),
+  )
+
+def _host_barrier(name: str) -> None:
+  """Synchronize JAX processes through the coordination service.
+
+  This is deliberately a host-side barrier rather than a TPU collective. It
+  makes every process enter distributed model-loading phases in the same order
+  and gives the logs a precise last-completed phase when one process stalls.
+  """
+  if jax.process_count() == 1:
+    return
+
+  client = jax_distributed.global_state.client
+  if client is None:
+    raise RuntimeError(
+        f'Multi-host run has no distributed client before barrier {name!r}.'
+    )
+  
+  barrier_name = f'{RUN_ID}_{name}'
+
+  logger.info(
+      '[model-load barrier] entering %s proc=%d/%d identity=%s',
+      barrier_name,
+      jax.process_index(),
+      jax.process_count(),
+      _runtime_identity(),
+  )
+  start = time.perf_counter()
+  client.wait_at_barrier(barrier_name, _MODEL_LOAD_BARRIER_TIMEOUT_MS)
+  logger.info(
+      '[model-load barrier] exited %s proc=%d elapsed_sec=%.2f identity=%s',
+      barrier_name,
+      jax.process_index(),
+      time.perf_counter() - start,
+      _runtime_identity(),
+  )
 # ---------------------------------------------------------------------------
 # Loss
 # ---------------------------------------------------------------------------
@@ -757,7 +952,35 @@ def main():
   # rollouts every step, so we disable it for the whole run. 4B params at
   # bf16 on 32 v5p chips fits comfortably without remat for our smoke.
   config.remat_config = model_lib.RematConfig.NONE
+
+  # Keep every process in the same initialization phase. In particular,
+  # create_model_from_safe_tensors() internally enters multihost assertions;
+  # if one process is still resolving/downloading files while another enters
+  # those assertions, the latter can wait indefinitely.
+  _host_barrier('model_load_00_before_resolve')
   model_dir = resolve_model_dir(MODEL_ID)
+  logger.info(
+      '[preload] proc=%d/%d model_id=%r model_dir=%r model_size=%s '
+      'mesh_shape=%s device_count=%d local_device_count=%d',
+      jax.process_index(),
+      jax.process_count(),
+      MODEL_ID,
+      model_dir,
+      MODEL_SIZE,
+      MESH_SHAPE,
+      jax.device_count(),
+      jax.local_device_count(),
+  )
+  logger.info(
+      '[preload] proc=%d local_devices=%s',
+      jax.process_index(),
+      [
+          (d.id, d.process_index, d.platform, d.device_kind)
+          for d in jax.local_devices()
+      ],
+  )
+  _host_barrier('model_load_01_after_resolve')
+
   logger.info(
       'Loading Qwen3-VL from %s on mesh %s (proc %d/%d)',
       model_dir,
@@ -770,9 +993,21 @@ def main():
     mesh = jax.sharding.Mesh(devices, ('fsdp', 'tp'))
   else:
     mesh = jax.make_mesh(MESH_SHAPE, ('fsdp', 'tp'))
-  model = params_lib.create_model_from_safe_tensors(
-      model_dir, config, mesh=mesh, dtype=jnp.bfloat16
+
+  actor_pyspy_done = _start_pyspy_timeout(
+      'actor_load',
+      int(os.environ.get('QWEN3VL_ACTOR_LOAD_PYSPY_TIMEOUT_SEC', '900')),
   )
+  try:
+    _host_barrier('model_load_02_before_actor')
+    model = params_lib.create_model_from_safe_tensors(
+        model_dir, config, mesh=mesh, dtype=jnp.bfloat16
+    )
+    _block_until_ready(nnx.state(model, nnx.Param))
+    logger.info('[model] actor loaded proc=%d', jax.process_index())
+    _host_barrier('model_load_03_after_actor')
+  finally:
+    actor_pyspy_done()
   show_hbm_usage()
 
   # Frozen KL reference model -- loaded from the pretrained weights directly
@@ -782,9 +1017,13 @@ def main():
   ref_model = None
   if KL_COEFF > 0:
     logger.info('[kl] loading frozen reference model (kl_coeff=%.4g)', KL_COEFF)
+    _host_barrier('model_load_04_before_reference')
     ref_model = params_lib.create_model_from_safe_tensors(
         model_dir, config, mesh=mesh, dtype=jnp.bfloat16
     )
+    _block_until_ready(nnx.state(ref_model, nnx.Param))
+    logger.info('[model] reference loaded proc=%d', jax.process_index())
+    _host_barrier('model_load_05_after_reference')
     show_hbm_usage()
 
   # Optional warm-start from a previous checkpoint. Restores ONLY model
@@ -892,9 +1131,13 @@ def main():
         jax.local_devices()[0],
         jax.process_index(),
     )
+    _host_barrier('model_load_06_before_vanilla_rollout')
     rollout_model = params_lib.create_model_from_safe_tensors(
         model_dir, config, mesh=rollout_mesh, dtype=jnp.bfloat16
     )
+    _block_until_ready(nnx.state(rollout_model, nnx.Param))
+    logger.info('[model] vanilla rollout copy loaded proc=%d', jax.process_index())
+    _host_barrier('model_load_07_after_vanilla_rollout')
     rollout = qwen3vl_vanilla_rollout.Qwen3VLVanillaRollout(
         model=rollout_model,
         processor=processor,
@@ -1020,33 +1263,34 @@ def main():
         rollout, prompt_strs, images, rollout_config, ROLLOUT_SPLITS
     )
     logger.info(
-        '[step %d] rollout_sec=%.2f (engine=%s, %d completions)',
-        step, time.perf_counter() - _t_roll, ROLLOUT_ENGINE, len(prompt_strs),
+      '[step %d] before rollout drain proc=%d/%d',
+      step,
+      jax.process_index(),
+      jax.process_count(),
     )
 
-    # 3a. Host-side barrier before ANY global collective. The vanilla rollout
-    # runs eagerly on a per-host local mesh, and per-host rollout time
-    # diverges; a fast host that dispatches a global collective (the step-1
-    # allgather below, or the train step's FSDP ops) while a slow host is
-    # still inside eager encode_vision wedges that host's local TPU Execute
-    # permanently (async-dispatch deadlock — hit twice on the 8-host pod,
-    # 2026-07-12/13). The coordination-service barrier is pure host RPC (no
-    # TPU op), so it cannot wedge; a host stuck >30 min raises loudly instead.
-    _dist_client = jax_distributed.global_state.client
-    if _dist_client is not None:
-      logger.info('[step %d] waiting at post-rollout barrier', step)
-      _t_bar = time.perf_counter()
-      _dist_client.wait_at_barrier(f'post_rollout_{step}', 1_800_000)
-      logger.info(
-          '[step %d] post-rollout barrier_sec=%.2f',
-          step, time.perf_counter() - _t_bar,
-      )
-    else:
-      logger.warning(
-          '[step %d] NO distributed client -- post-rollout barrier skipped,'
-          ' async-dispatch deadlock protection is OFF', step,
-      )
+    _block_until_ready({
+      'tokens': rollout_out.tokens,
+      'prompt_tokens': rollout_out.left_padded_prompt_tokens,
+    })
+    local_rollout_sec = time.perf_counter() - _t_roll
 
+    logger.info(
+        '[step %d] local rollout complete sec=%.2f proc=%d/%d',
+        step,
+        local_rollout_sec,
+        jax.process_index(),
+        jax.process_count(),
+    )
+
+
+    _post_rollout_barrier(step)
+    
+    logger.info(
+        '[step %d] all hosts completed rollout; local_rollout_sec=%.2f',
+        step,
+        local_rollout_sec,
+    )
     # 3b. One-time cluster-wide assertion that every host padded the
     # prompt to the same forced length. The Phase 4 silent-death failure
     # mode was per-process prompt-length divergence → different compiled
@@ -1233,7 +1477,17 @@ def main():
               ent_stats)
           chunk_metrics.append((aux_h, float(gnorm)))
           resp_lens.append(np.asarray(e.completion_mask).sum(axis=1))
-    rollout.sync_from_actor(nnx.state(model, nnx.Param))
+    actor_params = nnx.state(model, nnx.Param)
+
+    # Ensure the global-mesh training update has completed before starting
+    # a copy into the local rollout mesh.
+    logger.info('[step %d] syncing rollout weights', step)
+    _block_until_ready(actor_params)
+    rollout.sync_from_actor(actor_params)
+
+    # Ensure rollout weights are ready before the next generation step.
+    logger.info('[step %d] draining train work', step)
+    _block_until_ready(nnx.state(rollout_model, nnx.Param))
     logger.info('[step %d] loss=%.4f', step, float(last_loss))
     if WANDB_ENABLED and is_primary and wandb is not None:
       _log_wandb_step(
