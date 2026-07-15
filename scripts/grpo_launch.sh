@@ -62,6 +62,52 @@ echo "[grpo] lr_warmup_steps=${QWEN3VL_LR_WARMUP_STEPS:-0}  kl_coeff=${QWEN3VL_K
 echo "[grpo] ckpt=$QWEN3VL_CKPT_DIR"
 echo "[grpo] jax_cache=$JAX_COMPILATION_CACHE_DIR  local_log=$LOCAL_LOG_DIR/launcher.log"
 
+# Keep the local TPU monitor stack armed for every launcher-driven run. The
+# run itself writes one log per worker at $REMOTE_LOG; these helpers watch
+# worker 0 and tear down/capture evidence when the pod wedges.
+if [ "${QWEN3VL_START_GRPOMON:-1}" = "1" ]; then
+  RUN_SAFE="${RUN_NAME//[^A-Za-z0-9_.-]/_}"
+  MONITOR_DIR="$LOCAL_LOG_DIR/grpomon"
+  mkdir -p "$MONITOR_DIR" "$HOME/.grpomon"
+
+  # Restart old monitors so they watch this run's fresh log rather than a
+  # stale path from a previous launch. Patterns are anchored to the script
+  # process itself, not this wrapper command line.
+  if [ "${QWEN3VL_RESTART_GRPOMON:-1}" = "1" ]; then
+    for pat in \
+      '^bash .*/device_watchdog[.]sh$' \
+      '^bash .*/stall_watchdog[.]sh$' \
+      '^bash .*/pyspy_on_stall[.]sh$'; do
+      while read -r pid; do
+        [ -n "$pid" ] && kill "$pid" >/dev/null 2>&1 || true
+      done < <(pgrep -f "$pat" 2>/dev/null || true)
+    done
+  fi
+
+  nohup env LOG="$REMOTE_LOG" WD_LOG="$MONITOR_DIR/device_watchdog.out" \
+    TPU_NAME="$TPU_NAME" ZONE="$ZONE" \
+    bash "$HOME/bin/device_watchdog.sh" >/dev/null 2>&1 &
+  DEVICE_WATCHDOG_PID=$!
+
+  nohup env LOG="$REMOTE_LOG" WD_LOG="$MONITOR_DIR/stall_watchdog.out" \
+    STALL_SECS="${QWEN3VL_STALL_WATCHDOG_SECS:-2700}" \
+    TPU_NAME="$TPU_NAME" ZONE="$ZONE" NUM_WORKERS="$NUM_WORKERS" \
+    bash "$HOME/.grpomon/stall_watchdog.sh" >/dev/null 2>&1 &
+  STALL_WATCHDOG_PID=$!
+
+  nohup env LOG="$REMOTE_LOG" \
+    SILENT_SECS="${QWEN3VL_PYSPY_SILENT_SECS:-720}" \
+    OUT="$HOME/.grpomon/pyspy_${DATE_TIME_STR}_${RUN_SAFE}" \
+    TPU_NAME="$TPU_NAME" ZONE="$ZONE" NUM_WORKERS="$NUM_WORKERS" \
+    bash "$HOME/.grpomon/pyspy_on_stall.sh" >"$MONITOR_DIR/pyspy_on_stall.out" 2>&1 &
+  PYSPY_WATCHDOG_PID=$!
+
+  echo "[grpo] grpomon monitors started: device=$DEVICE_WATCHDOG_PID stall=$STALL_WATCHDOG_PID pyspy=$PYSPY_WATCHDOG_PID"
+  echo "[grpo] grpomon logs=$MONITOR_DIR"
+else
+  echo "[grpo] grpomon monitors disabled (QWEN3VL_START_GRPOMON=0)"
+fi
+
 # Optional exports (only emitted when set) ------------------------------------
 SYS_PROMPT_EXPORT=""
 if [ -n "${QWEN3VL_SYSTEM_PROMPT:-}" ]; then
@@ -87,6 +133,18 @@ if [ -n "${QWEN3VL_ROLLOUT_BATCH_SIZE:-}" ]; then
   ROLLOUT_BATCH_EXPORT="export QWEN3VL_ROLLOUT_BATCH_SIZE='${QWEN3VL_ROLLOUT_BATCH_SIZE}';"
   echo "[grpo] rollout_batch_size=$QWEN3VL_ROLLOUT_BATCH_SIZE"
 fi
+DEBUG_EXPORT_LINES=""
+for name in \
+  QWEN3VL_DUMP_ROLLOUT_INPUTS \
+  QWEN3VL_DISABLE_CHUNKED_PREFILL \
+  QWEN3VL_PREFILL_CHUNK_SIZE \
+  QWEN3VL_POST_ROLLOUT_BARRIER_TIMEOUT_MS \
+  QWEN3VL_ROLLOUT_HEARTBEAT_SEC; do
+  if [ -n "${!name:-}" ]; then
+    DEBUG_EXPORT_LINES="${DEBUG_EXPORT_LINES} export ${name}='${!name}';"
+    echo "[grpo] ${name}=${!name}"
+  fi
+done
 # Only forward WANDB_API_KEY when it's set in the launch env; otherwise leave it
 # unset on the workers so wandb falls back to ~/.netrc (from `wandb login` on
 # worker 0). Forcing an empty value would clobber that netrc lookup.
@@ -134,22 +192,27 @@ REMOTE_CMD="set -euo pipefail; \
   export WANDB_ENTITY='${WANDB_ENTITY:-}'; \
   export WANDB_MODE='${WANDB_MODE:-online}'; \
   export RUN_NAME='${RUN_NAME:-qwen3vl-grpo}'; \
+  export QWEN3VL_RUN_ID='${RUN_NAME:-qwen3vl-grpo}'; \
   ${SYS_PROMPT_EXPORT} \
   ${RESUME_EXPORT_LINES} \
   ${CLIP_EXPORT_LINES} \
   ${MINI_BATCH_EXPORT} \
   ${ROLLOUT_BATCH_EXPORT} \
+  ${DEBUG_EXPORT_LINES} \
   if [ -d '${REPO_DIR}' ]; then cd '${REPO_DIR}'; fi; \
+  set +e; \
   '${VENV_PYTHON}' -m qwen3vl.grpo_example > ${REMOTE_LOG} 2>&1; \
   exit_code=\$?; \
+  set -e; \
   echo \\\"[\$(hostname)] exit=\${exit_code}; log=${REMOTE_LOG}\\\"; \
   tail -40 ${REMOTE_LOG}; \
   exit \${exit_code}"
 
 echo "[grpo] launching on all $NUM_WORKERS workers (batched ssh)"
+REMOTE_SHELL_CMD=$(printf 'bash -lc %q' "$REMOTE_CMD")
 gcloud alpha compute tpus tpu-vm ssh "$TPU_NAME" --zone="$ZONE" \
   --worker=all --batch-size="$NUM_WORKERS" \
-  --command="bash -lc \"${REMOTE_CMD}\"" \
+  --command="$REMOTE_SHELL_CMD" \
   2>&1 | tee "$LOCAL_LOG_DIR/launcher.log"
 
 echo "[grpo] done. checkpoints under: $QWEN3VL_CKPT_DIR"
