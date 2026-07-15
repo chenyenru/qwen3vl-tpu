@@ -321,6 +321,7 @@ def _generate_in_chunks(
     images: list[Any],
     rollout_config: base_rollout.RolloutConfig,
     num_splits: int,
+    step: int | None = None,
 ) -> base_rollout.RolloutOutput:
   """Splits rollout generation into `num_splits` sequential calls.
 
@@ -334,9 +335,27 @@ def _generate_in_chunks(
   concatenating. Identical to a single call when num_splits == 1.
   """
   if num_splits == 1:
-    return rollout.generate(
+    start = time.perf_counter()
+    logger.info(
+        '[step %s] rollout chunk 1/1 start proc=%d prompts=%d seed=%s',
+        step if step is not None else '?',
+        jax.process_index(),
+        len(prompt_strs),
+        rollout_config.seed,
+    )
+    out = rollout.generate(
         prompts=prompt_strs, rollout_config=rollout_config, images=images
     )
+    logger.info(
+        '[step %s] rollout chunk 1/1 done proc=%d elapsed_sec=%.2f '
+        'prompt_seq_len=%s completions=%d',
+        step if step is not None else '?',
+        jax.process_index(),
+        time.perf_counter() - start,
+        getattr(out, 'prompt_seq_len', None),
+        len(getattr(out, 'text', ()) or ()),
+    )
+    return out
   local_batch_size = len(prompt_strs)
   chunk_size = local_batch_size // num_splits
   base_seed = rollout_config.seed
@@ -347,10 +366,36 @@ def _generate_in_chunks(
   for i in range(num_splits):
     lo, hi = i * chunk_size, (i + 1) * chunk_size
     rollout_config.seed = base_seed * 1000 + i
+    start = time.perf_counter()
+    logger.info(
+        '[step %s] rollout chunk %d/%d start proc=%d range=[%d,%d) '
+        'prompts=%d seed=%s',
+        step if step is not None else '?',
+        i + 1,
+        num_splits,
+        jax.process_index(),
+        lo,
+        hi,
+        hi - lo,
+        rollout_config.seed,
+    )
     out = rollout.generate(
         prompts=prompt_strs[lo:hi],
         rollout_config=rollout_config,
         images=images[lo:hi],
+    )
+    logger.info(
+        '[step %s] rollout chunk %d/%d done proc=%d range=[%d,%d) '
+        'elapsed_sec=%.2f prompt_seq_len=%s completions=%d',
+        step if step is not None else '?',
+        i + 1,
+        num_splits,
+        jax.process_index(),
+        lo,
+        hi,
+        time.perf_counter() - start,
+        getattr(out, 'prompt_seq_len', None),
+        len(getattr(out, 'text', ()) or ()),
     )
     texts.extend(out.text)
     tokens.extend(out.tokens)
@@ -435,7 +480,7 @@ _MODEL_LOAD_BARRIER_TIMEOUT_MS = int(
 _POST_ROLLOUT_BARRIER_TIMEOUT_MS = int(
     os.environ.get(
         'QWEN3VL_POST_ROLLOUT_BARRIER_TIMEOUT_MS',
-        '180000',  # 3 minutes
+        '1800000',  # 30 minutes
     )
 )
 
@@ -1309,7 +1354,7 @@ def main():
     logger.info('[step %d] rolling out %d completions', step, len(prompt_strs))
     _t_roll = time.perf_counter()
     rollout_out = _generate_in_chunks(
-        rollout, prompt_strs, images, rollout_config, ROLLOUT_SPLITS
+        rollout, prompt_strs, images, rollout_config, ROLLOUT_SPLITS, step
     )
     logger.info(
       '[step %d] before rollout drain proc=%d/%d',

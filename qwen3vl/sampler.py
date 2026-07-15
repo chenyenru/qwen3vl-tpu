@@ -40,6 +40,7 @@ import hashlib
 import io
 import logging
 import os
+import threading
 import time
 from typing import Optional
 
@@ -98,6 +99,40 @@ def _block_until_ready(tree) -> None:
     if block_until_ready is not None:
       block_until_ready()
   jax.effects_barrier()
+
+
+def _start_rollout_heartbeat(
+    stage: str,
+    start: float,
+    *,
+    interval_sec: float | None = None,
+    **fields,
+):
+  """Log while a blocking rollout stage is still in progress."""
+  if interval_sec is None:
+    interval_sec = float(os.environ.get('QWEN3VL_ROLLOUT_HEARTBEAT_SEC', '30'))
+  if interval_sec <= 0:
+    return lambda: None
+
+  done = threading.Event()
+
+  def _beat() -> None:
+    beat = 1
+    while not done.wait(interval_sec):
+      _log_rollout_stage(
+          f'{stage}_heartbeat',
+          start,
+          beat=beat,
+          **fields,
+      )
+      beat += 1
+
+  threading.Thread(
+      target=_beat,
+      name=f'rollout-heartbeat-{stage}',
+      daemon=True,
+  ).start()
+  return done.set
 
 
 def _array_sha256(value) -> str | None:
@@ -669,10 +704,20 @@ class Qwen3VLSampler:
     _log_rollout_stage('prefill_call_done', generate_start)
 
     _log_rollout_stage('decode_jit_execute_start', generate_start)
-    state = self._compiled_decode_fn(
-        self._flattened_model_state, state, eos_ids
+    stop_decode_heartbeat = _start_rollout_heartbeat(
+        'decode_jit_execute',
+        generate_start,
+        seq_len=seq_len,
+        max_new_tokens=max_new_tokens,
+        total_sampling_steps=total_sampling_steps,
     )
-    _block_until_ready(state.token_buffer)
+    try:
+      state = self._compiled_decode_fn(
+          self._flattened_model_state, state, eos_ids
+      )
+      _block_until_ready(state.token_buffer)
+    finally:
+      stop_decode_heartbeat()
     _log_rollout_stage('decode_jit_execute_done', generate_start)
 
     pad_id = (
@@ -681,7 +726,15 @@ class Qwen3VLSampler:
         else eos_id
     )
     _log_rollout_stage('host_transfer_start', generate_start)
-    token_buffer_np = np.array(state.token_buffer)
+    stop_transfer_heartbeat = _start_rollout_heartbeat(
+        'host_transfer',
+        generate_start,
+        token_shape=getattr(state.token_buffer, 'shape', None),
+    )
+    try:
+      token_buffer_np = np.array(state.token_buffer)
+    finally:
+      stop_transfer_heartbeat()
     _log_rollout_stage(
         'host_transfer_done',
         generate_start,
