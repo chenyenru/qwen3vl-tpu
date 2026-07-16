@@ -174,6 +174,7 @@ If disabled -> reference model loaded.
 Mirrors grpo_learner.py's beta. Uses the same low-variance KL estimator as tunix/rl/common.py
 """
 KL_COEFF = float(os.environ.get('QWEN3VL_KL_COEFF', '0'))
+FORMAT_REWARD = float(os.environ.get('QWEN3VL_FORMAT_REWARD', '0.1'))
 """
 Split each rollout's local batch into GLOBAL_BATCH/MINI_BATCH sequential gradient update.
 i.e., Mini-Batch epochs over one rollout. Mirrors grpo_learner.py's `num_iterations`
@@ -1422,7 +1423,8 @@ def main():
             'model_size': MODEL_SIZE, 'lr': LEARNING_RATE,
             'grad_clip': GRAD_CLIP, 'lr_warmup_steps': LR_WARMUP_STEPS,
             'clip_eps_low': CLIP_EPS_LOW, 'clip_eps_high': CLIP_EPS_HIGH,
-            'kl_coeff': KL_COEFF, 'num_prompts': NUM_PROMPTS,
+            'kl_coeff': KL_COEFF, 'format_reward': FORMAT_REWARD,
+            'num_prompts': NUM_PROMPTS,
             'num_generations': NUM_GENERATIONS, 'max_steps': MAX_STEPS,
             'mini_batch_size': os.environ.get('QWEN3VL_MINI_BATCH_SIZE'),
             'max_new_tokens': MAX_NEW_TOKENS, 'overfit': OVERFIT,
@@ -1530,7 +1532,7 @@ def main():
     )
     format_rewards = np.array(
         chartqa_reward.check_format(
-            prompts=questions, completions=rollout_out.text
+            prompts=questions, completions=rollout_out.text, r=FORMAT_REWARD
         ),
         dtype=np.float32,
     )
