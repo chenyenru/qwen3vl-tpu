@@ -28,6 +28,7 @@ Usage::
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -63,6 +64,54 @@ from tunix.sft.utils import show_hbm_usage
 logging.basicConfig(level=logging.INFO)
 logging.getLogger().setLevel(logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+def _hash_bytes(data: bytes) -> str:
+  return hashlib.sha256(data).hexdigest()[:12]
+
+
+def _hash_image(image: Any) -> str:
+  return _hash_bytes(np.asarray(image).tobytes())
+
+
+def _dump_rollout_inputs(
+    dump_dir: str,
+    *,
+    step: int | None,
+    outer_chunk: int,
+    seed: Any,
+    prompts: list[str],
+    images: list[Any],
+    prompt_hashes: list[str],
+    image_hashes: list[str],
+) -> None:
+  proc = jax.process_index()
+  os.makedirs(dump_dir, exist_ok=True)
+  stem = f'step{step if step is not None else "unknown"}_proc{proc}_chunk{outer_chunk}'
+  image_files = []
+  for i, image in enumerate(images):
+    filename = f'{stem}_image{i}.png'
+    path = os.path.join(dump_dir, filename)
+    save = getattr(image, 'save', None)
+    if save is not None:
+      save(path)
+    else:
+      from PIL import Image
+      Image.fromarray(np.asarray(image)).save(path)
+    image_files.append(filename)
+  payload = {
+      'run_id': RUN_ID,
+      'step': step,
+      'process_index': proc,
+      'outer_chunk': outer_chunk,
+      'seed': seed,
+      'prompt_hashes': prompt_hashes,
+      'image_hashes': image_hashes,
+      'prompts': prompts,
+      'image_files': image_files,
+  }
+  with open(os.path.join(dump_dir, f'{stem}.json'), 'w', encoding='utf-8') as f:
+    json.dump(payload, f, indent=2)
 
 # ---------------------------------------------------------------------------
 # Hyperparameters (env-overridable)
@@ -168,6 +217,7 @@ CKPT_MAX_TO_KEEP = int(os.environ.get('QWEN3VL_CKPT_MAX_TO_KEEP', '3'))
 # only process 0 calls wandb.init/log. Auth: WANDB_API_KEY; project: WANDB_PROJECT.
 WANDB_ENABLED = os.environ.get('QWEN3VL_WANDB', '0') == '1'
 RUN_ID = os.environ.get('QWEN3VL_RUN_ID', 'default')
+QWEN3VL_DUMP_ROLLOUT_INPUTS = os.environ.get('QWEN3VL_DUMP_ROLLOUT_INPUTS')
 CKPT_DIR = os.environ.get(
     'QWEN3VL_CKPT_DIR', '/tmp/qwen3vl_grpo_chartqa_ckpts'
 )
@@ -334,17 +384,54 @@ def _generate_in_chunks(
   `rollout.generate()` per call, so chunks arrive pre-aligned and just need
   concatenating. Identical to a single call when num_splits == 1.
   """
+  local_batch_size = len(prompt_strs)
+  if images is None:
+    raise RuntimeError('rollout images must be provided for ChartQA batches')
+  if len(images) != local_batch_size:
+    raise RuntimeError(
+        f'rollout prompt/image mismatch: {local_batch_size} prompts vs '
+        f'{len(images)} images'
+    )
+  if num_splits <= 0:
+    raise RuntimeError(f'num_splits must be positive, got {num_splits}')
+  if local_batch_size % num_splits != 0:
+    raise RuntimeError(
+        f'local rollout batch {local_batch_size} is not divisible by '
+        f'num_splits={num_splits}'
+    )
+
   if num_splits == 1:
+    chunk_prompts = prompt_strs
+    chunk_images = images
+    prompt_hashes = [_hash_bytes(prompt.encode('utf-8')) for prompt in chunk_prompts]
+    image_hashes = [_hash_image(image) for image in chunk_images]
+    setattr(rollout, 'debug_step', step)
+    setattr(rollout, 'debug_outer_chunk', 0)
+    if QWEN3VL_DUMP_ROLLOUT_INPUTS:
+      _dump_rollout_inputs(
+          QWEN3VL_DUMP_ROLLOUT_INPUTS,
+          step=step,
+          outer_chunk=0,
+          seed=rollout_config.seed,
+          prompts=chunk_prompts,
+          images=chunk_images,
+          prompt_hashes=prompt_hashes,
+          image_hashes=image_hashes,
+      )
     start = time.perf_counter()
     logger.info(
-        '[step %s] rollout chunk 1/1 start proc=%d prompts=%d seed=%s',
+        '[step %s] rollout chunk 1/1 start proc=%d prompts=%d images=%d '
+        'seed=%s prompt_hashes=%s image_hashes=%s',
         step if step is not None else '?',
         jax.process_index(),
-        len(prompt_strs),
+        len(chunk_prompts),
+        len(chunk_images),
         rollout_config.seed,
+        prompt_hashes,
+        image_hashes,
     )
     out = rollout.generate(
-        prompts=prompt_strs, rollout_config=rollout_config, images=images
+        prompts=chunk_prompts, rollout_config=rollout_config, images=chunk_images
     )
     logger.info(
         '[step %s] rollout chunk 1/1 done proc=%d elapsed_sec=%.2f '
@@ -356,58 +443,81 @@ def _generate_in_chunks(
         len(getattr(out, 'text', ()) or ()),
     )
     return out
-  local_batch_size = len(prompt_strs)
   chunk_size = local_batch_size // num_splits
   base_seed = rollout_config.seed
   texts: list[str] = []
   tokens: list[np.ndarray] = []
   prompt_tokens_chunks: list[np.ndarray] = []
   prompt_seq_len = None
-  for i in range(num_splits):
-    lo, hi = i * chunk_size, (i + 1) * chunk_size
-    rollout_config.seed = base_seed * 1000 + i
-    start = time.perf_counter()
-    logger.info(
-        '[step %s] rollout chunk %d/%d start proc=%d range=[%d,%d) '
-        'prompts=%d seed=%s',
-        step if step is not None else '?',
-        i + 1,
-        num_splits,
-        jax.process_index(),
-        lo,
-        hi,
-        hi - lo,
-        rollout_config.seed,
-    )
-    out = rollout.generate(
-        prompts=prompt_strs[lo:hi],
-        rollout_config=rollout_config,
-        images=images[lo:hi],
-    )
-    logger.info(
-        '[step %s] rollout chunk %d/%d done proc=%d range=[%d,%d) '
-        'elapsed_sec=%.2f prompt_seq_len=%s completions=%d',
-        step if step is not None else '?',
-        i + 1,
-        num_splits,
-        jax.process_index(),
-        lo,
-        hi,
-        time.perf_counter() - start,
-        getattr(out, 'prompt_seq_len', None),
-        len(getattr(out, 'text', ()) or ()),
-    )
-    texts.extend(out.text)
-    tokens.extend(out.tokens)
-    prompt_tokens_chunks.append(out.left_padded_prompt_tokens)
-    if prompt_seq_len is None:
-      prompt_seq_len = out.prompt_seq_len
-    elif prompt_seq_len != out.prompt_seq_len:
-      raise RuntimeError(
-          f'rollout sub-batch prompt_seq_len mismatch: chunk 0 got '
-          f'{prompt_seq_len}, chunk {i} got {out.prompt_seq_len}.'
+  try:
+    for i in range(num_splits):
+      lo, hi = i * chunk_size, (i + 1) * chunk_size
+      chunk_prompts = prompt_strs[lo:hi]
+      chunk_images = images[lo:hi]
+      prompt_hashes = [
+          _hash_bytes(prompt.encode('utf-8')) for prompt in chunk_prompts
+      ]
+      image_hashes = [_hash_image(image) for image in chunk_images]
+      rollout_config.seed = base_seed * 1000 + i
+      setattr(rollout, 'debug_step', step)
+      setattr(rollout, 'debug_outer_chunk', i)
+      if QWEN3VL_DUMP_ROLLOUT_INPUTS:
+        _dump_rollout_inputs(
+            QWEN3VL_DUMP_ROLLOUT_INPUTS,
+            step=step,
+            outer_chunk=i,
+            seed=rollout_config.seed,
+            prompts=chunk_prompts,
+            images=chunk_images,
+            prompt_hashes=prompt_hashes,
+            image_hashes=image_hashes,
+        )
+      start = time.perf_counter()
+      logger.info(
+          '[step %s] rollout chunk %d/%d start proc=%d range=[%d,%d) '
+          'prompts=%d images=%d seed=%s prompt_hashes=%s image_hashes=%s',
+          step if step is not None else '?',
+          i + 1,
+          num_splits,
+          jax.process_index(),
+          lo,
+          hi,
+          len(chunk_prompts),
+          len(chunk_images),
+          rollout_config.seed,
+          prompt_hashes,
+          image_hashes,
       )
-  rollout_config.seed = base_seed
+      out = rollout.generate(
+          prompts=chunk_prompts,
+          rollout_config=rollout_config,
+          images=chunk_images,
+      )
+      logger.info(
+          '[step %s] rollout chunk %d/%d done proc=%d range=[%d,%d) '
+          'elapsed_sec=%.2f prompt_seq_len=%s completions=%d',
+          step if step is not None else '?',
+          i + 1,
+          num_splits,
+          jax.process_index(),
+          lo,
+          hi,
+          time.perf_counter() - start,
+          getattr(out, 'prompt_seq_len', None),
+          len(getattr(out, 'text', ()) or ()),
+      )
+      texts.extend(out.text)
+      tokens.extend(out.tokens)
+      prompt_tokens_chunks.append(out.left_padded_prompt_tokens)
+      if prompt_seq_len is None:
+        prompt_seq_len = out.prompt_seq_len
+      elif prompt_seq_len != out.prompt_seq_len:
+        raise RuntimeError(
+            f'rollout sub-batch prompt_seq_len mismatch: chunk 0 got '
+            f'{prompt_seq_len}, chunk {i} got {out.prompt_seq_len}.'
+        )
+  finally:
+    rollout_config.seed = base_seed
   return base_rollout.RolloutOutput(
       text=texts,
       logits=None,
@@ -1591,7 +1701,10 @@ def main():
 
     # Ensure rollout weights are ready before the next generation step.
     logger.info('[step %d] draining train work', step)
-    _block_until_ready(nnx.state(rollout_model, nnx.Param))
+    if ROLLOUT_ENGINE == 'vanilla':
+      _block_until_ready(nnx.state(rollout_model, nnx.Param))
+    else:
+      jax.effects_barrier()
     logger.info('[step %d] loss=%.4f', step, float(last_loss))
     if WANDB_ENABLED and is_primary and wandb is not None:
       _log_wandb_step(

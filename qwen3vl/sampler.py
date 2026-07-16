@@ -149,6 +149,24 @@ def _array_shape(value) -> tuple[int, ...] | None:
   return tuple(shape) if shape is not None else None
 
 
+def _tree_shape_summary(tree, *, limit: int = 8) -> str:
+  leaves = jax.tree.leaves(tree)
+  summaries = []
+  for leaf in leaves[:limit]:
+    summaries.append(
+        f'{_array_shape(leaf)}:{getattr(leaf, "dtype", None)}'
+    )
+  suffix = '' if len(leaves) <= limit else f',...(+{len(leaves) - limit})'
+  return f'leaves={len(leaves)} first=[{",".join(summaries)}{suffix}]'
+
+
+def _local_device_ids() -> list[str]:
+  return [
+      str(getattr(device, 'id', getattr(device, 'device_kind', device)))
+      for device in jax.local_devices()
+  ]
+
+
 # ---------------------------------------------------------------------------
 # Sampling state
 # ---------------------------------------------------------------------------
@@ -257,15 +275,40 @@ class Qwen3VLSampler:
     """Run the prefill pass and initialise the sampling state."""
     prefill_start = time.perf_counter()
     batch_size, seq_len = input_ids.shape
+    debug_step = getattr(self, 'debug_step', None)
+    debug_outer_chunk = getattr(self, 'debug_outer_chunk', None)
+    inner_idx = 0
+    num_inner_chunks = 1
+    forced_prefill_chunk_size = os.environ.get('QWEN3VL_PREFILL_CHUNK_SIZE')
+    chunked_prefill_disabled = (
+        os.environ.get('QWEN3VL_DISABLE_CHUNKED_PREFILL', '0') == '1'
+    )
     _log_rollout_stage(
         'prefill_start',
         prefill_start,
+        step=debug_step,
+        outer=debug_outer_chunk,
+        inner=f'{inner_idx + 1}/{num_inner_chunks}',
         batch=batch_size,
         seq_len=seq_len,
         has_pixels=pixel_values is not None,
+        disable_chunked_prefill=chunked_prefill_disabled,
+        forced_prefill_chunk_size=forced_prefill_chunk_size,
     )
+    if batch_size <= 0:
+      raise RuntimeError(f'prefill batch size must be positive, got {batch_size}')
 
     _log_rollout_stage('prefill_inputs_to_device_start', prefill_start)
+    _log_rollout_stage(
+        'vision_prefill_device_put_start',
+        prefill_start,
+        step=debug_step,
+        outer=debug_outer_chunk,
+        inner=f'{inner_idx + 1}/{num_inner_chunks}',
+        tokens=_array_shape(input_ids),
+        pixels=_array_shape(pixel_values),
+        devices=_local_device_ids(),
+    )
     input_ids_jax = jnp.array(input_ids)
     attn_mask_jax = jnp.array(attention_mask)
 
@@ -281,6 +324,16 @@ class Qwen3VLSampler:
       _log_rollout_stage('vision_pixels_to_device_done', prefill_start)
     _block_until_ready((input_ids_jax, attn_mask_jax, positions_3d))
     _log_rollout_stage('prefill_inputs_to_device_done', prefill_start)
+    _log_rollout_stage(
+        'vision_prefill_device_put_done',
+        prefill_start,
+        step=debug_step,
+        outer=debug_outer_chunk,
+        inner=f'{inner_idx + 1}/{num_inner_chunks}',
+        tokens=_array_shape(input_ids_jax),
+        positions=_array_shape(positions_3d),
+        pixels=_array_shape(pixel_values_jax),
+    )
 
     pad_id = (
         self._tokenizer.pad_token_id
@@ -303,23 +356,49 @@ class Qwen3VLSampler:
     _block_until_ready(cache)
     _log_rollout_stage('kv_cache_init_done', prefill_start)
 
+    _log_rollout_stage(
+        'vision_prefill_prepare_start',
+        prefill_start,
+        step=debug_step,
+        outer=debug_outer_chunk,
+        inner=f'{inner_idx + 1}/{num_inner_chunks}',
+        num_inner_chunks=num_inner_chunks,
+        cache=_tree_shape_summary(cache),
+        devices=_local_device_ids(),
+    )
     model = nnx.merge(self._model_graphdef, self._flattened_model_state)
     grid_cu_seqlens = (
         np.asarray(vision_grid.cu_seqlens).tolist()
         if vision_grid is not None
         else None
     )
+    _log_rollout_stage(
+        'vision_prefill_prepare_done',
+        prefill_start,
+        step=debug_step,
+        outer=debug_outer_chunk,
+        inner=f'{inner_idx + 1}/{num_inner_chunks}',
+        tokens=_array_shape(input_ids_jax),
+        positions=_array_shape(positions_3d),
+        pixels=_array_shape(pixel_values_jax),
+        grid_cu_seqlens=grid_cu_seqlens,
+        cache=_tree_shape_summary(cache),
+    )
     logger.info(
         '[rollout] proc=%d stage=vision_prefill_model_start '
-        'input_tokens=%s positions=%s pixel_values=%s '
+        'step=%s outer=%s inner=%d/%d input_tokens=%s positions=%s pixel_values=%s '
         'vision_grid_cos=%s vision_grid_sin=%s '
         'vision_grid_cu_seqlens=%s '
         'vision_grid_pos_embed_idx=%s vision_grid_pos_embed_weights=%s '
         'vision_grid_pos_embed_gather=%s '
         'vision_grid_hashes={cos:%s,sin:%s,cu_seqlens:%s,'
         'pos_embed_idx:%s,pos_embed_weights:%s,pos_embed_gather:%s} '
-        'padding_mask=%s elapsed_sec=%.2f',
+        'padding_mask=%s cache=%s devices=%s elapsed_sec=%.2f',
         jax.process_index(),
+        debug_step,
+        debug_outer_chunk,
+        inner_idx + 1,
+        num_inner_chunks,
         _array_shape(input_ids_jax),
         _array_shape(positions_3d),
         _array_shape(pixel_values_jax),
@@ -350,17 +429,90 @@ class Qwen3VLSampler:
         if vision_grid is not None
         else None,
         _array_shape(attn_mask_jax),
+        _tree_shape_summary(cache),
+        _local_device_ids(),
         time.perf_counter() - prefill_start,
     )
-    logits, cache = model(
-        input_ids_jax,
-        positions_3d,
-        pixel_values_jax,
-        vision_grid,
-        cache,
-        attn_mask_jax.astype(jnp.bool_),
+    _log_rollout_stage(
+        'vision_prefill_model_dispatch_start',
+        prefill_start,
+        step=debug_step,
+        outer=debug_outer_chunk,
+        inner=f'{inner_idx + 1}/{num_inner_chunks}',
+        tokens=_array_shape(input_ids_jax),
+        positions=_array_shape(positions_3d),
+        pixels=_array_shape(pixel_values_jax),
+    )
+    stop_dispatch_heartbeat = _start_rollout_heartbeat(
+        'vision_prefill_model_dispatch',
+        prefill_start,
+        step=debug_step,
+        outer=debug_outer_chunk,
+        inner=f'{inner_idx + 1}/{num_inner_chunks}',
+        tokens=_array_shape(input_ids_jax),
+        pixels=_array_shape(pixel_values_jax),
+    )
+    try:
+      logits, cache = model(
+          input_ids_jax,
+          positions_3d,
+          pixel_values_jax,
+          vision_grid,
+          cache,
+          attn_mask_jax.astype(jnp.bool_),
+      )
+    finally:
+      stop_dispatch_heartbeat()
+    _log_rollout_stage(
+        'vision_prefill_model_dispatch_returned',
+        prefill_start,
+        step=debug_step,
+        outer=debug_outer_chunk,
+        inner=f'{inner_idx + 1}/{num_inner_chunks}',
+        logits=_array_shape(logits),
+        cache=_tree_shape_summary(cache),
+    )
+    _log_rollout_stage(
+        'vision_prefill_model_block_start',
+        prefill_start,
+        step=debug_step,
+        outer=debug_outer_chunk,
+        inner=f'{inner_idx + 1}/{num_inner_chunks}',
+    )
+    stop_block_heartbeat = _start_rollout_heartbeat(
+        'vision_prefill_model_block',
+        prefill_start,
+        step=debug_step,
+        outer=debug_outer_chunk,
+        inner=f'{inner_idx + 1}/{num_inner_chunks}',
+    )
+    try:
+      _block_until_ready((logits, cache))
+    finally:
+      stop_block_heartbeat()
+    _log_rollout_stage(
+        'vision_prefill_model_block_done',
+        prefill_start,
+        step=debug_step,
+        outer=debug_outer_chunk,
+        inner=f'{inner_idx + 1}/{num_inner_chunks}',
+    )
+    _log_rollout_stage(
+        'vision_prefill_cache_update_start',
+        prefill_start,
+        step=debug_step,
+        outer=debug_outer_chunk,
+        inner=f'{inner_idx + 1}/{num_inner_chunks}',
+        cache=_tree_shape_summary(cache),
     )
     _block_until_ready((logits, cache))
+    _log_rollout_stage(
+        'vision_prefill_cache_update_done',
+        prefill_start,
+        step=debug_step,
+        outer=debug_outer_chunk,
+        inner=f'{inner_idx + 1}/{num_inner_chunks}',
+    )
     _log_rollout_stage('vision_prefill_model_done', prefill_start)
 
     _log_rollout_stage('first_token_sample_start', prefill_start)

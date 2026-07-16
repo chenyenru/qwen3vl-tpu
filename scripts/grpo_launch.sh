@@ -139,7 +139,8 @@ for name in \
   QWEN3VL_DISABLE_CHUNKED_PREFILL \
   QWEN3VL_PREFILL_CHUNK_SIZE \
   QWEN3VL_POST_ROLLOUT_BARRIER_TIMEOUT_MS \
-  QWEN3VL_ROLLOUT_HEARTBEAT_SEC; do
+  QWEN3VL_ROLLOUT_HEARTBEAT_SEC \
+  QWEN3VL_SAFETENSORS_LEAF_LOG; do
   if [ -n "${!name:-}" ]; then
     DEBUG_EXPORT_LINES="${DEBUG_EXPORT_LINES} export ${name}='${!name}';"
     echo "[grpo] ${name}=${!name}"
@@ -154,7 +155,7 @@ if [ -n "${WANDB_API_KEY:-}" ]; then
   echo "[grpo] WANDB_API_KEY forwarded from launch env"
 fi
 
-REMOTE_CMD="set -euo pipefail; \
+REMOTE_CMD="set -uo pipefail; \
   export TUNIX_JAX_DISTRIBUTED_AUTO_INIT=1; \
   export QWEN3VL_MODEL_DIR='${MODEL_DIR}'; \
   export QWEN3VL_MODEL_SIZE='${QWEN3VL_MODEL_SIZE}'; \
@@ -203,9 +204,8 @@ REMOTE_CMD="set -euo pipefail; \
   set +e; \
   '${VENV_PYTHON}' -m qwen3vl.grpo_example > ${REMOTE_LOG} 2>&1; \
   exit_code=\$?; \
-  set -e; \
-  echo \\\"[\$(hostname)] exit=\${exit_code}; log=${REMOTE_LOG}\\\"; \
-  tail -40 ${REMOTE_LOG}; \
+  echo \"[\$(hostname)] exit=\${exit_code}; log=${REMOTE_LOG}\"; \
+  tail -40 ${REMOTE_LOG} || true; \
   exit \${exit_code}"
 
 echo "[grpo] launching on all $NUM_WORKERS workers (batched ssh)"
