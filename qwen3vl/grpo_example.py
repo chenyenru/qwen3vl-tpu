@@ -28,7 +28,6 @@ Usage::
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -65,54 +64,6 @@ logging.basicConfig(level=logging.INFO)
 logging.getLogger().setLevel(logging.INFO)
 logger = logging.getLogger(__name__)
 
-
-def _hash_bytes(data: bytes) -> str:
-  return hashlib.sha256(data).hexdigest()[:12]
-
-
-def _hash_image(image: Any) -> str:
-  return _hash_bytes(np.asarray(image).tobytes())
-
-
-def _dump_rollout_inputs(
-    dump_dir: str,
-    *,
-    step: int | None,
-    outer_chunk: int,
-    seed: Any,
-    prompts: list[str],
-    images: list[Any],
-    prompt_hashes: list[str],
-    image_hashes: list[str],
-) -> None:
-  proc = jax.process_index()
-  os.makedirs(dump_dir, exist_ok=True)
-  stem = f'step{step if step is not None else "unknown"}_proc{proc}_chunk{outer_chunk}'
-  image_files = []
-  for i, image in enumerate(images):
-    filename = f'{stem}_image{i}.png'
-    path = os.path.join(dump_dir, filename)
-    save = getattr(image, 'save', None)
-    if save is not None:
-      save(path)
-    else:
-      from PIL import Image
-      Image.fromarray(np.asarray(image)).save(path)
-    image_files.append(filename)
-  payload = {
-      'run_id': RUN_ID,
-      'step': step,
-      'process_index': proc,
-      'outer_chunk': outer_chunk,
-      'seed': seed,
-      'prompt_hashes': prompt_hashes,
-      'image_hashes': image_hashes,
-      'prompts': prompts,
-      'image_files': image_files,
-  }
-  with open(os.path.join(dump_dir, f'{stem}.json'), 'w', encoding='utf-8') as f:
-    json.dump(payload, f, indent=2)
-
 # ---------------------------------------------------------------------------
 # Hyperparameters (env-overridable)
 # ---------------------------------------------------------------------------
@@ -146,6 +97,9 @@ LEARNING_RATE = float(os.environ.get('QWEN3VL_LR', '1e-6'))
 """global-norm gradient clip.
 A small clip (~1.0) keeps the overfit curve from diverging when advantages spike."""
 GRAD_CLIP = float(os.environ.get('QWEN3VL_GRAD_CLIP', '0'))
+GRAD_ACCUM_STEPS = int(os.environ.get('QWEN3VL_GRAD_ACCUM_STEPS', '1'))
+if GRAD_ACCUM_STEPS < 1:
+  raise ValueError('QWEN3VL_GRAD_ACCUM_STEPS must be >= 1.')
 """linear LR warmup over N optimizer-update steps
 steps measured in terms of minibatch.
 i.e. with BATCH_SIZE/MINI_BATCH_SIZE=K -> N warmup steps -> N/K outer steps. 
@@ -174,7 +128,9 @@ If disabled -> reference model loaded.
 Mirrors grpo_learner.py's beta. Uses the same low-variance KL estimator as tunix/rl/common.py
 """
 KL_COEFF = float(os.environ.get('QWEN3VL_KL_COEFF', '0'))
-FORMAT_REWARD = float(os.environ.get('QWEN3VL_FORMAT_REWARD', '0.1'))
+FORMAT_REWARD_WEIGHT = float(
+    os.environ.get('QWEN3VL_FORMAT_REWARD', '0.1')
+)
 """
 Split each rollout's local batch into GLOBAL_BATCH/MINI_BATCH sequential gradient update.
 i.e., Mini-Batch epochs over one rollout. Mirrors grpo_learner.py's `num_iterations`
@@ -217,8 +173,9 @@ CKPT_MAX_TO_KEEP = int(os.environ.get('QWEN3VL_CKPT_MAX_TO_KEEP', '3'))
 # global flag, NOT is_primary, so every process compiles the same graph) but
 # only process 0 calls wandb.init/log. Auth: WANDB_API_KEY; project: WANDB_PROJECT.
 WANDB_ENABLED = os.environ.get('QWEN3VL_WANDB', '0') == '1'
+WANDB_RUN_ID = os.environ.get('WANDB_RUN_ID') or None
+WANDB_RESUME = os.environ.get('WANDB_RESUME', 'allow')
 RUN_ID = os.environ.get('QWEN3VL_RUN_ID', 'default')
-QWEN3VL_DUMP_ROLLOUT_INPUTS = os.environ.get('QWEN3VL_DUMP_ROLLOUT_INPUTS')
 CKPT_DIR = os.environ.get(
     'QWEN3VL_CKPT_DIR', '/tmp/qwen3vl_grpo_chartqa_ckpts'
 )
@@ -234,6 +191,11 @@ SAMPLE_DUMP_ENABLED = SAMPLE_DUMP_DIR not in ('', '0', 'false', 'False')
 RESUME_FROM = os.environ.get('QWEN3VL_RESUME_FROM') or None
 RESUME_FROM_STEP_STR = os.environ.get('QWEN3VL_RESUME_FROM_STEP')
 RESUME_FROM_STEP = int(RESUME_FROM_STEP_STR) if RESUME_FROM_STEP_STR else None
+# Old checkpoints produced by this trainer contain model parameters only.
+# Set QWEN3VL_RESUME_OPTIMIZER=1 only for checkpoints produced after the
+# full-state checkpoint patch below.
+RESUME_OPTIMIZER = os.environ.get('QWEN3VL_RESUME_OPTIMIZER', '0') == '1'
+RESUME_UPDATE_COUNT_STR = os.environ.get('QWEN3VL_RESUME_UPDATE_COUNT')
 """
 if overfit, capture NUM_PROMPTS prompts at start-up and reuse the same batch
 for all training steps.
@@ -385,54 +347,17 @@ def _generate_in_chunks(
   `rollout.generate()` per call, so chunks arrive pre-aligned and just need
   concatenating. Identical to a single call when num_splits == 1.
   """
-  local_batch_size = len(prompt_strs)
-  if images is None:
-    raise RuntimeError('rollout images must be provided for ChartQA batches')
-  if len(images) != local_batch_size:
-    raise RuntimeError(
-        f'rollout prompt/image mismatch: {local_batch_size} prompts vs '
-        f'{len(images)} images'
-    )
-  if num_splits <= 0:
-    raise RuntimeError(f'num_splits must be positive, got {num_splits}')
-  if local_batch_size % num_splits != 0:
-    raise RuntimeError(
-        f'local rollout batch {local_batch_size} is not divisible by '
-        f'num_splits={num_splits}'
-    )
-
   if num_splits == 1:
-    chunk_prompts = prompt_strs
-    chunk_images = images
-    prompt_hashes = [_hash_bytes(prompt.encode('utf-8')) for prompt in chunk_prompts]
-    image_hashes = [_hash_image(image) for image in chunk_images]
-    setattr(rollout, 'debug_step', step)
-    setattr(rollout, 'debug_outer_chunk', 0)
-    if QWEN3VL_DUMP_ROLLOUT_INPUTS:
-      _dump_rollout_inputs(
-          QWEN3VL_DUMP_ROLLOUT_INPUTS,
-          step=step,
-          outer_chunk=0,
-          seed=rollout_config.seed,
-          prompts=chunk_prompts,
-          images=chunk_images,
-          prompt_hashes=prompt_hashes,
-          image_hashes=image_hashes,
-      )
     start = time.perf_counter()
     logger.info(
-        '[step %s] rollout chunk 1/1 start proc=%d prompts=%d images=%d '
-        'seed=%s prompt_hashes=%s image_hashes=%s',
+        '[step %s] rollout chunk 1/1 start proc=%d prompts=%d seed=%s',
         step if step is not None else '?',
         jax.process_index(),
-        len(chunk_prompts),
-        len(chunk_images),
+        len(prompt_strs),
         rollout_config.seed,
-        prompt_hashes,
-        image_hashes,
     )
     out = rollout.generate(
-        prompts=chunk_prompts, rollout_config=rollout_config, images=chunk_images
+        prompts=prompt_strs, rollout_config=rollout_config, images=images
     )
     logger.info(
         '[step %s] rollout chunk 1/1 done proc=%d elapsed_sec=%.2f '
@@ -444,81 +369,58 @@ def _generate_in_chunks(
         len(getattr(out, 'text', ()) or ()),
     )
     return out
+  local_batch_size = len(prompt_strs)
   chunk_size = local_batch_size // num_splits
   base_seed = rollout_config.seed
   texts: list[str] = []
   tokens: list[np.ndarray] = []
   prompt_tokens_chunks: list[np.ndarray] = []
   prompt_seq_len = None
-  try:
-    for i in range(num_splits):
-      lo, hi = i * chunk_size, (i + 1) * chunk_size
-      chunk_prompts = prompt_strs[lo:hi]
-      chunk_images = images[lo:hi]
-      prompt_hashes = [
-          _hash_bytes(prompt.encode('utf-8')) for prompt in chunk_prompts
-      ]
-      image_hashes = [_hash_image(image) for image in chunk_images]
-      rollout_config.seed = base_seed * 1000 + i
-      setattr(rollout, 'debug_step', step)
-      setattr(rollout, 'debug_outer_chunk', i)
-      if QWEN3VL_DUMP_ROLLOUT_INPUTS:
-        _dump_rollout_inputs(
-            QWEN3VL_DUMP_ROLLOUT_INPUTS,
-            step=step,
-            outer_chunk=i,
-            seed=rollout_config.seed,
-            prompts=chunk_prompts,
-            images=chunk_images,
-            prompt_hashes=prompt_hashes,
-            image_hashes=image_hashes,
-        )
-      start = time.perf_counter()
-      logger.info(
-          '[step %s] rollout chunk %d/%d start proc=%d range=[%d,%d) '
-          'prompts=%d images=%d seed=%s prompt_hashes=%s image_hashes=%s',
-          step if step is not None else '?',
-          i + 1,
-          num_splits,
-          jax.process_index(),
-          lo,
-          hi,
-          len(chunk_prompts),
-          len(chunk_images),
-          rollout_config.seed,
-          prompt_hashes,
-          image_hashes,
+  for i in range(num_splits):
+    lo, hi = i * chunk_size, (i + 1) * chunk_size
+    rollout_config.seed = base_seed * 1000 + i
+    start = time.perf_counter()
+    logger.info(
+        '[step %s] rollout chunk %d/%d start proc=%d range=[%d,%d) '
+        'prompts=%d seed=%s',
+        step if step is not None else '?',
+        i + 1,
+        num_splits,
+        jax.process_index(),
+        lo,
+        hi,
+        hi - lo,
+        rollout_config.seed,
+    )
+    out = rollout.generate(
+        prompts=prompt_strs[lo:hi],
+        rollout_config=rollout_config,
+        images=images[lo:hi],
+    )
+    logger.info(
+        '[step %s] rollout chunk %d/%d done proc=%d range=[%d,%d) '
+        'elapsed_sec=%.2f prompt_seq_len=%s completions=%d',
+        step if step is not None else '?',
+        i + 1,
+        num_splits,
+        jax.process_index(),
+        lo,
+        hi,
+        time.perf_counter() - start,
+        getattr(out, 'prompt_seq_len', None),
+        len(getattr(out, 'text', ()) or ()),
+    )
+    texts.extend(out.text)
+    tokens.extend(out.tokens)
+    prompt_tokens_chunks.append(out.left_padded_prompt_tokens)
+    if prompt_seq_len is None:
+      prompt_seq_len = out.prompt_seq_len
+    elif prompt_seq_len != out.prompt_seq_len:
+      raise RuntimeError(
+          f'rollout sub-batch prompt_seq_len mismatch: chunk 0 got '
+          f'{prompt_seq_len}, chunk {i} got {out.prompt_seq_len}.'
       )
-      out = rollout.generate(
-          prompts=chunk_prompts,
-          rollout_config=rollout_config,
-          images=chunk_images,
-      )
-      logger.info(
-          '[step %s] rollout chunk %d/%d done proc=%d range=[%d,%d) '
-          'elapsed_sec=%.2f prompt_seq_len=%s completions=%d',
-          step if step is not None else '?',
-          i + 1,
-          num_splits,
-          jax.process_index(),
-          lo,
-          hi,
-          time.perf_counter() - start,
-          getattr(out, 'prompt_seq_len', None),
-          len(getattr(out, 'text', ()) or ()),
-      )
-      texts.extend(out.text)
-      tokens.extend(out.tokens)
-      prompt_tokens_chunks.append(out.left_padded_prompt_tokens)
-      if prompt_seq_len is None:
-        prompt_seq_len = out.prompt_seq_len
-      elif prompt_seq_len != out.prompt_seq_len:
-        raise RuntimeError(
-            f'rollout sub-batch prompt_seq_len mismatch: chunk 0 got '
-            f'{prompt_seq_len}, chunk {i} got {out.prompt_seq_len}.'
-        )
-  finally:
-    rollout_config.seed = base_seed
+  rollout_config.seed = base_seed
   return base_rollout.RolloutOutput(
       text=texts,
       logits=None,
@@ -594,6 +496,36 @@ _POST_ROLLOUT_BARRIER_TIMEOUT_MS = int(
         '1800000',  # 30 minutes
     )
 )
+
+ROLLOUT_HEARTBEAT_SEC = int(
+    os.environ.get('QWEN3VL_ROLLOUT_HEARTBEAT_SEC', '0')
+)
+
+
+def _start_rollout_heartbeat(step: int):
+  """Periodically log while a rollout call is still running."""
+  if ROLLOUT_HEARTBEAT_SEC <= 0:
+    return lambda: None
+
+  done = threading.Event()
+  start = time.perf_counter()
+
+  def _beat():
+    while not done.wait(ROLLOUT_HEARTBEAT_SEC):
+      logger.info(
+          '[step %d] rollout heartbeat proc=%d/%d elapsed_sec=%.1f',
+          step,
+          jax.process_index(),
+          jax.process_count(),
+          time.perf_counter() - start,
+      )
+
+  threading.Thread(
+      target=_beat,
+      name=f'rollout-heartbeat-step-{step}',
+      daemon=True,
+  ).start()
+  return done.set
 
 
 def _start_pyspy_timeout(stage: str, timeout_sec: int):
@@ -1127,6 +1059,28 @@ def main():
       '[minibatch] num_splits=%d (local_batch=%d, mini_batch_local=%d)',
       NUM_SPLITS, local_batch_size, local_batch_size // NUM_SPLITS,
   )
+  if NUM_SPLITS % GRAD_ACCUM_STEPS != 0:
+    raise ValueError(
+        f'NUM_SPLITS={NUM_SPLITS} must be divisible by '
+        f'QWEN3VL_GRAD_ACCUM_STEPS={GRAD_ACCUM_STEPS}; checkpoints are '
+        'saved only at outer-step boundaries, so accumulation must finish '
+        'within each outer step.'
+    )
+  optimizer_updates_per_outer_step = NUM_SPLITS // GRAD_ACCUM_STEPS
+  start_step = RESUME_FROM_STEP if (RESUME_FROM and RESUME_FROM_STEP) else 0
+  default_resume_update_count = start_step * optimizer_updates_per_outer_step
+  resume_update_count = (
+      int(RESUME_UPDATE_COUNT_STR)
+      if RESUME_UPDATE_COUNT_STR
+      else default_resume_update_count
+  )
+  logger.info(
+      '[optim] grad_accum_steps=%d optimizer_updates_per_outer_step=%d '
+      'resume_update_count=%d',
+      GRAD_ACCUM_STEPS,
+      optimizer_updates_per_outer_step,
+      resume_update_count,
+  )
 
   # --- Rollout sub-batching (local units -- rollout is per-host, no
   # cross-process concatenation like the train-side mini-batch above).
@@ -1231,20 +1185,19 @@ def main():
     _host_barrier('model_load_05_after_reference')
     show_hbm_usage()
 
-  # Optional warm-start from a previous checkpoint. Restores ONLY model
-  # params (the saver writes plain PyTreeSave(nnx.state(model))), so the
-  # AdamW state begins fresh. Sharding for the restored arrays is derived
-  # from the live nnx.state(model) target via construct_restore_args —
-  # this mirrors tunix/sft/checkpoint_manager.py:178.
-  if RESUME_FROM:
+  # Backward-compatible model-only warm start for old checkpoints. New
+  # full-state checkpoints are restored after optimizer construction below.
+  if RESUME_FROM and not RESUME_OPTIMIZER:
     if RESUME_FROM_STEP is None:
       raise RuntimeError(
           'QWEN3VL_RESUME_FROM is set but QWEN3VL_RESUME_FROM_STEP is not.'
       )
     logger.info(
-        'Resuming model params from %s step %d',
+        'Warm-starting model params only from %s step %d '
+        '(fresh Adam moments; LR schedule offset=%d)',
         RESUME_FROM,
         RESUME_FROM_STEP,
+        resume_update_count,
     )
     resume_mgr = ocp.CheckpointManager(directory=RESUME_FROM)
     abstract_params = nnx.state(model)
@@ -1348,16 +1301,18 @@ def main():
         processor=processor,
         cache_config_or_size=ROLLOUT_CACHE_SIZE,
     )
-    if RESUME_FROM:
-      rollout.sync_from_actor(nnx.state(model, nnx.Param))
 
   # --- Optimizer (constructed and sharded inside the mesh) ---
+  # For a model-only warm start, offset the LR schedule by the number of
+  # optimizer updates that happened before the checkpoint. For a full-state
+  # resume, the restored Optax state already contains the schedule counter.
+  schedule_offset = 0 if RESUME_OPTIMIZER else resume_update_count
   if LR_WARMUP_STEPS > 0:
     # Linear 0 -> LEARNING_RATE over LR_WARMUP_STEPS optimizer-update calls,
     # then flat. optax.linear_schedule/join_schedules are long-standing
     # stable APIs (safer than newer warmup helpers that may not exist in
     # this pinned optax version).
-    lr_schedule = optax.join_schedules(
+    base_lr_schedule = optax.join_schedules(
         schedules=[
             optax.linear_schedule(
                 init_value=0.0,
@@ -1372,24 +1327,90 @@ def main():
         ],
         boundaries=[LR_WARMUP_STEPS],
     )
+    optimizer_lr_schedule = lambda count: base_lr_schedule(
+        count + schedule_offset
+    )
     logger.info(
         '[optim] lr warmup: linear 0 -> %.3g over %d optimizer updates, '
-        'then flat', LEARNING_RATE, LR_WARMUP_STEPS,
+        'then flat; schedule_offset=%d',
+        LEARNING_RATE,
+        LR_WARMUP_STEPS,
+        schedule_offset,
     )
-    tx = optax.adamw(lr_schedule)
-    lr_fn = lr_schedule
+    inner_tx = optax.adamw(optimizer_lr_schedule)
+    lr_fn = base_lr_schedule
   else:
-    tx = optax.adamw(LEARNING_RATE)
+    inner_tx = optax.adamw(LEARNING_RATE)
     lr_fn = lambda _count: LEARNING_RATE
   if GRAD_CLIP > 0:
-    # Clip first, then adam — bounds the per-step update so a reward spike
-    # can't kick the policy into divergence (the step-5 overfit collapse).
-    tx = optax.chain(optax.clip_by_global_norm(GRAD_CLIP), tx)
+    # MultiSteps wraps this transformation below, so clipping happens after
+    # gradient accumulation and before AdamW.
+    inner_tx = optax.chain(
+        optax.clip_by_global_norm(GRAD_CLIP), inner_tx
+    )
     logger.info('[optim] grad clip_by_global_norm=%.3g, lr=%.3g',
                 GRAD_CLIP, LEARNING_RATE)
+  if GRAD_ACCUM_STEPS > 1:
+    tx = optax.MultiSteps(
+        inner_tx,
+        every_k_schedule=GRAD_ACCUM_STEPS,
+        use_grad_mean=True,
+    )
+    logger.info(
+        '[optim] accumulating %d global microbatches per optimizer update',
+        GRAD_ACCUM_STEPS,
+    )
+  else:
+    tx = inner_tx
   with mesh:
     optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
     _shard_optimizer_state(optimizer, mesh)
+
+  # New checkpoints contain model + optimizer + total_updates. Restoring the
+  # optimizer state preserves Adam moments, MultiSteps accumulation state,
+  # and the LR schedule counter exactly.
+  total_updates = resume_update_count if not RESUME_OPTIMIZER else 0
+  if RESUME_FROM and RESUME_OPTIMIZER:
+    if RESUME_FROM_STEP is None:
+      raise RuntimeError(
+          'QWEN3VL_RESUME_FROM is set but QWEN3VL_RESUME_FROM_STEP is not.'
+      )
+    logger.info(
+        'Resuming full train state from %s step %d',
+        RESUME_FROM,
+        RESUME_FROM_STEP,
+    )
+    resume_mgr = ocp.CheckpointManager(directory=RESUME_FROM)
+    abstract_train_state = {
+        'model': nnx.state(model, nnx.Param),
+        'optimizer': nnx.state(optimizer, nnx.optimizer.OptState),
+        'total_updates': np.asarray(0, dtype=np.int64),
+    }
+    restore_args = ocp.checkpoint_utils.construct_restore_args(
+        target=abstract_train_state
+    )
+    restored = resume_mgr.restore(
+        RESUME_FROM_STEP,
+        args=ocp.args.PyTreeRestore(
+            item=abstract_train_state,
+            restore_args=restore_args,
+        ),
+    )
+    nnx.update(model, restored['model'])
+    nnx.update(optimizer, restored['optimizer'])
+    total_updates = int(np.asarray(restored['total_updates']))
+    resume_mgr.close()
+    logger.info('[resume] restored total_updates=%d', total_updates)
+    show_hbm_usage()
+
+  # The rollout copy is loaded from pretrained weights, so synchronize it
+  # after either model-only or full-state restoration.
+  if RESUME_FROM:
+    actor_params = nnx.state(model, nnx.Param)
+    _block_until_ready(actor_params)
+    rollout.sync_from_actor(actor_params)
+    if ROLLOUT_ENGINE != 'vllm':
+      _block_until_ready(nnx.state(rollout_model, nnx.Param))
 
   # --- Dataset ---
   data_iter = iter(create_dataset())
@@ -1419,31 +1440,37 @@ def main():
         project=os.environ.get('WANDB_PROJECT', 'qwen3vl-grpo-verify'),
         entity=os.environ.get('WANDB_ENTITY') or None,
         name=os.environ.get('RUN_NAME', 'qwen3vl-grpo'),
+        id=WANDB_RUN_ID,
+        resume=WANDB_RESUME if WANDB_RUN_ID else None,
         config={
             'model_size': MODEL_SIZE, 'lr': LEARNING_RATE,
             'grad_clip': GRAD_CLIP, 'lr_warmup_steps': LR_WARMUP_STEPS,
+            'grad_accum_steps': GRAD_ACCUM_STEPS,
             'clip_eps_low': CLIP_EPS_LOW, 'clip_eps_high': CLIP_EPS_HIGH,
-            'kl_coeff': KL_COEFF, 'format_reward': FORMAT_REWARD,
-            'num_prompts': NUM_PROMPTS,
+            'kl_coeff': KL_COEFF, 'num_prompts': NUM_PROMPTS,
             'num_generations': NUM_GENERATIONS, 'max_steps': MAX_STEPS,
             'mini_batch_size': os.environ.get('QWEN3VL_MINI_BATCH_SIZE'),
+            'optimizer_updates_per_outer_step': optimizer_updates_per_outer_step,
+            'format_reward_weight': FORMAT_REWARD_WEIGHT,
             'max_new_tokens': MAX_NEW_TOKENS, 'overfit': OVERFIT,
             'rollout_fsdp': ROLLOUT_FSDP,
         },
     )
-    logger.info('[wandb] logging to project=%s name=%s',
+    logger.info('[wandb] logging to project=%s name=%s id=%s resume=%s',
                 os.environ.get('WANDB_PROJECT', 'qwen3vl-grpo-verify'),
-                os.environ.get('RUN_NAME', 'qwen3vl-grpo'))
-  # Offset-resume: when warm-started from a checkpoint (RESUME_FROM), continue
-  # the OUTER step counter from RESUME_FROM_STEP instead of restarting at 1, so
-  # checkpoint numbering + wandb steps stay monotonic and the run finishes at
-  # MAX_STEPS rather than training MAX_STEPS *more* steps. Seed total_updates
-  # past warmup so the LR schedule doesn't re-warm-up on resume.
-  start_step = RESUME_FROM_STEP if (RESUME_FROM and RESUME_FROM_STEP) else 0
-  total_updates = start_step * NUM_SPLITS  # optimizer.update() calls so far (LR schedule)
+                os.environ.get('RUN_NAME', 'qwen3vl-grpo'),
+                WANDB_RUN_ID,
+                WANDB_RESUME if WANDB_RUN_ID else None)
+  # Continue the outer step counter from the checkpoint. total_updates was
+  # either restored from the full train state or initialized from the explicit
+  # model-only resume offset above.
   if start_step:
-    logger.info('[resume] continuing from step %d -> %d (offset step counter)',
-                start_step, MAX_STEPS)
+    logger.info(
+        '[resume] continuing from step %d -> %d; total_updates=%d',
+        start_step,
+        MAX_STEPS,
+        total_updates,
+    )
 
   for step in range(start_step + 1, MAX_STEPS + 1):
     # 1. Sample NUM_PROMPTS prompts on each process (or reuse the fixed
@@ -1465,9 +1492,13 @@ def main():
     rollout_config.seed = step
     logger.info('[step %d] rolling out %d completions', step, len(prompt_strs))
     _t_roll = time.perf_counter()
-    rollout_out = _generate_in_chunks(
-        rollout, prompt_strs, images, rollout_config, ROLLOUT_SPLITS, step
-    )
+    stop_rollout_heartbeat = _start_rollout_heartbeat(step)
+    try:
+      rollout_out = _generate_in_chunks(
+          rollout, prompt_strs, images, rollout_config, ROLLOUT_SPLITS, step
+      )
+    finally:
+      stop_rollout_heartbeat()
     logger.info(
       '[step %d] before rollout drain proc=%d/%d',
       step,
@@ -1518,10 +1549,8 @@ def main():
           ROLLOUT_PROMPT_LEN,
       )
 
-    # 4. Score. Combine answer-match (1.0) and format-shape (0.1) so the
-    # reward is dense early — getting just <think>...<answer> right gets
-    # 0.1 even if the answer is wrong, which produces nonzero advantages
-    # before the model stumbles onto correct answers.
+    # 4. Score. Keep the answer reward at its native scale and apply the
+    # configurable weight to the format reward contribution.
     answer_rewards = np.array(
         chartqa_reward.check_answer(
             prompts=questions,
@@ -1530,12 +1559,19 @@ def main():
         ),
         dtype=np.float32,
     )
-    format_rewards = np.array(
+    raw_format_rewards = np.array(
         chartqa_reward.check_format(
-            prompts=questions, completions=rollout_out.text, r=FORMAT_REWARD
+            prompts=questions, completions=rollout_out.text
         ),
         dtype=np.float32,
     )
+    if step == start_step + 1 and is_primary:
+      logger.info(
+          '[reward] raw_format_unique=%s format_reward_weight=%.4g',
+          np.unique(raw_format_rewards).tolist(),
+          FORMAT_REWARD_WEIGHT,
+      )
+    format_rewards = FORMAT_REWARD_WEIGHT * raw_format_rewards
     rewards = answer_rewards + format_rewards
 
     _dump_step_samples(
@@ -1640,12 +1676,15 @@ def main():
           )
 
     # 7. Sequential mini-batch gradient updates, all from this one rollout
-    # (jitted, optimizer donated in place).
+    # (jitted, optimizer donated in place). With MultiSteps, optimizer.update
+    # is called for every microbatch but parameters/LR/Adam state advance only
+    # once every GRAD_ACCUM_STEPS calls.
     last_loss = None
+    last_lr = float(lr_fn(total_updates))
     chunk_metrics = [] if WANDB_ENABLED else None  # (aux, grad_norm) per chunk
     resp_lens = [] if WANDB_ENABLED else None       # completion tokens per sample
     with mesh:
-      for c in chunks:
+      for chunk_idx, c in enumerate(chunks):
         e = c['encoded']
         common_kwargs = dict(
             input_tokens=jnp.array(e.input_tokens),
@@ -1686,7 +1725,11 @@ def main():
         else:
           last_loss, aux, gnorm = _train_step(
               model, optimizer, **common_kwargs, log_metrics=WANDB_ENABLED)
-        total_updates += 1
+        if (chunk_idx + 1) % GRAD_ACCUM_STEPS == 0:
+          # The inner AdamW transformation uses the LR corresponding to the
+          # current real optimizer-update count, then increments its state.
+          last_lr = float(lr_fn(total_updates))
+          total_updates += 1
         if WANDB_ENABLED:
           aux_h = {k: float(v) for k, v in aux.items()}
           aux_h['entropy_mean'], aux_h['entropy_min'], aux_h['entropy_max'] = (
@@ -1703,16 +1746,14 @@ def main():
 
     # Ensure rollout weights are ready before the next generation step.
     logger.info('[step %d] draining train work', step)
-    if ROLLOUT_ENGINE == 'vanilla':
+    if ROLLOUT_ENGINE != 'vllm':
       _block_until_ready(nnx.state(rollout_model, nnx.Param))
-    else:
-      jax.effects_barrier()
     logger.info('[step %d] loss=%.4f', step, float(last_loss))
     if WANDB_ENABLED and is_primary and wandb is not None:
       _log_wandb_step(
           wandb, step, rewards, answer_rewards, format_rewards,
           advantages_np, std, chunk_metrics, resp_lens,
-          float(last_loss), float(lr_fn(total_updates)))
+          float(last_loss), last_lr)
 
     # 7b. Characterize peak HBM after step 1 (rollout + train step both
     # done) so we know our margin to OOM. Cheap; one-shot.
@@ -1724,7 +1765,11 @@ def main():
       logger.info('[step %d] saving checkpoint', step)
       ckpt_mgr.save(
           step,
-          args=ocp.args.PyTreeSave(item=nnx.state(model)),
+          args=ocp.args.PyTreeSave(item={
+              'model': nnx.state(model, nnx.Param),
+              'optimizer': nnx.state(optimizer, nnx.optimizer.OptState),
+              'total_updates': np.asarray(total_updates, dtype=np.int64),
+          }),
       )
       ckpt_mgr.wait_until_finished()
 
