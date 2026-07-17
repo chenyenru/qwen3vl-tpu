@@ -161,7 +161,7 @@ note: tp=1 is unaffected <-> no hidden-dim sharding. vision-embedding correctly 
 """
 ROLLOUT_FSDP = os.environ.get('QWEN3VL_ROLLOUT_FSDP', '0') == '1'
 MAX_STEPS = int(os.environ.get('QWEN3VL_MAX_STEPS', '4'))
-CKPT_EVERY_N_STEPS = int(os.environ.get('QWEN3VL_CKPT_EVERY_N_STEPS', '2'))
+CKPT_EVERY_N_STEPS = int(os.environ.get('QWEN3VL_CKPT_EVERY_N_STEPS', '25'))
 # How many checkpoints the manager retains (older ones are deleted). Raise
 # for long runs where intermediate checkpoints should survive for later
 # evaluation/comparison.
@@ -173,8 +173,15 @@ CKPT_MAX_TO_KEEP = int(os.environ.get('QWEN3VL_CKPT_MAX_TO_KEEP', '3'))
 # global flag, NOT is_primary, so every process compiles the same graph) but
 # only process 0 calls wandb.init/log. Auth: WANDB_API_KEY; project: WANDB_PROJECT.
 WANDB_ENABLED = os.environ.get('QWEN3VL_WANDB', '0') == '1'
-WANDB_RUN_ID = os.environ.get('WANDB_RUN_ID') or None
-WANDB_RESUME = os.environ.get('WANDB_RESUME', 'allow')
+WANDB_RESUME = os.environ.get('WANDB_RESUME')
+WANDB_RUN_NAME = os.environ.get('RUN_NAME', 'qwen3vl-grpo')
+_WANDB_EXPLICIT_RUN_ID = os.environ.get('WANDB_RUN_ID') or None
+_WANDB_RESUME_RUN_ID = (
+    os.environ.get('RUN_NAME') or os.environ.get('QWEN3VL_RUN_ID') or None
+)
+WANDB_RUN_ID = _WANDB_EXPLICIT_RUN_ID
+WANDB_RUN_ID_FILENAME = 'wandb_run_id.txt'
+WANDB_LOGGED_UNTIL_FILENAME = 'wandb_logged_until.txt'
 RUN_ID = os.environ.get('QWEN3VL_RUN_ID', 'default')
 CKPT_DIR = os.environ.get(
     'QWEN3VL_CKPT_DIR', '/tmp/qwen3vl_grpo_chartqa_ckpts'
@@ -196,6 +203,73 @@ RESUME_FROM_STEP = int(RESUME_FROM_STEP_STR) if RESUME_FROM_STEP_STR else None
 # full-state checkpoint patch below.
 RESUME_OPTIMIZER = os.environ.get('QWEN3VL_RESUME_OPTIMIZER', '0') == '1'
 RESUME_UPDATE_COUNT_STR = os.environ.get('QWEN3VL_RESUME_UPDATE_COUNT')
+
+
+def _read_wandb_run_id_file(directory):
+  if not directory:
+    return None
+  path = os.path.join(directory, WANDB_RUN_ID_FILENAME)
+  try:
+    with open(path) as f:
+      return f.read().strip() or None
+  except OSError:
+    return None
+
+
+def _read_int_file(directory, filename):
+  if not directory:
+    return None
+  path = os.path.join(directory, filename)
+  try:
+    with open(path) as f:
+      text = f.read().strip()
+    return int(text) if text else None
+  except (OSError, ValueError):
+    return None
+
+
+def _write_int_file(directory, filename, value):
+  os.makedirs(directory, exist_ok=True)
+  path = os.path.join(directory, filename)
+  with open(path, 'w') as f:
+    f.write(f'{int(value)}\n')
+
+
+def _validate_wandb_append_only_resume(start_step):
+  if not WANDB_ENABLED:
+    return None
+  logged_until = _read_int_file(CKPT_DIR, WANDB_LOGGED_UNTIL_FILENAME)
+  if RESUME_FROM and logged_until is not None and start_step < logged_until:
+    raise RuntimeError(
+        'Refusing W&B resume that could overwrite old history: '
+        f'{WANDB_LOGGED_UNTIL_FILENAME} says step {logged_until} was '
+        f'already logged, but resume starts from checkpoint step {start_step}. '
+        'Resume from a checkpoint at or after the logged step, set '
+        'QWEN3VL_WANDB=0, or use a new WANDB_RUN_ID for a separate run.'
+    )
+  return logged_until
+
+
+if WANDB_ENABLED and WANDB_RUN_ID is None and RESUME_FROM:
+  # If resuming the same checkpoint directory, prefer the actual W&B id saved
+  # by the original run. Do not silently fall back to RUN_NAME in this case:
+  # if the original run used an auto-generated id, falling back can create or
+  # attach to the wrong run and make old history appear overwritten. For
+  # different-dir continuation runs, fall back to RUN_NAME/QWEN3VL_RUN_ID so the
+  # continuation has a stable id.
+  _same_ckpt_dir = os.path.abspath(RESUME_FROM) == os.path.abspath(CKPT_DIR)
+  if _same_ckpt_dir:
+    WANDB_RUN_ID = _read_wandb_run_id_file(CKPT_DIR)
+    if WANDB_RUN_ID is None:
+      raise RuntimeError(
+          'W&B resume requested from the same checkpoint directory, but no '
+          f'{WANDB_RUN_ID_FILENAME} exists in {CKPT_DIR}. Set WANDB_RUN_ID to '
+          'the original W&B run id, or resume with QWEN3VL_WANDB=0.'
+      )
+  else:
+    WANDB_RUN_ID = _WANDB_RESUME_RUN_ID
+if WANDB_RESUME is None:
+  WANDB_RESUME = 'must' if RESUME_FROM and WANDB_RUN_ID else 'allow'
 """
 if overfit, capture NUM_PROMPTS prompts at start-up and reuse the same batch
 for all training steps.
@@ -741,6 +815,7 @@ def _log_wandb_step(wandb, step, rewards, answer_rewards, format_rewards,
   m['policy/logp_mean'] = agg('logp_mean', np.mean)
   m['loss'] = float(loss)
   m['optim/lr'] = float(lr)
+  m['trainer_step'] = int(step)
   wandb.log(m, step=step)
 
 
@@ -1155,7 +1230,7 @@ def main():
 
   actor_pyspy_done = _start_pyspy_timeout(
       'actor_load',
-      int(os.environ.get('QWEN3VL_ACTOR_LOAD_PYSPY_TIMEOUT_SEC', '900')),
+      int(os.environ.get('QWEN3VL_ACTOR_LOAD_PYSPY_TIMEOUT_SEC', '1200')),
   )
   try:
     _host_barrier('model_load_02_before_actor')
@@ -1431,6 +1506,8 @@ def main():
       ),
   )
 
+  _validate_wandb_append_only_resume(start_step)
+
   # --- wandb (process 0 only; every host still computes metrics when enabled) ---
   wandb = None
   if WANDB_ENABLED and is_primary:
@@ -1439,7 +1516,7 @@ def main():
     wandb.init(
         project=os.environ.get('WANDB_PROJECT', 'qwen3vl-grpo-verify'),
         entity=os.environ.get('WANDB_ENTITY') or None,
-        name=os.environ.get('RUN_NAME', 'qwen3vl-grpo'),
+        name=WANDB_RUN_NAME,
         id=WANDB_RUN_ID,
         resume=WANDB_RESUME if WANDB_RUN_ID else None,
         config={
@@ -1456,10 +1533,17 @@ def main():
             'rollout_fsdp': ROLLOUT_FSDP,
         },
     )
+    wandb.define_metric('trainer_step')
+    wandb.define_metric('*', step_metric='trainer_step')
+    try:
+      with open(os.path.join(CKPT_DIR, WANDB_RUN_ID_FILENAME), 'w') as f:
+        f.write(f'{wandb.run.id}\n')
+    except OSError as e:
+      logger.warning('[wandb] failed to save run id in %s: %s', CKPT_DIR, e)
     logger.info('[wandb] logging to project=%s name=%s id=%s resume=%s',
                 os.environ.get('WANDB_PROJECT', 'qwen3vl-grpo-verify'),
-                os.environ.get('RUN_NAME', 'qwen3vl-grpo'),
-                WANDB_RUN_ID,
+                WANDB_RUN_NAME,
+                wandb.run.id if wandb.run is not None else WANDB_RUN_ID,
                 WANDB_RESUME if WANDB_RUN_ID else None)
   # Continue the outer step counter from the checkpoint. total_updates was
   # either restored from the full train state or initialized from the explicit
@@ -1750,18 +1834,34 @@ def main():
       _block_until_ready(nnx.state(rollout_model, nnx.Param))
     logger.info('[step %d] loss=%.4f', step, float(last_loss))
     if WANDB_ENABLED and is_primary and wandb is not None:
+      if RESUME_FROM and step <= start_step:
+        raise RuntimeError(
+            f'Refusing to log W&B step {step} during resume from step '
+            f'{start_step}; this would overwrite old history.'
+        )
       _log_wandb_step(
           wandb, step, rewards, answer_rewards, format_rewards,
           advantages_np, std, chunk_metrics, resp_lens,
           float(last_loss), last_lr)
+      try:
+        _write_int_file(CKPT_DIR, WANDB_LOGGED_UNTIL_FILENAME, step)
+      except OSError as e:
+        logger.warning(
+            '[wandb] failed to save logged-step watermark in %s: %s',
+            CKPT_DIR,
+            e,
+        )
 
     # 7b. Characterize peak HBM after step 1 (rollout + train step both
     # done) so we know our margin to OOM. Cheap; one-shot.
     if step == 1:
       show_hbm_usage()
 
-    # Save checkpoint at the configured cadence.
-    if step % CKPT_EVERY_N_STEPS == 0:
+    # Save checkpoint at the configured cadence, plus always save the last
+    # step even when MAX_STEPS is not a multiple of the cadence.
+    should_save_ckpt = step % CKPT_EVERY_N_STEPS == 0 or step == MAX_STEPS
+    if should_save_ckpt:
+      force_ckpt_save = step == MAX_STEPS and step % CKPT_EVERY_N_STEPS != 0
       logger.info('[step %d] saving checkpoint', step)
       ckpt_mgr.save(
           step,
@@ -1770,6 +1870,7 @@ def main():
               'optimizer': nnx.state(optimizer, nnx.optimizer.OptState),
               'total_updates': np.asarray(total_updates, dtype=np.int64),
           }),
+          force=force_ckpt_save,
       )
       ckpt_mgr.wait_until_finished()
 
