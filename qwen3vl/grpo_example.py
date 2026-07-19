@@ -6,20 +6,18 @@ assume the text-only Qwen3 interface; here we call Qwen3VL with its
 native ``(input_tokens, positions_3d, pixel_values, vision_grid, cache,
 padding_mask)`` signature.
 
-Flow per step:
+Flow per rollout step:
   1. Sample ``NUM_PROMPTS`` prompts (image + question + label).
   2. Tile to G generations per prompt.
   3. Roll out completions via Qwen3VLVanillaRollout (wraps Qwen3VLSampler).
   4. Score completions with chartqa.check_answer (string match + ±1%).
   5. Compute group-relative advantages.
-  6. Re-tokenize prompt+completion as a multi-turn conversation via
-     encode_messages (gives 3D M-RoPE positions and the completion mask).
-  7. JIT grad step on ``-advantages * per_token_logps``, masked to
-     completion tokens.
+  6. Under ``tunix-v1``, reconstruct multimodal prompt metadata and append the
+     exact raw rollout tokens with a generated-token-only loss mask.
+  7. Apply the clipped core-GRPO objective with optional reference KL.
 
-Designed for the smoke configuration: ``num_iterations=1``, ``beta=0`` —
-no reference model, no clipping, no KL. We can layer those in once the
-end-to-end loop is green.
+``legacy-v0`` retains the historical decoded-text re-tokenization path for
+checkpoint-compatible continuation runs.
 
 Usage::
 
@@ -29,6 +27,7 @@ Usage::
 from __future__ import annotations
 
 import json
+import itertools
 import logging
 import os
 import socket
@@ -49,6 +48,8 @@ import optax
 import orbax.checkpoint as ocp
 from transformers import AutoProcessor
 from qwen3vl.reward_fn import chartqa as chartqa_reward
+from qwen3vl import grpo_core
+from qwen3vl import grpo_metrics
 from qwen3vl import model as model_lib
 from qwen3vl import params as params_lib
 from qwen3vl.train_example import _maybe_initialize_jax_distributed
@@ -74,6 +75,13 @@ Mode Size selects the tunix ModelConfig preset (qwen3vl_4b / qwen3vl_8b)
 It must match the weights at QWEN3VL_MODEL_DIR. 8B is untied because it has lm_head; 4B is tied.
 """
 MODEL_SIZE = os.environ.get('QWEN3VL_MODEL_SIZE', '4b').lower()
+GRPO_SEMANTICS = grpo_core.validate_semantics(
+    # Keep legacy as the default until the deterministic and 8B hardware gates
+    # in docs/grpo-tunix-parity-plan.md pass. The final parity patch switches
+    # this default to tunix-v1.
+    os.environ.get('QWEN3VL_GRPO_SEMANTICS', grpo_core.LEGACY_SEMANTICS)
+)
+TUNIX_V1 = GRPO_SEMANTICS == grpo_core.TUNIX_SEMANTICS
 """'vanilla' works. 'vllm' requires vLLM for inference and JAX for training. Gets OOM quickly."""
 ROLLOUT_ENGINE = os.environ.get('QWEN3VL_ROLLOUT_ENGINE', 'vanilla').lower()
 DATASET_ID = os.environ.get('QWEN3VL_DATASET', 'HuggingFaceM4/ChartQA')
@@ -81,6 +89,7 @@ DATASET_SPLIT = os.environ.get('QWEN3VL_DATASET_SPLIT', 'train')
 
 NUM_PROMPTS = int(os.environ.get('QWEN3VL_NUM_PROMPTS', '2'))
 NUM_GENERATIONS = int(os.environ.get('QWEN3VL_NUM_GENERATIONS', '4'))
+NUM_ITERATIONS = int(os.environ.get('QWEN3VL_NUM_ITERATIONS', '1'))
 MAX_NEW_TOKENS = int(os.environ.get('QWEN3VL_MAX_NEW_TOKENS', '128'))
 MAX_SEQ_LEN = int(os.environ.get('QWEN3VL_MAX_SEQ_LEN', '1536'))
 ROLLOUT_CACHE_SIZE = int(os.environ.get('QWEN3VL_ROLLOUT_CACHE_SIZE', '1536'))
@@ -116,6 +125,9 @@ Mirrors tunix/rl/grpo/grpo_learner.py epsilon/epsilon_high.
 """
 _clip_eps_low_str = os.environ.get('QWEN3VL_CLIP_EPS_LOW')
 _clip_eps_high_str = os.environ.get('QWEN3VL_CLIP_EPS_HIGH')
+if TUNIX_V1:
+  _clip_eps_low_str = _clip_eps_low_str or '0.2'
+  _clip_eps_high_str = _clip_eps_high_str or _clip_eps_low_str
 if (_clip_eps_low_str is None) != (_clip_eps_high_str is None):
   raise ValueError(
       'Set both QWEN3VL_CLIP_EPS_LOW and QWEN3VL_CLIP_EPS_HIGH, or neither.'
@@ -127,7 +139,21 @@ Whether KL loss is enabled.
 If disabled -> reference model loaded.
 Mirrors grpo_learner.py's beta. Uses the same low-variance KL estimator as tunix/rl/common.py
 """
-KL_COEFF = float(os.environ.get('QWEN3VL_KL_COEFF', '0'))
+KL_COEFF = float(
+    os.environ.get('QWEN3VL_KL_COEFF', '0.04' if TUNIX_V1 else '0')
+)
+LOSS_AGG_MODE = os.environ.get(
+    'QWEN3VL_LOSS_AGG_MODE',
+    'sequence-mean-token-mean' if TUNIX_V1 else 'token-mean',
+)
+CORE_GRPO_CONFIG = grpo_core.CoreGRPOConfig(
+    num_generations=NUM_GENERATIONS,
+    num_iterations=NUM_ITERATIONS,
+    beta=KL_COEFF,
+    epsilon=CLIP_EPS_LOW if CLIP_EPS_LOW is not None else 0.0,
+    epsilon_high=CLIP_EPS_HIGH,
+    loss_agg_mode=LOSS_AGG_MODE,
+) if TUNIX_V1 else None
 FORMAT_REWARD_WEIGHT = float(
     os.environ.get('QWEN3VL_FORMAT_REWARD', '0.1')
 )
@@ -136,6 +162,13 @@ Split each rollout's local batch into GLOBAL_BATCH/MINI_BATCH sequential gradien
 i.e., Mini-Batch epochs over one rollout. Mirrors grpo_learner.py's `num_iterations`
 """
 _mini_batch_size_str = os.environ.get('QWEN3VL_MINI_BATCH_SIZE')
+_train_micro_batch_size_str = os.environ.get(
+    'QWEN3VL_TRAIN_MICRO_BATCH_SIZE'
+)
+_completion_micro_batch_size_str = os.environ.get(
+    'QWEN3VL_ACTOR_TRAIN_COMPLETION_MICRO_BATCH_SIZE'
+)
+DATA_SHUFFLE_SEED_STR = os.environ.get('QWEN3VL_DATA_SHUFFLE_SEED')
 """
 Split the rollout generation into LOCAL_BATCH/ROLLOUT_BATCH sequential `rollout.generate()` calls.
 Vanilla sampler's KV cache is allocated proportional to 
@@ -162,6 +195,9 @@ note: tp=1 is unaffected <-> no hidden-dim sharding. vision-embedding correctly 
 ROLLOUT_FSDP = os.environ.get('QWEN3VL_ROLLOUT_FSDP', '0') == '1'
 MAX_STEPS = int(os.environ.get('QWEN3VL_MAX_STEPS', '4'))
 CKPT_EVERY_N_STEPS = int(os.environ.get('QWEN3VL_CKPT_EVERY_N_STEPS', '25'))
+DISABLE_CHECKPOINTS = (
+    os.environ.get('QWEN3VL_DISABLE_CHECKPOINTS', '0') == '1'
+)
 # How many checkpoints the manager retains (older ones are deleted). Raise
 # for long runs where intermediate checkpoints should survive for later
 # evaluation/comparison.
@@ -173,6 +209,13 @@ CKPT_MAX_TO_KEEP = int(os.environ.get('QWEN3VL_CKPT_MAX_TO_KEEP', '3'))
 # global flag, NOT is_primary, so every process compiles the same graph) but
 # only process 0 calls wandb.init/log. Auth: WANDB_API_KEY; project: WANDB_PROJECT.
 WANDB_ENABLED = os.environ.get('QWEN3VL_WANDB', '0') == '1'
+WANDB_ENTROPY_EVERY_N_ROLLOUTS = int(
+    os.environ.get('QWEN3VL_WANDB_ENTROPY_EVERY_N_ROLLOUTS', '10')
+)
+if WANDB_ENTROPY_EVERY_N_ROLLOUTS < 0:
+  raise ValueError(
+      'QWEN3VL_WANDB_ENTROPY_EVERY_N_ROLLOUTS must be non-negative.'
+  )
 WANDB_RESUME = os.environ.get('WANDB_RESUME')
 WANDB_RUN_NAME = os.environ.get('RUN_NAME', 'qwen3vl-grpo')
 _WANDB_EXPLICIT_RUN_ID = os.environ.get('WANDB_RUN_ID') or None
@@ -449,6 +492,10 @@ def _generate_in_chunks(
   texts: list[str] = []
   tokens: list[np.ndarray] = []
   prompt_tokens_chunks: list[np.ndarray] = []
+  logprobs: list[np.ndarray] = []
+  terminated: list[bool] = []
+  has_terminated = True
+  has_logprobs = True
   prompt_seq_len = None
   for i in range(num_splits):
     lo, hi = i * chunk_size, (i + 1) * chunk_size
@@ -486,6 +533,15 @@ def _generate_in_chunks(
     )
     texts.extend(out.text)
     tokens.extend(out.tokens)
+    if out.logprobs is None:
+      has_logprobs = False
+    else:
+      logprobs.extend(out.logprobs)
+    out_terminated = getattr(out, 'terminated', None)
+    if out_terminated is None:
+      has_terminated = False
+    else:
+      terminated.extend(out_terminated)
     prompt_tokens_chunks.append(out.left_padded_prompt_tokens)
     if prompt_seq_len is None:
       prompt_seq_len = out.prompt_seq_len
@@ -495,13 +551,14 @@ def _generate_in_chunks(
           f'{prompt_seq_len}, chunk {i} got {out.prompt_seq_len}.'
       )
   rollout_config.seed = base_seed
-  return base_rollout.RolloutOutput(
+  return qwen3vl_vanilla_rollout.Qwen3VLRolloutOutput(
       text=texts,
       logits=None,
       tokens=tokens,
       left_padded_prompt_tokens=np.concatenate(prompt_tokens_chunks, axis=0),
-      logprobs=None,
+      logprobs=logprobs if has_logprobs else None,
       prompt_seq_len=prompt_seq_len,
+      terminated=terminated if has_terminated else None,
   )
 
 
@@ -685,9 +742,9 @@ def _runtime_identity() -> str:
   )
 
 
-def _post_rollout_barrier(step: int) -> None:
+def _post_rollout_barrier(step: int) -> float:
   if jax.process_count() == 1:
-    return
+    return 0.0
 
   client = jax_distributed.global_state.client
   if client is None:
@@ -706,7 +763,6 @@ def _post_rollout_barrier(step: int) -> None:
       jax.process_count(),
       _runtime_identity(),
   )
-
   start = time.perf_counter()
   try:
     client.wait_at_barrier(
@@ -736,6 +792,31 @@ def _post_rollout_barrier(step: int) -> None:
       time.perf_counter() - start,
       _runtime_identity(),
   )
+  return time.perf_counter() - start
+
+
+def _gather_post_sync_timings(step: int, timings: dict[str, float]):
+  """Gather host timings through coordination-service KV, not TPU collectives."""
+  if jax.process_count() == 1:
+    return [timings]
+  client = jax_distributed.global_state.client
+  if client is None:
+    raise RuntimeError('Multi-host timing gather has no distributed client.')
+  key_prefix = f'{RUN_ID}_timings_{step}'
+  client.key_value_set(
+      f'{key_prefix}_{jax.process_index()}', json.dumps(timings)
+  )
+  client.wait_at_barrier(
+      f'{key_prefix}_ready', _POST_ROLLOUT_BARRIER_TIMEOUT_MS
+  )
+  if jax.process_index() != 0:
+    return None
+  return [
+      json.loads(client.blocking_key_value_get(
+          f'{key_prefix}_{proc}', _POST_ROLLOUT_BARRIER_TIMEOUT_MS
+      ))
+      for proc in range(jax.process_count())
+  ]
 
 def _host_barrier(name: str) -> None:
   """Synchronize JAX processes through the coordination service.
@@ -816,7 +897,7 @@ def _log_wandb_step(wandb, step, rewards, answer_rewards, format_rewards,
   m['loss'] = float(loss)
   m['optim/lr'] = float(lr)
   m['trainer_step'] = int(step)
-  wandb.log(m, step=step)
+  wandb.log(m, step=step, commit=True)
 
 
 def grpo_loss_fn(
@@ -833,6 +914,8 @@ def grpo_loss_fn(
     clip_eps_low: float | None = None,
     clip_eps_high: float | None = None,
     kl_coeff: float = 0.0,
+    loss_agg_mode: str = 'token-mean',
+    tunix_v1: bool = False,
     log_metrics: bool = False,
 ) -> tuple[jax.Array, dict]:
   """Advantage-weighted per-token NLL on completion tokens.
@@ -867,7 +950,31 @@ def grpo_loss_fn(
 
   mask = completion_mask[:, 1:].astype(jnp.float32)  # [B, L-1]
 
-  if clip_eps_low is None:
+  if tunix_v1:
+    core_config = grpo_core.CoreGRPOConfig(
+        # Grouping was already applied when advantages were computed. The
+        # objective only needs a valid core config for its scalar settings.
+        num_generations=2,
+        beta=kl_coeff,
+        epsilon=clip_eps_low,
+        epsilon_high=clip_eps_high,
+        loss_agg_mode=loss_agg_mode,
+    )
+    loss, core_aux = grpo_core.grpo_objective(
+        per_token_logps,
+        mask,
+        advantages,
+        old_per_token_logps=old_per_token_logps,
+        ref_per_token_logps=ref_per_token_logps,
+        config=core_config,
+    )
+    clipped = jnp.broadcast_to(core_aux['pg_clipfrac'], per_token_logps.shape)
+    ppo_kl_tok = (
+        jnp.zeros_like(per_token_logps)
+        if old_per_token_logps is None
+        else old_per_token_logps - per_token_logps
+    )
+  elif clip_eps_low is None:
     per_token_loss = -jnp.expand_dims(advantages, 1) * per_token_logps
     clipped = jnp.zeros_like(per_token_logps)
     ppo_kl_tok = jnp.zeros_like(per_token_logps)
@@ -895,7 +1002,8 @@ def grpo_loss_fn(
       per_token_loss = per_token_loss + kl_coeff * kl
 
   denom = jnp.clip(jnp.sum(mask), min=1.0)
-  loss = jnp.sum(per_token_loss * mask) / denom
+  if not tunix_v1:
+    loss = jnp.sum(per_token_loss * mask) / denom
 
   # --- verl-style training-health metrics (masked to completion tokens) ---
   # Only the CHEAP [B,L-1] reductions live here. The expensive full-vocab
@@ -906,14 +1014,19 @@ def grpo_loss_fn(
   def _m_mean(x):
     return jnp.sum(x * mask) / denom
   if log_metrics:
-    aux = {
-        'logp_mean': _m_mean(per_token_logps),
-        'clipfrac': _m_mean(clipped),
-        'ppo_kl': _m_mean(ppo_kl_tok),
-    }
+    if tunix_v1:
+      aux = dict(core_aux)
+      aux['clipfrac'] = core_aux['pg_clipfrac']
+    else:
+      aux = {
+          'logp_mean': _m_mean(per_token_logps),
+          'clipfrac': _m_mean(clipped),
+          'ppo_kl': _m_mean(ppo_kl_tok),
+          'kl': jnp.zeros(()),
+      }
   else:
     z = jnp.zeros(())
-    aux = {'logp_mean': z, 'clipfrac': z, 'ppo_kl': z}
+    aux = {'logp_mean': z, 'clipfrac': z, 'ppo_kl': z, 'kl': z}
   return loss, aux
 
 
@@ -937,6 +1050,8 @@ def _train_step_impl(
     clip_eps_low: float | None = None,
     clip_eps_high: float | None = None,
     kl_coeff: float = 0.0,
+    loss_agg_mode: str = 'token-mean',
+    tunix_v1: bool = False,
     log_metrics: bool = False,
 ) -> tuple[jax.Array, dict, jax.Array]:
   """Single grad step. Mutates `model` and `optimizer` in place.
@@ -962,6 +1077,8 @@ def _train_step_impl(
         clip_eps_low=clip_eps_low,
         clip_eps_high=clip_eps_high,
         kl_coeff=kl_coeff,
+        loss_agg_mode=loss_agg_mode,
+        tunix_v1=tunix_v1,
         log_metrics=log_metrics,
     )
 
@@ -978,7 +1095,86 @@ def _train_step_impl(
 _train_step = nnx.jit(
     _train_step_impl,
     donate_argnames=('optimizer',),
-    static_argnames=('clip_eps_low', 'clip_eps_high', 'kl_coeff', 'log_metrics'),
+    static_argnames=(
+        'clip_eps_low',
+        'clip_eps_high',
+        'kl_coeff',
+        'loss_agg_mode',
+        'tunix_v1',
+        'log_metrics',
+    ),
+)
+
+
+def _completion_grad_step_impl(
+    model: model_lib.Qwen3VL,
+    input_tokens: jax.Array,
+    positions: jax.Array,
+    pixel_values: jax.Array,
+    vision_grid,
+    padding_mask: jax.Array,
+    completion_mask: jax.Array,
+    advantages: jax.Array,
+    old_per_token_logps: jax.Array | None = None,
+    ref_per_token_logps: jax.Array | None = None,
+    clip_eps_low: float = 0.2,
+    clip_eps_high: float = 0.2,
+    kl_coeff: float = 0.0,
+    loss_agg_mode: str = 'sequence-mean-token-mean',
+    log_metrics: bool = False,
+):
+  """Compute one completion micro-batch gradient without updating params."""
+
+  def loss_only(m):
+    return grpo_loss_fn(
+        m,
+        input_tokens=input_tokens,
+        positions=positions,
+        pixel_values=pixel_values,
+        vision_grid=vision_grid,
+        padding_mask=padding_mask,
+        completion_mask=completion_mask,
+        advantages=advantages,
+        old_per_token_logps=old_per_token_logps,
+        ref_per_token_logps=ref_per_token_logps,
+        clip_eps_low=clip_eps_low,
+        clip_eps_high=clip_eps_high,
+        kl_coeff=kl_coeff,
+        loss_agg_mode=loss_agg_mode,
+        tunix_v1=True,
+        log_metrics=log_metrics,
+    )
+
+  (loss, aux), grads = nnx.value_and_grad(loss_only, has_aux=True)(model)
+  return loss, aux, grads
+
+
+_completion_grad_step = nnx.jit(
+    _completion_grad_step_impl,
+    static_argnames=(
+        'clip_eps_low',
+        'clip_eps_high',
+        'kl_coeff',
+        'loss_agg_mode',
+        'log_metrics',
+    ),
+)
+
+
+def _apply_completion_grads_impl(
+    model: model_lib.Qwen3VL,
+    optimizer: nnx.Optimizer,
+    grads,
+) -> jax.Array:
+  """Apply the weighted sum of a logical batch's completion gradients."""
+  grad_norm = optax.global_norm(grads)
+  optimizer.update(model, grads)
+  return grad_norm
+
+
+_apply_completion_grads = nnx.jit(
+    _apply_completion_grads_impl,
+    donate_argnames=('optimizer',),
 )
 
 
@@ -1023,8 +1219,8 @@ def _entropy_step_impl(
     vision_grid,
     padding_mask: jax.Array,
     completion_mask: jax.Array,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-  """Per-token policy entropy over completion tokens (masked mean/min/max),
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+  """Per-token sampled entropy sufficient stats (sum/count/min/max),
   computed in a SEPARATE no-gradient forward. Kept out of grpo_loss_fn on
   purpose: the full-vocab entropy intermediate is [B, L-1, V] f32 (~7GB/chip at
   V=151936), and stacking it on the train step's autodiff activations peaked HBM
@@ -1043,12 +1239,12 @@ def _entropy_step_impl(
   log_probs = jax.nn.log_softmax(logits, axis=-1)
   entropy_tok = -jnp.sum(jnp.exp(log_probs) * log_probs, axis=-1)  # [B, L-1]
   mask = completion_mask[:, 1:].astype(jnp.float32)
-  denom = jnp.clip(jnp.sum(mask), min=1.0)
-  ent_mean = jnp.sum(entropy_tok * mask) / denom
+  ent_sum = jnp.sum(entropy_tok * mask)
   ent_min = jnp.min(jnp.where(mask > 0, entropy_tok, jnp.inf))
   ent_max = jnp.max(jnp.where(mask > 0, entropy_tok, -jnp.inf))
   return (
-      jax.lax.stop_gradient(ent_mean),
+      jax.lax.stop_gradient(ent_sum),
+      jax.lax.stop_gradient(jnp.sum(mask)),
       jax.lax.stop_gradient(ent_min),
       jax.lax.stop_gradient(ent_max),
   )
@@ -1107,12 +1303,70 @@ def main():
   if is_primary:
     os.makedirs(CKPT_DIR, exist_ok=True)
 
-  # --- Mini-batch epoch splitting (mirrors grpo_learner.py's num_iterations:
-  # split one rollout's local batch into NUM_SPLITS sequential gradient
-  # updates). Unset QWEN3VL_MINI_BATCH_SIZE -> NUM_SPLITS=1 (today's
-  # behavior: one rollout, one gradient step).
+  # --- Logical prompt mini-batches. Under tunix-v1, user-facing sizes count
+  # prompts globally and every local chunk keeps its G completions together.
+  # legacy-v0 retains the historical global-completion split.
   local_batch_size = NUM_PROMPTS * NUM_GENERATIONS
-  if _mini_batch_size_str is None:
+  if TUNIX_V1:
+    if RESUME_FROM and not RESUME_OPTIMIZER:
+      raise ValueError(
+          'tunix-v1 resumes require QWEN3VL_RESUME_OPTIMIZER=1 so optimizer '
+          'and rollout-step state remain aligned. Use a new run without '
+          'QWEN3VL_RESUME_FROM for a model-only warm start.'
+      )
+    if GRAD_ACCUM_STEPS != 1:
+      raise ValueError(
+          'QWEN3VL_GRAD_ACCUM_STEPS is a legacy batching control and must be '
+          '1 under tunix-v1. Use QWEN3VL_TRAIN_MICRO_BATCH_SIZE for logical '
+          'prompt mini-batches and QWEN3VL_ACTOR_TRAIN_COMPLETION_MICRO_BATCH_SIZE '
+          'for memory-only completion splitting.'
+      )
+    requested_train_micro = (
+        _train_micro_batch_size_str or _mini_batch_size_str
+    )
+    requested_train_micro_global = (
+        int(requested_train_micro)
+        if requested_train_micro is not None
+        else None
+    )
+    completion_micro_batch_size = int(
+        _completion_micro_batch_size_str or '1'
+    )
+    tunix_batching = grpo_core.resolve_tunix_batching(
+        local_num_prompts=NUM_PROMPTS,
+        num_generations=NUM_GENERATIONS,
+        process_count=jax.process_count(),
+        train_micro_batch_global=requested_train_micro_global,
+        completion_micro_batch_size=completion_micro_batch_size,
+        num_iterations=NUM_ITERATIONS,
+    )
+    global_prompt_batch = tunix_batching.global_prompt_batch
+    train_micro_batch_global = tunix_batching.train_micro_batch_global
+    train_micro_batch_local = tunix_batching.train_micro_batch_local
+    NUM_SPLITS = tunix_batching.logical_splits
+    if _mini_batch_size_str and not _train_micro_batch_size_str:
+      logger.warning(
+          'Under tunix-v1, deprecated QWEN3VL_MINI_BATCH_SIZE=%s is '
+          'interpreted as a global prompt count. Prefer '
+          'QWEN3VL_TRAIN_MICRO_BATCH_SIZE.',
+          _mini_batch_size_str,
+      )
+    logger.info(
+        '[minibatch] semantics=tunix-v1 global_prompts=%d '
+        'train_micro_batch_global=%d train_micro_batch_local=%d '
+        'logical_splits=%d generations_per_prompt=%d iterations=%d',
+        global_prompt_batch,
+        train_micro_batch_global,
+        train_micro_batch_local,
+        NUM_SPLITS,
+        NUM_GENERATIONS,
+        NUM_ITERATIONS,
+    )
+    logger.info(
+        '[minibatch] actor_train_completion_micro_batch_size_local=%d',
+        completion_micro_batch_size,
+    )
+  elif _mini_batch_size_str is None:
     NUM_SPLITS = 1
   else:
     mini_batch_global = int(_mini_batch_size_str)
@@ -1130,20 +1384,37 @@ def main():
           f'local batch {local_batch_size} not divisible by '
           f'NUM_SPLITS={NUM_SPLITS}'
       )
-  logger.info(
-      '[minibatch] num_splits=%d (local_batch=%d, mini_batch_local=%d)',
-      NUM_SPLITS, local_batch_size, local_batch_size // NUM_SPLITS,
-  )
-  if NUM_SPLITS % GRAD_ACCUM_STEPS != 0:
+  if not TUNIX_V1:
+    logger.info(
+        '[minibatch] semantics=legacy-v0 num_splits=%d '
+        '(local_batch=%d, mini_batch_local=%d)',
+        NUM_SPLITS,
+        local_batch_size,
+        local_batch_size // NUM_SPLITS,
+    )
+  train_calls_per_rollout = NUM_SPLITS * (NUM_ITERATIONS if TUNIX_V1 else 1)
+  if train_calls_per_rollout % GRAD_ACCUM_STEPS != 0:
     raise ValueError(
-        f'NUM_SPLITS={NUM_SPLITS} must be divisible by '
+        f'train_calls_per_rollout={train_calls_per_rollout} must be divisible by '
         f'QWEN3VL_GRAD_ACCUM_STEPS={GRAD_ACCUM_STEPS}; checkpoints are '
         'saved only at outer-step boundaries, so accumulation must finish '
         'within each outer step.'
     )
-  optimizer_updates_per_outer_step = NUM_SPLITS // GRAD_ACCUM_STEPS
+  optimizer_updates_per_outer_step = (
+      train_calls_per_rollout // GRAD_ACCUM_STEPS
+  )
+  grpo_metrics.validate_checkpoint_cadence(
+      tunix_v1=TUNIX_V1,
+      checkpoints_disabled=DISABLE_CHECKPOINTS,
+      every_n_steps=CKPT_EVERY_N_STEPS,
+      optimizer_updates_per_rollout=optimizer_updates_per_outer_step,
+  )
   start_step = RESUME_FROM_STEP if (RESUME_FROM and RESUME_FROM_STEP) else 0
-  default_resume_update_count = start_step * optimizer_updates_per_outer_step
+  default_resume_update_count = (
+      start_step
+      if TUNIX_V1
+      else start_step * optimizer_updates_per_outer_step
+  )
   resume_update_count = (
       int(RESUME_UPDATE_COUNT_STR)
       if RESUME_UPDATE_COUNT_STR
@@ -1205,6 +1476,46 @@ def main():
       jax.device_count(),
       jax.local_device_count(),
   )
+  if RESUME_FROM:
+    grpo_core.validate_resume_semantics(RESUME_FROM, GRPO_SEMANTICS)
+  run_manifest = grpo_core.build_run_manifest(
+      grpo_semantics=GRPO_SEMANTICS,
+      model_id=MODEL_ID,
+      resolved_model_dir=(
+          model_dir if '://' in model_dir else os.path.abspath(model_dir)
+      ),
+      model_size=MODEL_SIZE,
+      rollout_engine=ROLLOUT_ENGINE,
+      num_generations=NUM_GENERATIONS,
+      num_iterations=NUM_ITERATIONS,
+      loss_agg_mode=LOSS_AGG_MODE,
+      beta=KL_COEFF,
+      epsilon=CLIP_EPS_LOW,
+      epsilon_high=CLIP_EPS_HIGH,
+      global_completion_mini_batch=(
+          int(_mini_batch_size_str)
+          if _mini_batch_size_str and not TUNIX_V1
+          else None
+      ),
+      global_prompt_train_micro_batch=(
+          train_micro_batch_global if TUNIX_V1 else None
+      ),
+      completion_micro_batch_size=(
+          completion_micro_batch_size if TUNIX_V1 else None
+      ),
+      data_shuffle_seed=(
+          int(DATA_SHUFFLE_SEED_STR) if DATA_SHUFFLE_SEED_STR else None
+      ),
+      max_steps=MAX_STEPS,
+      step_interpretation=(
+          'optimizer-updates' if TUNIX_V1 else 'rollout-steps'
+      ),
+  )
+  manifest_path = os.path.join(CKPT_DIR, grpo_core.RUN_MANIFEST_FILENAME)
+  if is_primary:
+    manifest_path = grpo_core.ensure_run_manifest(CKPT_DIR, run_manifest)
+  logger.info('[semantics] mode=%s manifest=%s', GRPO_SEMANTICS, manifest_path)
+  _host_barrier('run_manifest_ready')
   logger.info(
       '[preload] proc=%d local_devices=%s',
       jax.process_index(),
@@ -1295,11 +1606,16 @@ def main():
   _temp = float(os.environ.get('QWEN3VL_TEMPERATURE', '1.0'))
   _top_p_env = os.environ.get('QWEN3VL_TOP_P', '0.95')
   _top_p = None if _top_p_env in ('', 'none', 'None') else float(_top_p_env)
+  _top_k_env = os.environ.get('QWEN3VL_TOP_K', '-1')
+  _top_k = None if _top_k_env in ('', 'none', 'None') else int(_top_k_env)
+  if _top_k is not None and _top_k <= 0:
+    _top_k = None
   rollout_config = base_rollout.RolloutConfig(
       max_tokens_to_generate=MAX_NEW_TOKENS,
       max_prompt_length=ROLLOUT_PROMPT_LEN,
       temperature=_temp,
       top_p=_top_p,
+      top_k=_top_k,
   )
 
   if ROLLOUT_ENGINE == 'vllm':
@@ -1325,11 +1641,13 @@ def main():
         max_prompt_length=ROLLOUT_PROMPT_LEN,
         temperature=_temp,
         top_p=_top_p,
+        top_k=_top_k,
         tensor_parallel_size=tp,
         data_parallel_size=dp,
         rollout_vllm_model_version=model_dir,
         rollout_vllm_hf_config_path=model_dir,
         rollout_vllm_tpu_backend_type='jax',
+        return_logprobs=TUNIX_V1 and NUM_ITERATIONS > 1,
         rollout_vllm_init_with_random_weights=True,
         rollout_vllm_hbm_utilization=float(
             os.environ.get('QWEN3VL_VLLM_HBM', '0.3')
@@ -1441,10 +1759,11 @@ def main():
     optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
     _shard_optimizer_state(optimizer, mesh)
 
-  # New checkpoints contain model + optimizer + total_updates. Restoring the
+  # New checkpoints contain model + optimizer + update counters. Restoring the
   # optimizer state preserves Adam moments, MultiSteps accumulation state,
   # and the LR schedule counter exactly.
   total_updates = resume_update_count if not RESUME_OPTIMIZER else 0
+  restored_rollout_step = 0
   if RESUME_FROM and RESUME_OPTIMIZER:
     if RESUME_FROM_STEP is None:
       raise RuntimeError(
@@ -1461,6 +1780,8 @@ def main():
         'optimizer': nnx.state(optimizer, nnx.optimizer.OptState),
         'total_updates': np.asarray(0, dtype=np.int64),
     }
+    if TUNIX_V1:
+      abstract_train_state['rollout_step'] = np.asarray(0, dtype=np.int64)
     restore_args = ocp.checkpoint_utils.construct_restore_args(
         target=abstract_train_state
     )
@@ -1474,8 +1795,14 @@ def main():
     nnx.update(model, restored['model'])
     nnx.update(optimizer, restored['optimizer'])
     total_updates = int(np.asarray(restored['total_updates']))
+    if TUNIX_V1:
+      restored_rollout_step = int(np.asarray(restored['rollout_step']))
     resume_mgr.close()
-    logger.info('[resume] restored total_updates=%d', total_updates)
+    logger.info(
+        '[resume] restored total_updates=%d rollout_step=%d',
+        total_updates,
+        restored_rollout_step,
+    )
     show_hbm_usage()
 
   # The rollout copy is loaded from pretrained weights, so synchronize it
@@ -1496,15 +1823,30 @@ def main():
         '[overfit] captured %d fixed prompts; will reuse for every step',
         len(fixed_batch),
     )
+  elif TUNIX_V1 and restored_rollout_step:
+    prompts_to_skip = restored_rollout_step * NUM_PROMPTS
+    logger.info(
+        '[resume] fast-forwarding local dataset by %d prompts for %d rollouts',
+        prompts_to_skip,
+        restored_rollout_step,
+    )
+    for _ in range(prompts_to_skip):
+      next(data_iter)
 
   # --- Checkpoint manager (process-0 writes; others participate in collective save) ---
-  ckpt_mgr = ocp.CheckpointManager(
-      directory=CKPT_DIR,
-      options=ocp.CheckpointManagerOptions(
-          save_interval_steps=CKPT_EVERY_N_STEPS,
-          max_to_keep=CKPT_MAX_TO_KEEP,
-      ),
-  )
+  # Smoke gates can disable model/optimizer checkpoints entirely while still
+  # retaining the small run manifest in CKPT_DIR for semantic evidence.
+  ckpt_mgr = None
+  if DISABLE_CHECKPOINTS:
+    logger.info('[checkpoint] disabled for this run')
+  else:
+    ckpt_mgr = ocp.CheckpointManager(
+        directory=CKPT_DIR,
+        options=ocp.CheckpointManagerOptions(
+            save_interval_steps=CKPT_EVERY_N_STEPS,
+            max_to_keep=CKPT_MAX_TO_KEEP,
+        ),
+    )
 
   _validate_wandb_append_only_resume(start_step)
 
@@ -1520,14 +1862,26 @@ def main():
         id=WANDB_RUN_ID,
         resume=WANDB_RESUME if WANDB_RUN_ID else None,
         config={
-            'model_size': MODEL_SIZE, 'lr': LEARNING_RATE,
+            'model_size': MODEL_SIZE, 'grpo_semantics': GRPO_SEMANTICS,
+            'lr': LEARNING_RATE,
             'grad_clip': GRAD_CLIP, 'lr_warmup_steps': LR_WARMUP_STEPS,
             'grad_accum_steps': GRAD_ACCUM_STEPS,
             'clip_eps_low': CLIP_EPS_LOW, 'clip_eps_high': CLIP_EPS_HIGH,
             'kl_coeff': KL_COEFF, 'num_prompts': NUM_PROMPTS,
             'num_generations': NUM_GENERATIONS, 'max_steps': MAX_STEPS,
+            'num_iterations': NUM_ITERATIONS,
+            'loss_agg_mode': LOSS_AGG_MODE,
             'mini_batch_size': os.environ.get('QWEN3VL_MINI_BATCH_SIZE'),
+            'train_micro_batch_size': _train_micro_batch_size_str,
+            'actor_train_completion_micro_batch_size': (
+                _completion_micro_batch_size_str
+            ),
             'optimizer_updates_per_outer_step': optimizer_updates_per_outer_step,
+            'wandb_metrics_global': True,
+            'wandb_entropy_every_n_rollouts': (
+                WANDB_ENTROPY_EVERY_N_ROLLOUTS
+            ),
+            'checkpoint_every_n_optimizer_steps': CKPT_EVERY_N_STEPS,
             'format_reward_weight': FORMAT_REWARD_WEIGHT,
             'max_new_tokens': MAX_NEW_TOKENS, 'overfit': OVERFIT,
             'rollout_fsdp': ROLLOUT_FSDP,
@@ -1556,7 +1910,15 @@ def main():
         total_updates,
     )
 
-  for step in range(start_step + 1, MAX_STEPS + 1):
+  rollout_step_iterator = (
+      itertools.count(restored_rollout_step + 1)
+      if TUNIX_V1
+      else range(start_step + 1, MAX_STEPS + 1)
+  )
+  for step in rollout_step_iterator:
+    if TUNIX_V1 and total_updates >= MAX_STEPS:
+      break
+    outer_step_start = time.perf_counter()
     # 1. Sample NUM_PROMPTS prompts on each process (or reuse the fixed
     # batch when running in overfit mode).
     if fixed_batch is not None:
@@ -1605,7 +1967,7 @@ def main():
     )
 
 
-    _post_rollout_barrier(step)
+    local_barrier_sec = _post_rollout_barrier(step)
     
     logger.info(
         '[step %d] all hosts completed rollout; local_rollout_sec=%.2f',
@@ -1649,7 +2011,7 @@ def main():
         ),
         dtype=np.float32,
     )
-    if step == start_step + 1 and is_primary:
+    if (step == 1 if TUNIX_V1 else step == start_step + 1) and is_primary:
       logger.info(
           '[reward] raw_format_unique=%s format_reward_weight=%.4g',
           np.unique(raw_format_rewards).tolist(),
@@ -1657,6 +2019,23 @@ def main():
       )
     format_rewards = FORMAT_REWARD_WEIGHT * raw_format_rewards
     rewards = answer_rewards + format_rewards
+    completion_lengths = np.asarray(
+        [len(tokens) for tokens in rollout_out.tokens], dtype=np.float32
+    )
+    completion_terminated = getattr(rollout_out, 'terminated', None)
+    if completion_terminated is None:
+      # Generic rollout engines do not yet expose finish reasons. A completion
+      # shorter than the generation cap is the best available EOS proxy.
+      completion_terminated = completion_lengths < MAX_NEW_TOKENS
+    completion_terminated = np.asarray(
+        completion_terminated, dtype=np.float32
+    )
+    pad_id = processor.tokenizer.pad_token_id
+    if pad_id is None:
+      pad_id = processor.tokenizer.eos_token_id
+    local_prompt_token_count = int(np.sum(
+        np.asarray(rollout_out.left_padded_prompt_tokens) != pad_id
+    ))
 
     _dump_step_samples(
         step,
@@ -1683,11 +2062,10 @@ def main():
           _first[:300],
       )
 
-    # 5. Group-relative advantages: (r - mean) / (std + eps).
+    # 5. Group-relative advantages: (r - mean) / (sample std + 1e-4).
     grouped = rewards.reshape(NUM_PROMPTS, NUM_GENERATIONS)
-    mean = grouped.mean(axis=-1, keepdims=True)
     std = grouped.std(axis=-1, ddof=1, keepdims=True)
-    advantages_np = ((grouped - mean) / (std + 1e-4)).reshape(-1)
+    advantages_np = grpo_core.compute_advantages(rewards, NUM_GENERATIONS)
 
     logger.info(
         '[step %d] rewards mean=%.3f min=%.3f max=%.3f advantages |range|=[%.3f, %.3f]',
@@ -1699,65 +2077,123 @@ def main():
         float(advantages_np.max()),
     )
 
-    # 6. Split the local tiled batch into NUM_SPLITS contiguous mini-batch
-    # chunks and build one set of training inputs (prompt + completion
-    # conversations) per chunk. Each chunk gets its own encode_messages call
-    # -- vision_grid bakes cu_seqlens/position data jointly over its batch,
-    # so a pre-built EncodedBatch can't be sliced after the fact.
+    # 6. Split into logical prompt mini-batches. tunix-v1 may further split a
+    # logical batch by completion purely for memory; those micro-batch
+    # gradients are weighted and summed before one optimizer update.
     mini_bs = local_batch_size // NUM_SPLITS
     chunks = []
     for i in range(NUM_SPLITS):
       lo, hi = i * mini_bs, (i + 1) * mini_bs
-      conversations = []
-      for q, img, comp in zip(
-          questions[lo:hi], images[lo:hi], rollout_out.text[lo:hi]
-      ):
-        conversations.append([
-            {'role': 'system', 'content': SYSTEM_PROMPT},
-            {
-                'role': 'user',
-                'content': [
-                    {'type': 'image', 'image': img},
-                    {'type': 'text', 'text': q},
-                ],
-            },
-            {'role': 'assistant', 'content': comp},
-        ])
-      encoded = encode_messages(
-          processor,
-          conversations,
-          loss_roles={'assistant'},
-          vcfg=config.vision_config,
-          max_seq_len=MAX_SEQ_LEN,
-          padding='max_length',
-          truncation=True,
-      )
-      chunks.append({
-          'encoded': encoded,
-          'advantages': jnp.array(advantages_np[lo:hi], dtype=jnp.float32),
-      })
+      if TUNIX_V1:
+        micro_chunks = []
+        for micro_lo in range(lo, hi, completion_micro_batch_size):
+          micro_hi = min(micro_lo + completion_micro_batch_size, hi)
+          encoded = grpo_core.build_exact_trajectory(
+              processor,
+              prompt_strs[micro_lo:micro_hi],
+              images[micro_lo:micro_hi],
+              np.asarray(
+                  rollout_out.left_padded_prompt_tokens[micro_lo:micro_hi]
+              ),
+              rollout_out.tokens[micro_lo:micro_hi],
+              vcfg=config.vision_config,
+              max_seq_len=MAX_SEQ_LEN,
+          )
+          micro_chunks.append({
+              'encoded': encoded,
+              'advantages': jnp.array(
+                  advantages_np[micro_lo:micro_hi], dtype=jnp.float32
+              ),
+          })
+          if ROLLOUT_ENGINE == 'vllm' and NUM_ITERATIONS > 1:
+            if rollout_out.logprobs is None:
+              raise RuntimeError(
+                  'tunix-v1 with vLLM and NUM_ITERATIONS>1 requires sampled '
+                  'behavior log-probabilities, but rollout returned none.'
+              )
+            micro_chunks[-1]['sampled_old_logps'] = jnp.asarray(
+                grpo_core.align_completion_logps(
+                    rollout_out.logprobs[micro_lo:micro_hi],
+                    encoded.completion_mask,
+                )
+            )
+        scales = grpo_core.completion_microbatch_loss_scales(
+            [micro['encoded'].completion_mask for micro in micro_chunks],
+            LOSS_AGG_MODE,
+        )
+        for micro, loss_scale in zip(micro_chunks, scales):
+          micro['loss_scale'] = jnp.asarray(loss_scale, dtype=jnp.float32)
+        chunks.append({'micro_chunks': micro_chunks})
+      else:
+        conversations = []
+        for q, img, comp in zip(
+            questions[lo:hi], images[lo:hi], rollout_out.text[lo:hi]
+        ):
+          conversations.append([
+              {'role': 'system', 'content': SYSTEM_PROMPT},
+              {
+                  'role': 'user',
+                  'content': [
+                      {'type': 'image', 'image': img},
+                      {'type': 'text', 'text': q},
+                  ],
+              },
+              {'role': 'assistant', 'content': comp},
+          ])
+        encoded = encode_messages(
+            processor,
+            conversations,
+            loss_roles={'assistant'},
+            vcfg=config.vision_config,
+            max_seq_len=MAX_SEQ_LEN,
+            padding='max_length',
+            truncation=True,
+        )
+        chunks.append({
+            'encoded': encoded,
+            'advantages': jnp.array(
+                advantages_np[lo:hi], dtype=jnp.float32
+            ),
+        })
 
     # 6b. Old-policy (and reference-policy) logps -- computed ONCE per
     # chunk, before any gradient update this step, using the pre-update
     # actor params. Skipped entirely when clipping is disabled (matches
     # today's zero-extra-forward-pass cost).
-    if CLIP_EPS_LOW is not None:
+    needs_old_logps = (
+        NUM_ITERATIONS > 1 if TUNIX_V1 else CLIP_EPS_LOW is not None
+    )
+    needs_ref_logps = KL_COEFF > 0 and (
+        TUNIX_V1 or CLIP_EPS_LOW is not None
+    )
+    if needs_old_logps or needs_ref_logps:
       with mesh:
         for c in chunks:
-          e = c['encoded']
-          logps_kwargs = dict(
-              input_tokens=jnp.array(e.input_tokens),
-              positions=jnp.array(e.positions),
-              pixel_values=jnp.array(e.pixel_values, dtype=jnp.bfloat16),
-              vision_grid=e.vision_grid,
-              padding_mask=jnp.array(e.input_mask).astype(jnp.bool_),
-          )
-          c['old_logps'] = _logps_step(model, **logps_kwargs)
-          c['ref_logps'] = (
-              _logps_step(ref_model, **logps_kwargs)
-              if ref_model is not None
-              else None
-          )
+          logps_chunks = c['micro_chunks'] if TUNIX_V1 else [c]
+          for logps_chunk in logps_chunks:
+            e = logps_chunk['encoded']
+            logps_kwargs = dict(
+                input_tokens=jnp.array(e.input_tokens),
+                positions=jnp.array(e.positions),
+                pixel_values=jnp.array(e.pixel_values, dtype=jnp.bfloat16),
+                vision_grid=e.vision_grid,
+                padding_mask=jnp.array(e.input_mask).astype(jnp.bool_),
+            )
+            logps_chunk['old_logps'] = (
+                logps_chunk.get('sampled_old_logps')
+                if needs_old_logps
+                and logps_chunk.get('sampled_old_logps') is not None
+                else (
+                    _logps_step(model, **logps_kwargs)
+                    if needs_old_logps
+                    else None
+                )
+            )
+            logps_chunk['ref_logps'] = (
+                _logps_step(ref_model, **logps_kwargs)
+                if ref_model is not None
+                else None
+            )
 
     # 7. Sequential mini-batch gradient updates, all from this one rollout
     # (jitted, optimizer donated in place). With MultiSteps, optimizer.update
@@ -1765,66 +2201,262 @@ def main():
     # once every GRAD_ACCUM_STEPS calls.
     last_loss = None
     last_lr = float(lr_fn(total_updates))
-    chunk_metrics = [] if WANDB_ENABLED else None  # (aux, grad_norm) per chunk
-    resp_lens = [] if WANDB_ENABLED else None       # completion tokens per sample
-    with mesh:
-      for chunk_idx, c in enumerate(chunks):
-        e = c['encoded']
-        common_kwargs = dict(
-            input_tokens=jnp.array(e.input_tokens),
-            positions=jnp.array(e.positions),
-            pixel_values=jnp.array(e.pixel_values, dtype=jnp.bfloat16),
-            vision_grid=e.vision_grid,
-            padding_mask=jnp.array(e.input_mask).astype(jnp.bool_),
-            completion_mask=jnp.array(e.completion_mask),
-            advantages=c['advantages'],
+    local_train_records = [] if WANDB_ENABLED and TUNIX_V1 else None
+    chunk_metrics = [] if WANDB_ENABLED and not TUNIX_V1 else None
+    resp_lens = [] if WANDB_ENABLED and not TUNIX_V1 else None
+    entropy_sample_this_rollout = (
+        WANDB_ENABLED
+        and TUNIX_V1
+        and grpo_metrics.entropy_is_due(
+            step, WANDB_ENTROPY_EVERY_N_ROLLOUTS
         )
-        # Pre-update policy entropy in a separate no-grad forward, pulled to
-        # host BEFORE the train step so its full-vocab buffers free first (the
-        # two big forwards must not coexist -- see _entropy_step).
-        ent_stats = None
-        if WANDB_ENABLED:
-          em, emin, emax = _entropy_step(
-              model,
-              input_tokens=common_kwargs['input_tokens'],
-              positions=common_kwargs['positions'],
-              pixel_values=common_kwargs['pixel_values'],
-              vision_grid=common_kwargs['vision_grid'],
-              padding_mask=common_kwargs['padding_mask'],
-              completion_mask=common_kwargs['completion_mask'],
+    )
+    local_entropy_stats = {
+        'sum': 0.0, 'count': 0.0, 'min': np.inf, 'max': -np.inf,
+        'completion_count': 0.0,
+    }
+    reached_update_limit = False
+    local_train_start = time.perf_counter()
+    with mesh:
+      if TUNIX_V1:
+        iteration_chunks = []
+        for iteration_idx in range(NUM_ITERATIONS):
+          chunk_indices = np.arange(len(chunks))
+          if DATA_SHUFFLE_SEED_STR is not None:
+            shuffle_rng = np.random.default_rng(
+                np.random.SeedSequence([
+                    int(DATA_SHUFFLE_SEED_STR), step, iteration_idx
+                ])
+            )
+            shuffle_rng.shuffle(chunk_indices)
+          iteration_chunks.extend(
+              (iteration_idx, int(chunk_idx), chunks[int(chunk_idx)])
+              for chunk_idx in chunk_indices
           )
-          ent_stats = (float(em), float(emin), float(emax))
-        if CLIP_EPS_LOW is not None:
-          last_loss, aux, gnorm = _train_step(
-              model,
-              optimizer,
-              **common_kwargs,
-              old_per_token_logps=c['old_logps'],
-              ref_per_token_logps=c['ref_logps'],
-              clip_eps_low=CLIP_EPS_LOW,
-              clip_eps_high=CLIP_EPS_HIGH,
-              kl_coeff=KL_COEFF,
-              log_metrics=WANDB_ENABLED,
-          )
+      else:
+        iteration_chunks = (
+            (0, chunk_idx, c) for chunk_idx, c in enumerate(chunks)
+        )
+      for iteration_idx, chunk_idx, c in iteration_chunks:
+        if TUNIX_V1 and total_updates >= MAX_STEPS:
+          reached_update_limit = True
+          break
+        update_start = time.perf_counter()
+        if TUNIX_V1:
+          logical_loss = jnp.asarray(0.0, dtype=jnp.float32)
+          logical_aux = None
+          logical_grads = None
+          for micro in c['micro_chunks']:
+            e = micro['encoded']
+            common_kwargs = dict(
+                input_tokens=jnp.array(e.input_tokens),
+                positions=jnp.array(e.positions),
+                pixel_values=jnp.array(e.pixel_values, dtype=jnp.bfloat16),
+                vision_grid=e.vision_grid,
+                padding_mask=jnp.array(e.input_mask).astype(jnp.bool_),
+                completion_mask=jnp.array(e.completion_mask),
+                advantages=micro['advantages'],
+            )
+            if (
+                entropy_sample_this_rollout
+                and iteration_idx == 0
+                and chunk_idx == 0
+            ):
+              esum, ecount, emin, emax = _entropy_step(
+                  model,
+                  input_tokens=common_kwargs['input_tokens'],
+                  positions=common_kwargs['positions'],
+                  pixel_values=common_kwargs['pixel_values'],
+                  vision_grid=common_kwargs['vision_grid'],
+                  padding_mask=common_kwargs['padding_mask'],
+                  completion_mask=common_kwargs['completion_mask'],
+              )
+              local_entropy_stats['sum'] += float(esum)
+              local_entropy_stats['count'] += float(ecount)
+              local_entropy_stats['min'] = min(
+                  local_entropy_stats['min'], float(emin)
+              )
+              local_entropy_stats['max'] = max(
+                  local_entropy_stats['max'], float(emax)
+              )
+              local_entropy_stats['completion_count'] += int(
+                  np.asarray(e.completion_mask).shape[0]
+              )
+            micro_loss, micro_aux, micro_grads = _completion_grad_step(
+                model,
+                **common_kwargs,
+                old_per_token_logps=micro.get('old_logps'),
+                ref_per_token_logps=micro.get('ref_logps'),
+                clip_eps_low=CLIP_EPS_LOW,
+                clip_eps_high=CLIP_EPS_HIGH,
+                kl_coeff=KL_COEFF,
+                loss_agg_mode=LOSS_AGG_MODE,
+                log_metrics=WANDB_ENABLED,
+            )
+            loss_scale = micro['loss_scale']
+            scaled_grads = jax.tree.map(
+                lambda gradient: gradient * loss_scale, micro_grads
+            )
+            logical_grads = (
+                scaled_grads
+                if logical_grads is None
+                else jax.tree.map(
+                    lambda accumulated, current: accumulated + current,
+                    logical_grads,
+                    scaled_grads,
+                )
+            )
+            logical_loss = logical_loss + micro_loss * loss_scale
+            logical_aux = grpo_metrics.merge_objective_aux(
+                logical_aux, micro_aux, loss_scale
+            )
+          last_loss = logical_loss
+          aux = logical_aux
+          gnorm = _apply_completion_grads(model, optimizer, logical_grads)
         else:
-          last_loss, aux, gnorm = _train_step(
-              model, optimizer, **common_kwargs, log_metrics=WANDB_ENABLED)
+          e = c['encoded']
+          common_kwargs = dict(
+              input_tokens=jnp.array(e.input_tokens),
+              positions=jnp.array(e.positions),
+              pixel_values=jnp.array(e.pixel_values, dtype=jnp.bfloat16),
+              vision_grid=e.vision_grid,
+              padding_mask=jnp.array(e.input_mask).astype(jnp.bool_),
+              completion_mask=jnp.array(e.completion_mask),
+              advantages=c['advantages'],
+          )
+          if WANDB_ENABLED:
+            esum, ecount, emin, emax = _entropy_step(
+                model,
+                input_tokens=common_kwargs['input_tokens'],
+                positions=common_kwargs['positions'],
+                pixel_values=common_kwargs['pixel_values'],
+                vision_grid=common_kwargs['vision_grid'],
+                padding_mask=common_kwargs['padding_mask'],
+                completion_mask=common_kwargs['completion_mask'],
+            )
+            ent_stats = (
+                float(esum) / max(float(ecount), 1.0),
+                float(emin), float(emax),
+            )
+          if CLIP_EPS_LOW is not None:
+            last_loss, aux, gnorm = _train_step(
+                model,
+                optimizer,
+                **common_kwargs,
+                old_per_token_logps=c['old_logps'],
+                ref_per_token_logps=c['ref_logps'],
+                clip_eps_low=CLIP_EPS_LOW,
+                clip_eps_high=CLIP_EPS_HIGH,
+                kl_coeff=KL_COEFF,
+                log_metrics=WANDB_ENABLED,
+            )
+          else:
+            last_loss, aux, gnorm = _train_step(
+                model,
+                optimizer,
+                **common_kwargs,
+                log_metrics=WANDB_ENABLED,
+            )
         if (chunk_idx + 1) % GRAD_ACCUM_STEPS == 0:
           # The inner AdamW transformation uses the LR corresponding to the
           # current real optimizer-update count, then increments its state.
           last_lr = float(lr_fn(total_updates))
           total_updates += 1
+          if TUNIX_V1:
+            logger.info(
+                '[step %d] optimizer_step=%d iteration=%d/%d '
+                'logical_prompt_chunk=%d/%d',
+                step,
+                total_updates,
+                iteration_idx + 1,
+                NUM_ITERATIONS,
+                chunk_idx + 1,
+                len(chunks),
+            )
         if WANDB_ENABLED:
           aux_h = {k: float(v) for k, v in aux.items()}
-          aux_h['entropy_mean'], aux_h['entropy_min'], aux_h['entropy_max'] = (
-              ent_stats)
-          chunk_metrics.append((aux_h, float(gnorm)))
-          resp_lens.append(np.asarray(e.completion_mask).sum(axis=1))
+          if TUNIX_V1:
+            token_count = aux_h['metric_token_count']
+            loss_weight = (
+                token_count
+                if LOSS_AGG_MODE == 'token-mean'
+                else aux_h['metric_completion_count']
+            )
+            grad_norm_h = float(gnorm)
+            grad_clip_scale = (
+                1.0 if GRAD_CLIP <= 0
+                else min(1.0, GRAD_CLIP / max(grad_norm_h, 1e-12))
+            )
+            record = {
+                key: aux_h[key]
+                for key in grpo_metrics.TRAIN_HOST_FIELDS
+                if key.startswith('metric_')
+            }
+            record.update({
+                'optimizer_step': total_updates,
+                'rollout_step': step,
+                'loss_numerator': float(last_loss) * loss_weight,
+                'policy_loss_numerator': (
+                    aux_h['policy_loss'] * loss_weight
+                ),
+                'kl_penalty_loss_numerator': (
+                    aux_h['kl_penalty_loss'] * loss_weight
+                ),
+                'loss_weight': loss_weight,
+                'grad_norm': grad_norm_h,
+                'grad_clip_scale': grad_clip_scale,
+                'lr': last_lr,
+                'update_sec': time.perf_counter() - update_start,
+            })
+            local_train_records.append(record)
+          else:
+            (
+                aux_h['entropy_mean'],
+                aux_h['entropy_min'],
+                aux_h['entropy_max'],
+            ) = ent_stats
+            chunk_metrics.append((aux_h, float(gnorm)))
+            resp_lens.append(np.asarray(e.completion_mask).sum(axis=1))
+    local_train_sec = time.perf_counter() - local_train_start
+    global_train_records = None
+    gathered_metrics = None
+    if WANDB_ENABLED and TUNIX_V1:
+      # One aligned TPU collective after every host has finished all updates,
+      # before any host starts local rollout-model synchronization.
+      local_payload = {
+          'train': jnp.asarray(
+              grpo_metrics.pack_train_records(local_train_records)
+          ),
+          'rewards': jnp.asarray(rewards),
+          'answer_rewards': jnp.asarray(answer_rewards),
+          'raw_format_rewards': jnp.asarray(raw_format_rewards),
+          'weighted_format_rewards': jnp.asarray(format_rewards),
+          'advantages': jnp.asarray(advantages_np),
+          'group_stds': jnp.asarray(std.reshape(-1)),
+          'completion_lengths': jnp.asarray(completion_lengths),
+          'terminated': jnp.asarray(completion_terminated),
+          'prompt_token_count': jnp.asarray(
+              local_prompt_token_count, dtype=jnp.float32
+          ),
+          'entropy': jnp.asarray([
+              local_entropy_stats['sum'], local_entropy_stats['count'],
+              local_entropy_stats['min'], local_entropy_stats['max'],
+              local_entropy_stats['completion_count'],
+          ], dtype=jnp.float32),
+      }
+      gathered_metrics = multihost_utils.process_allgather(local_payload)
+      if is_primary:
+        global_train_records = (
+            grpo_metrics.aggregate_gathered_train_records(
+                gathered_metrics['train'], beta=KL_COEFF
+            )
+        )
     actor_params = nnx.state(model, nnx.Param)
 
     # Ensure the global-mesh training update has completed before starting
     # a copy into the local rollout mesh.
     logger.info('[step %d] syncing rollout weights', step)
+    sync_start = time.perf_counter()
     _block_until_ready(actor_params)
     rollout.sync_from_actor(actor_params)
 
@@ -1832,19 +2464,106 @@ def main():
     logger.info('[step %d] draining train work', step)
     if ROLLOUT_ENGINE != 'vllm':
       _block_until_ready(nnx.state(rollout_model, nnx.Param))
-    logger.info('[step %d] loss=%.4f', step, float(last_loss))
-    if WANDB_ENABLED and is_primary and wandb is not None:
-      if RESUME_FROM and step <= start_step:
+    local_sync_sec = time.perf_counter() - sync_start
+    local_total_step_sec = time.perf_counter() - outer_step_start
+    host_timings = _gather_post_sync_timings(step, {
+        'rollout': local_rollout_sec,
+        'barrier': local_barrier_sec,
+        'train': local_train_sec,
+        'synchronization': local_sync_sec,
+        'total_step': local_total_step_sec,
+    }) if WANDB_ENABLED and TUNIX_V1 else None
+    logger.info(
+        '[step %d] optimizer_step=%d loss=%.4f',
+        step,
+        total_updates,
+        float(last_loss),
+    )
+    if WANDB_ENABLED and is_primary and wandb is not None and TUNIX_V1:
+      rollout_metrics = grpo_metrics.aggregate_rollout_metrics(
+          rewards=np.asarray(gathered_metrics['rewards']).reshape(-1),
+          answer_rewards=np.asarray(
+              gathered_metrics['answer_rewards']
+          ).reshape(-1),
+          raw_format_rewards=np.asarray(
+              gathered_metrics['raw_format_rewards']
+          ).reshape(-1),
+          weighted_format_rewards=np.asarray(
+              gathered_metrics['weighted_format_rewards']
+          ).reshape(-1),
+          advantages=np.asarray(
+              gathered_metrics['advantages']
+          ).reshape(-1),
+          group_reward_stds=np.asarray(
+              gathered_metrics['group_stds']
+          ).reshape(-1),
+          completion_lengths=np.asarray(
+              gathered_metrics['completion_lengths']
+          ).reshape(-1),
+          terminated=np.asarray(
+              gathered_metrics['terminated']
+          ).reshape(-1).astype(bool),
+          prompt_token_count=int(np.asarray(
+              gathered_metrics['prompt_token_count']
+          ).sum()),
+          timings={
+              name: [host[name] for host in host_timings]
+              for name in host_timings[0]
+          },
+      )
+      entropy_global = np.asarray(gathered_metrics['entropy'])
+      entropy_count = float(entropy_global[..., 1].sum())
+      if entropy_count > 0:
+        rollout_metrics.update({
+            'policy/entropy_sampled/mean': (
+                float(entropy_global[..., 0].sum()) / entropy_count
+            ),
+            'policy/entropy_sampled/min': float(
+                entropy_global[..., 2].min()
+            ),
+            'policy/entropy_sampled/max': float(
+                entropy_global[..., 3].max()
+            ),
+            'policy/entropy_sampled/token_count': entropy_count,
+            'policy/entropy_sampled/completion_count': float(
+                entropy_global[..., 4].sum()
+            ),
+        })
+      grpo_metrics.log_rollout_updates(
+          wandb, global_train_records, rollout_metrics
+      )
+      wandb_step = int(global_train_records[-1]['optimizer_step'])
+      logger.info(
+          '[wandb] global rollout=%d updates=%d..%d completions=%d '
+          'entropy_completions=%d',
+          step,
+          int(global_train_records[0]['optimizer_step']),
+          wandb_step,
+          int(rollout_metrics['completion/count']),
+          int(rollout_metrics.get(
+              'policy/entropy_sampled/completion_count', 0
+          )),
+      )
+      try:
+        _write_int_file(CKPT_DIR, WANDB_LOGGED_UNTIL_FILENAME, wandb_step)
+      except OSError as e:
+        logger.warning(
+            '[wandb] failed to save logged-step watermark in %s: %s',
+            CKPT_DIR, e,
+        )
+    elif WANDB_ENABLED and is_primary and wandb is not None:
+      wandb_step = total_updates if TUNIX_V1 else step
+      if RESUME_FROM and wandb_step <= start_step:
         raise RuntimeError(
-            f'Refusing to log W&B step {step} during resume from step '
+            f'Refusing to log W&B step {wandb_step} during resume from step '
             f'{start_step}; this would overwrite old history.'
         )
       _log_wandb_step(
-          wandb, step, rewards, answer_rewards, format_rewards,
+          wandb, wandb_step, rewards, answer_rewards, format_rewards,
           advantages_np, std, chunk_metrics, resp_lens,
           float(last_loss), last_lr)
       try:
-        _write_int_file(CKPT_DIR, WANDB_LOGGED_UNTIL_FILENAME, step)
+        _write_int_file(CKPT_DIR, WANDB_LOGGED_UNTIL_FILENAME, wandb_step)
       except OSError as e:
         logger.warning(
             '[wandb] failed to save logged-step watermark in %s: %s',
@@ -1859,25 +2578,49 @@ def main():
 
     # Save checkpoint at the configured cadence, plus always save the last
     # step even when MAX_STEPS is not a multiple of the cadence.
-    should_save_ckpt = step % CKPT_EVERY_N_STEPS == 0 or step == MAX_STEPS
+    checkpoint_step = total_updates if TUNIX_V1 else step
+    should_save_ckpt = not DISABLE_CHECKPOINTS and (
+        checkpoint_step % CKPT_EVERY_N_STEPS == 0
+        or checkpoint_step == MAX_STEPS
+    )
     if should_save_ckpt:
-      force_ckpt_save = step == MAX_STEPS and step % CKPT_EVERY_N_STEPS != 0
-      logger.info('[step %d] saving checkpoint', step)
-      ckpt_mgr.save(
+      force_ckpt_save = (
+          checkpoint_step == MAX_STEPS
+          and checkpoint_step % CKPT_EVERY_N_STEPS != 0
+      )
+      logger.info(
+          '[step %d] saving checkpoint optimizer_step=%d',
           step,
-          args=ocp.args.PyTreeSave(item={
-              'model': nnx.state(model, nnx.Param),
-              'optimizer': nnx.state(optimizer, nnx.optimizer.OptState),
-              'total_updates': np.asarray(total_updates, dtype=np.int64),
-          }),
+          checkpoint_step,
+      )
+      checkpoint_item = {
+          'model': nnx.state(model, nnx.Param),
+          'optimizer': nnx.state(optimizer, nnx.optimizer.OptState),
+          'total_updates': np.asarray(total_updates, dtype=np.int64),
+      }
+      if TUNIX_V1:
+        checkpoint_item['rollout_step'] = np.asarray(step, dtype=np.int64)
+      assert ckpt_mgr is not None
+      ckpt_mgr.save(
+          checkpoint_step,
+          args=ocp.args.PyTreeSave(item=checkpoint_item),
           force=force_ckpt_save,
       )
       ckpt_mgr.wait_until_finished()
+    if reached_update_limit:
+      break
 
-  ckpt_mgr.close()
+  if ckpt_mgr is not None:
+    ckpt_mgr.close()
   if wandb is not None:
     wandb.finish()
-  logger.info('GRPO smoke complete. Checkpoints in %s', CKPT_DIR)
+  if DISABLE_CHECKPOINTS:
+    logger.info(
+        'GRPO smoke complete. Checkpointing disabled; run metadata in %s',
+        CKPT_DIR,
+    )
+  else:
+    logger.info('GRPO smoke complete. Checkpoints in %s', CKPT_DIR)
 
 
 if __name__ == '__main__' and '__file__' in globals():
