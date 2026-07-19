@@ -722,6 +722,7 @@ class Qwen3VLSampler:
       prompt_tokens: np.ndarray [B, L_prompt] — left-padded prompt token ids
       completion_tokens: list[np.ndarray]    — per-sample completion tokens,
           trimmed at the first EOS and stripped of pad tokens
+      completion_terminated: list[bool]      — whether EOS was observed
       token_buffer: np.ndarray [B, total_steps] — full buffer (prompt + gen)
       prompt_seq_len: int             — left-padded prompt length L_prompt
 
@@ -897,16 +898,20 @@ class Qwen3VLSampler:
     _log_rollout_stage('text_decode_start', generate_start)
     texts: list[str] = []
     completion_tokens: list[np.ndarray] = []
+    completion_terminated: list[bool] = []
     for tb in token_buffer_np:
       gen = tb[seq_len:]
       cut = len(gen)
+      terminated = False
       for j, tok in enumerate(gen):
         if int(tok) in eos_set:
           cut = j
+          terminated = True
           break
       comp = gen[:cut]
       comp_no_pad = comp[comp != pad_id]
       completion_tokens.append(comp_no_pad.astype(np.int32))
+      completion_terminated.append(terminated)
       texts.append(
           self._tokenizer.decode(comp_no_pad.tolist(), skip_special_tokens=True)
       )
@@ -916,6 +921,7 @@ class Qwen3VLSampler:
         'texts': texts,
         'prompt_tokens': batch.input_tokens.astype(np.int32),
         'completion_tokens': completion_tokens,
+        'completion_terminated': completion_terminated,
         'token_buffer': token_buffer_np.astype(np.int32),
         'prompt_seq_len': int(seq_len),
     }

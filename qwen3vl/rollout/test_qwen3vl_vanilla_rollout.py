@@ -72,6 +72,7 @@ class _FakeSampler:
         'texts': texts,
         'prompt_tokens': prompt_tokens,
         'completion_tokens': trimmed,
+        'completion_terminated': [True] * bsz,
         'token_buffer': None,
         'prompt_seq_len': prompt_tokens.shape[1],
     }
@@ -102,6 +103,7 @@ class RolloutTest(unittest.TestCase):
     self.assertEqual(len(out.text), 2)
     self.assertEqual(out.text[0], '10 11')
     self.assertEqual(len(out.tokens), 2)
+    self.assertEqual(out.terminated, [True, True])
     np.testing.assert_array_equal(out.tokens[0], [10, 11])
     # Prompt should be left-padded to 8 (pad_value=0 from fake tokenizer).
     self.assertEqual(out.left_padded_prompt_tokens.shape, (2, 8))
@@ -159,6 +161,17 @@ class RolloutTest(unittest.TestCase):
     r = self._make()
     self.assertEqual(r.pad_id(), 0)
     self.assertEqual(r.eos_id(), 999)
+
+  def test_negative_top_k_is_normalized_to_unrestricted(self):
+    r = self._make()
+    cfg = base_rollout.RolloutConfig(
+        max_tokens_to_generate=4,
+        max_prompt_length=8,
+        temperature=1.0,
+        top_k=-1,
+    )
+    r.generate(prompts=['p1'], rollout_config=cfg)
+    self.assertIsNone(r._sampler.last_kwargs['top_k'])
 
   def test_get_per_token_logps_raises_until_implemented(self):
     r = self._make()

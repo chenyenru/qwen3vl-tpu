@@ -20,6 +20,7 @@ never called on this rollout; it raises ``NotImplementedError`` for now.
 from __future__ import annotations
 
 import functools
+import dataclasses
 import logging
 import operator
 import time
@@ -36,6 +37,13 @@ from tunix.rl import utils
 from tunix.rl.rollout import base_rollout
 
 logger = logging.getLogger(__name__)
+
+
+@dataclasses.dataclass
+class Qwen3VLRolloutOutput(base_rollout.RolloutOutput):
+  """Rollout output with exact EOS termination metadata."""
+
+  terminated: list[bool] | None = None
 
 
 def _gather_non_addressable_leaf(value: Any) -> Any:
@@ -119,6 +127,11 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
 
     top_p = rollout_config.top_p
     top_k = rollout_config.top_k
+    # Match common inference APIs: top_k <= 0 means unrestricted sampling.
+    # JAX's lax.top_k rejects negative k, so normalize the user-facing -1
+    # sentinel before it reaches Qwen3VLSampler.
+    if top_k is not None and top_k <= 0:
+      top_k = None
     temperature = rollout_config.temperature
     if temperature == 0.0:
       top_p = None
@@ -189,13 +202,14 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
         getattr(prompt_tokens, 'shape', None),
         time.perf_counter() - rollout_start,
     )
-    return base_rollout.RolloutOutput(
+    return Qwen3VLRolloutOutput(
         text=out['texts'],
         logits=None,
         tokens=out['completion_tokens'],
         left_padded_prompt_tokens=prompt_tokens,
         logprobs=None,
         prompt_seq_len=int(out['prompt_seq_len']),
+        terminated=list(out['completion_terminated']),
     )
 
   def get_per_token_logps(
