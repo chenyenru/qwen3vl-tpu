@@ -24,6 +24,13 @@ GCS_OUTPUT="${GCS_OUTPUT:-gs://rebecca_central1/lmms_eval/$RUN_NAME}"
 LOCAL_OUTPUT="${LOCAL_OUTPUT:-/home/rebecca/lmms_eval/$RUN_NAME}"
 CHIPS_PER_PROCESS_BOUNDS="${CHIPS_PER_PROCESS_BOUNDS:-2,2,1}"
 MERGE_ON_WORKER_ZERO="${MERGE_ON_WORKER_ZERO:-1}"
+EVAL_MONITOR_ENABLED="${EVAL_MONITOR_ENABLED:-1}"
+EVAL_MONITOR_INTERVAL="${EVAL_MONITOR_INTERVAL:-12}"
+EVAL_HBM_KILL_PCT="${EVAL_HBM_KILL_PCT:-96}"
+EVAL_RAM_KILL_PCT="${EVAL_RAM_KILL_PCT:-93}"
+EVAL_CPU_KILL_PCT="${EVAL_CPU_KILL_PCT:-0}"
+EVAL_STALL_SECS="${EVAL_STALL_SECS:-1800}"
+EVAL_LAUNCH_VALIDATE_ONLY="${EVAL_LAUNCH_VALIDATE_ONLY:-0}"
 TPU_SSH_TARGET="${TPU_SSH_USER:-rebecca}@${TPU_NAME}"
 
 mkdir -p "$LOCAL_OUTPUT"
@@ -33,18 +40,28 @@ REMOTE_TARBALL="${REMOTE_ROOT}.tar.gz"
 REMOTE_SCRIPT="${REMOTE_ROOT}_run.sh"
 LOCAL_TARBALL="$(mktemp /tmp/qwen3vl_vanilla_eval.XXXXXX.tar.gz)"
 LOCAL_REMOTE_SCRIPT="$(mktemp /tmp/qwen3vl_vanilla_eval_run.XXXXXX.sh)"
+EVAL_GUARD_DIR="${EVAL_GUARD_DIR:-$BUCKET_MOUNT/lmms_eval_guards/$RUN_NAME}"
+SHARED_STOP_MARKER="$EVAL_GUARD_DIR/STOP"
 trap 'rm -f "$LOCAL_TARBALL" "$LOCAL_REMOTE_SCRIPT"' EXIT
 
 echo "[vanilla-eval] TPU=$TPU_NAME workers=$NUM_WORKERS steps=$CHECKPOINT_STEPS"
 echo "[vanilla-eval] checkpoints=$CHECKPOINT_DIR"
 echo "[vanilla-eval] shards=$SHARD_STOP/$TOTAL_SHARDS candidates=$NUM_CANDIDATES"
 echo "[vanilla-eval] GCS=$GCS_OUTPUT"
+echo "[vanilla-eval] monitor=$EVAL_MONITOR_ENABLED interval=${EVAL_MONITOR_INTERVAL}s HBM_KILL=${EVAL_HBM_KILL_PCT}% RAM_KILL=${EVAL_RAM_KILL_PCT}% CPU_KILL=${EVAL_CPU_KILL_PCT}% stall=${EVAL_STALL_SECS}s"
+
+# Clear a marker left by an earlier failed attempt. During this invocation a
+# breach on any worker recreates it, causing all per-worker watchdogs to stop
+# their local evaluator within one monitor interval.
+mkdir -p "$EVAL_GUARD_DIR"
+rm -f "$SHARED_STOP_MARKER"
 
 # Package only the source needed by the evaluator. This prevents stale worker
 # homes from silently running a different sampler implementation.
 tar czf "$LOCAL_TARBALL" -C "$REPO_DIR" \
   qwen3vl \
   scripts/eval_chartqa_vanilla_passk.py \
+  scripts/eval_resource_watchdog.sh \
   vendor/tunix/tunix
 
 cat >"$LOCAL_REMOTE_SCRIPT" <<EOF
@@ -79,7 +96,9 @@ if [[ '${MERGE_ON_WORKER_ZERO}' == '1' && "\$WID" == '0' ]]; then
   MERGE_ARG='--merge-on-worker-zero'
 fi
 LOG='/home/rebecca/lmms_eval/${RUN_NAME}/worker-'"\$WID"'/run.log'
+WD_LOG='/home/rebecca/lmms_eval/${RUN_NAME}/worker-'"\$WID"'/resource_watchdog.log'
 echo "[vanilla-eval] host=\$HN worker=\$WID log=\$LOG"
+set +e
 '${VENV_PYTHON}' -u '${REMOTE_ROOT}/scripts/eval_chartqa_vanilla_passk.py' \
   --checkpoint-dir '${CHECKPOINT_DIR}' \
   --checkpoint-steps '${CHECKPOINT_STEPS}' \
@@ -95,9 +114,56 @@ echo "[vanilla-eval] host=\$HN worker=\$WID log=\$LOG"
   --shard-stop '${SHARD_STOP}' \
   --num-candidates '${NUM_CANDIDATES}' \
   \$MERGE_ARG \
-  >"\$LOG" 2>&1
+  >"\$LOG" 2>&1 &
+EVAL_PID=\$!
+
+if [[ '${EVAL_MONITOR_ENABLED}' == '1' ]]; then
+  env \
+    EVAL_PID="\$EVAL_PID" \
+    EVAL_LOG="\$LOG" \
+    WD_LOG="\$WD_LOG" \
+    SHARED_STOP_MARKER='${SHARED_STOP_MARKER}' \
+    WORKER_INDEX="\$WID" \
+    VENV_PYTHON='${VENV_PYTHON}' \
+    EVAL_MONITOR_INTERVAL='${EVAL_MONITOR_INTERVAL}' \
+    EVAL_HBM_KILL_PCT='${EVAL_HBM_KILL_PCT}' \
+    EVAL_RAM_KILL_PCT='${EVAL_RAM_KILL_PCT}' \
+    EVAL_CPU_KILL_PCT='${EVAL_CPU_KILL_PCT}' \
+    EVAL_STALL_SECS='${EVAL_STALL_SECS}' \
+    bash '${REMOTE_ROOT}/scripts/eval_resource_watchdog.sh' &
+  WD_PID=\$!
+else
+  WD_PID=''
+fi
+
+wait "\$EVAL_PID"
+EVAL_STATUS=\$?
+if [[ "\$EVAL_STATUS" -ne 0 && ! -f '${SHARED_STOP_MARKER}' ]]; then
+  mkdir -p '${EVAL_GUARD_DIR}'
+  printf 'worker=%s time=%s reason=evaluator exited status=%s\n' \
+    "\$WID" "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\$EVAL_STATUS" \
+    >'${SHARED_STOP_MARKER}'
+fi
+if [[ -n "\$WD_PID" ]]; then
+  wait "\$WD_PID"
+  WD_STATUS=\$?
+else
+  WD_STATUS=0
+fi
+set -e
+if [[ "\$EVAL_STATUS" -ne 0 ]]; then
+  exit "\$EVAL_STATUS"
+fi
+if [[ "\$WD_STATUS" -ne 0 ]]; then
+  exit "\$WD_STATUS"
+fi
 EOF
 chmod +x "$LOCAL_REMOTE_SCRIPT"
+bash -n "$LOCAL_REMOTE_SCRIPT"
+if [[ "$EVAL_LAUNCH_VALIDATE_ONLY" == "1" ]]; then
+  echo "[vanilla-eval] generated remote launcher passed bash -n"
+  exit 0
+fi
 
 echo "[vanilla-eval] syncing code and launcher to all workers"
 gcloud alpha compute tpus tpu-vm scp "$LOCAL_TARBALL" \
@@ -106,15 +172,22 @@ gcloud alpha compute tpus tpu-vm scp "$LOCAL_REMOTE_SCRIPT" \
   "$TPU_SSH_TARGET:$REMOTE_SCRIPT" --worker=all --zone="$ZONE"
 
 set +e
-set +o pipefail
 gcloud alpha compute tpus tpu-vm ssh "$TPU_SSH_TARGET" --zone="$ZONE" \
   --worker=all --batch-size="$NUM_WORKERS" \
   --command="bash '$REMOTE_SCRIPT'" 2>&1 | tee -a "$LAUNCHER_LOG"
-status=$?
+status="${PIPESTATUS[0]}"
 set -e
-set -o pipefail
 
 if [[ "$status" -ne 0 ]]; then
+  # The shared marker normally coordinates this already. This final scoped
+  # teardown catches SSH failures that prevent one worker from seeing it.
+  mkdir -p "$EVAL_GUARD_DIR"
+  printf 'worker=launcher time=%s reason=all-worker launcher status=%s\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$status" >"$SHARED_STOP_MARKER"
+  gcloud alpha compute tpus tpu-vm ssh "$TPU_SSH_TARGET" --zone="$ZONE" \
+    --worker=all --batch-size="$NUM_WORKERS" \
+    --command="pkill -TERM -f '[e]val_chartqa_vanilla_passk.py' >/dev/null 2>&1 || true" \
+    >/dev/null 2>&1 || true
   echo "[vanilla-eval] one or more workers failed (exit=$status)" >&2
   exit "$status"
 fi
