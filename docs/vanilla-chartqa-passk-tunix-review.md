@@ -57,6 +57,9 @@ blocked until these tests remain green. The jobman task then runs a mandatory
 all-eight-worker smoke (checkpoint 224, one shard per worker, two candidates)
 before it can start the five-checkpoint pass@64 evaluation.
 
+Final result: 21 evaluator/rollout tests pass on CPU; the three GRPO
+parity/metrics suites add another 23 passing tests.
+
 ## Next training run controlled delta
 
 The next training run keeps ChartQA, Tunix-v1 GRPO, prompts, rewards,
