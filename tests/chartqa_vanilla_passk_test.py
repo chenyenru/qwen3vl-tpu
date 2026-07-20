@@ -156,6 +156,21 @@ class VanillaEvaluatorContractTest(unittest.TestCase):
     self.assertTrue(evaluator._is_full_state_metadata({'model': {}, 'optimizer': {}}))
     self.assertFalse(evaluator._is_full_state_metadata({'decoder': {}}))
 
+  def test_default_item_checkpoint_metadata_is_unwrapped(self):
+    class _FakeManager:
+      def item_metadata(self, step):
+        self.metadata_step = step
+        return {
+            'default': types.SimpleNamespace(
+                tree={'model': {}, 'optimizer': {}, 'total_updates': {}}
+            )
+        }
+
+    manager = _FakeManager()
+    metadata_tree = evaluator._metadata_tree(manager, 1760)
+    self.assertEqual(manager.metadata_step, 1760)
+    self.assertTrue(evaluator._is_full_state_metadata(metadata_tree))
+
   def test_full_state_checkpoint_restores_only_model_subtree(self):
     class _FakeManager:
       def item_metadata(self, step):

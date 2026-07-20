@@ -104,6 +104,13 @@ def _render_prompt(processor, question: str) -> str:
 
 def _metadata_tree(manager: ocp.CheckpointManager, step: int):
   metadata = manager.item_metadata(step)
+  # CheckpointManager may expose a single PyTree checkpoint either directly
+  # or through Orbax's Composite(default=...) wrapper. The latter is the
+  # on-disk layout produced by grpo_example.py (step/default/_METADATA). If we
+  # fail to unwrap it, a full train-state checkpoint is misclassified as a
+  # legacy model-only checkpoint and restore targets the wrong tree root.
+  if isinstance(metadata, Mapping) and 'default' in metadata:
+    metadata = metadata['default']
   return getattr(metadata, 'tree', metadata)
 
 
