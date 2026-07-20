@@ -35,6 +35,7 @@ HF_HOME="${HF_HOME:-$BUCKET_MOUNT/hf_cache}"
 HF_HUB_CACHE="${HF_HUB_CACHE:-$HF_HOME/hub}"
 HF_DATASETS_CACHE="${HF_DATASETS_CACHE:-$REMOTE_HOME/hf_datasets_cache}"
 TPU_SSH_TARGET="${TPU_SSH_USER:-rebecca}@${TPU_NAME}"
+EVAL_ATTEMPT_ID="${EVAL_ATTEMPT_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 
 mkdir -p "$LOCAL_OUTPUT"
 LAUNCHER_LOG="$LOCAL_OUTPUT/launcher.log"
@@ -43,7 +44,7 @@ REMOTE_TARBALL="${REMOTE_ROOT}.tar.gz"
 REMOTE_SCRIPT="${REMOTE_ROOT}_run.sh"
 LOCAL_TARBALL="$(mktemp /tmp/qwen3vl_vanilla_eval.XXXXXX.tar.gz)"
 LOCAL_REMOTE_SCRIPT="$(mktemp /tmp/qwen3vl_vanilla_eval_run.XXXXXX.sh)"
-EVAL_GUARD_DIR="${EVAL_GUARD_DIR:-$BUCKET_MOUNT/lmms_eval_guards/$RUN_NAME}"
+EVAL_GUARD_DIR="${EVAL_GUARD_DIR:-$BUCKET_MOUNT/lmms_eval_guards/$RUN_NAME/$EVAL_ATTEMPT_ID}"
 SHARED_STOP_MARKER="$EVAL_GUARD_DIR/STOP"
 trap 'rm -f "$LOCAL_TARBALL" "$LOCAL_REMOTE_SCRIPT"' EXIT
 
@@ -52,12 +53,13 @@ echo "[vanilla-eval] checkpoints=$CHECKPOINT_DIR"
 echo "[vanilla-eval] shards=$SHARD_STOP/$TOTAL_SHARDS candidates=$NUM_CANDIDATES"
 echo "[vanilla-eval] GCS=$GCS_OUTPUT"
 echo "[vanilla-eval] monitor=$EVAL_MONITOR_ENABLED interval=${EVAL_MONITOR_INTERVAL}s HBM_KILL=${EVAL_HBM_KILL_PCT}% RAM_KILL=${EVAL_RAM_KILL_PCT}% CPU_KILL=${EVAL_CPU_KILL_PCT}% stall=${EVAL_STALL_SECS}s"
+echo "[vanilla-eval] guard_attempt=$EVAL_ATTEMPT_ID guard_dir=$EVAL_GUARD_DIR"
 
-# Clear a marker left by an earlier failed attempt. During this invocation a
-# breach on any worker recreates it, causing all per-worker watchdogs to stop
-# their local evaluator within one monitor interval.
+# Every retry gets a distinct guard directory. Reusing a STOP path can make a
+# fresh attempt observe a stale gcsfuse stat-cache entry even after worker 0
+# removes the old file. A breach during this invocation still causes all
+# per-worker watchdogs to stop their local evaluator within one interval.
 mkdir -p "$EVAL_GUARD_DIR"
-rm -f "$SHARED_STOP_MARKER"
 
 # Package only the source needed by the evaluator. This prevents stale worker
 # homes from silently running a different sampler implementation.
