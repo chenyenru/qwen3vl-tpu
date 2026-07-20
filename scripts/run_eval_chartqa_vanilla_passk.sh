@@ -31,6 +31,9 @@ EVAL_RAM_KILL_PCT="${EVAL_RAM_KILL_PCT:-93}"
 EVAL_CPU_KILL_PCT="${EVAL_CPU_KILL_PCT:-0}"
 EVAL_STALL_SECS="${EVAL_STALL_SECS:-1800}"
 EVAL_LAUNCH_VALIDATE_ONLY="${EVAL_LAUNCH_VALIDATE_ONLY:-0}"
+HF_HOME="${HF_HOME:-$BUCKET_MOUNT/hf_cache}"
+HF_HUB_CACHE="${HF_HUB_CACHE:-$HF_HOME/hub}"
+HF_DATASETS_CACHE="${HF_DATASETS_CACHE:-$REMOTE_HOME/hf_datasets_cache}"
 TPU_SSH_TARGET="${TPU_SSH_USER:-rebecca}@${TPU_NAME}"
 
 mkdir -p "$LOCAL_OUTPUT"
@@ -67,11 +70,15 @@ tar czf "$LOCAL_TARBALL" -C "$REPO_DIR" \
 cat >"$LOCAL_REMOTE_SCRIPT" <<EOF
 #!/bin/bash
 set -euo pipefail
-HN="\$(hostname)"
-WID="\$(echo \"\$HN\" | grep -oE 'w-[0-9]+$' | grep -oE '[0-9]+$')"
-if [[ -z "\$WID" ]]; then
+HN="\${QWEN3VL_EVAL_TEST_HOSTNAME:-\$(hostname)}"
+WID="\${HN##*-w-}"
+if [[ "\$HN" == "\$WID" || ! "\$WID" =~ ^[0-9]+\$ ]]; then
   echo "[vanilla-eval] cannot parse worker id from \$HN" >&2
   exit 3
+fi
+if [[ "\${QWEN3VL_EVAL_VALIDATE_WORKER_ID_ONLY:-0}" == '1' ]]; then
+  echo "[vanilla-eval] worker-id validation host=\$HN worker=\$WID"
+  exit 0
 fi
 exec 9>/tmp/qwen3vl_vanilla_eval.lock
 if ! flock -n 9; then
@@ -160,8 +167,28 @@ fi
 EOF
 chmod +x "$LOCAL_REMOTE_SCRIPT"
 bash -n "$LOCAL_REMOTE_SCRIPT"
+
+# Exercise the generated script's worker-id parser. A syntax-only check did
+# not catch a previous heredoc escaping bug that passed literal quote
+# characters to grep and made every worker exit before starting evaluation.
+expected_parser_output='[vanilla-eval] worker-id validation host=t1v-n-test-w-7 worker=7'
+parser_output="$({
+  QWEN3VL_EVAL_TEST_HOSTNAME='t1v-n-test-w-7' \
+    QWEN3VL_EVAL_VALIDATE_WORKER_ID_ONLY=1 \
+    bash "$LOCAL_REMOTE_SCRIPT"
+})"
+if [[ "$parser_output" != "$expected_parser_output" ]]; then
+  echo "[vanilla-eval] generated worker-id parser returned: $parser_output" >&2
+  exit 5
+fi
+if QWEN3VL_EVAL_TEST_HOSTNAME='invalid-hostname' \
+    QWEN3VL_EVAL_VALIDATE_WORKER_ID_ONLY=1 \
+    bash "$LOCAL_REMOTE_SCRIPT" >/dev/null 2>&1; then
+  echo '[vanilla-eval] generated worker-id parser accepted an invalid hostname' >&2
+  exit 5
+fi
 if [[ "$EVAL_LAUNCH_VALIDATE_ONLY" == "1" ]]; then
-  echo "[vanilla-eval] generated remote launcher passed bash -n"
+  echo "[vanilla-eval] generated remote launcher passed syntax and worker-id checks"
   exit 0
 fi
 
