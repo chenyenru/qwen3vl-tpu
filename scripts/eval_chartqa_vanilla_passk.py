@@ -118,13 +118,37 @@ def _is_full_state_metadata(metadata_tree) -> bool:
   return isinstance(metadata_tree, Mapping) and 'model' in metadata_tree
 
 
+def _is_full_state_checkpoint(
+    manager: ocp.CheckpointManager, step: int
+) -> bool:
+  """Detects the model subtree in both registered and default-item saves."""
+  if _is_full_state_metadata(_metadata_tree(manager, step)):
+    return True
+
+  # A manager opened without an explicit default-item handler may intentionally
+  # omit that item's metadata from item_metadata(). Read the authoritative
+  # PyTree metadata written beside the OCDBT data instead. Full train-state
+  # checkpoints have flattened keys beginning with ('model', ...), whereas
+  # legacy model-only checkpoints begin directly with ('embedder', ...), etc.
+  metadata_path = manager.directory / str(step) / 'default' / '_METADATA'
+  try:
+    payload = json.loads(metadata_path.read_text())
+  except (OSError, ValueError, AttributeError):
+    return False
+  tree_metadata = payload.get('tree_metadata', {})
+  return any(
+      str(flat_key).startswith("('model',") for flat_key in tree_metadata
+  )
+
+
 def _restore_model_state(
     manager: ocp.CheckpointManager,
     step: int,
     abstract_model_state,
 ):
   """Restores the actor subtree from full-state or legacy model-only saves."""
-  full_state = _is_full_state_metadata(_metadata_tree(manager, step))
+  full_state = _is_full_state_checkpoint(manager, step)
+  logger.info('[step %d] checkpoint full_state=%s', step, full_state)
   target = {'model': abstract_model_state} if full_state else abstract_model_state
   restore_args = ocp.checkpoint_utils.construct_restore_args(target=target)
   restored = manager.restore(

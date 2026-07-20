@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import json
 from pathlib import Path
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -170,6 +172,41 @@ class VanillaEvaluatorContractTest(unittest.TestCase):
     metadata_tree = evaluator._metadata_tree(manager, 1760)
     self.assertEqual(manager.metadata_step, 1760)
     self.assertTrue(evaluator._is_full_state_metadata(metadata_tree))
+
+  def test_full_state_is_detected_from_default_item_disk_metadata(self):
+    with tempfile.TemporaryDirectory() as directory:
+      root = Path(directory)
+      metadata_path = root / '1760' / 'default' / '_METADATA'
+      metadata_path.parent.mkdir(parents=True)
+      metadata_path.write_text(json.dumps({
+          'tree_metadata': {
+              "('model', 'embedder', 'input_embedding', 'value')": {},
+              "('optimizer', 'step', 'value')": {},
+          }
+      }))
+
+      manager = types.SimpleNamespace(
+          directory=root,
+          item_metadata=lambda step: {},
+      )
+      self.assertTrue(evaluator._is_full_state_checkpoint(manager, 1760))
+
+  def test_legacy_model_only_disk_metadata_is_not_full_state(self):
+    with tempfile.TemporaryDirectory() as directory:
+      root = Path(directory)
+      metadata_path = root / '150' / 'default' / '_METADATA'
+      metadata_path.parent.mkdir(parents=True)
+      metadata_path.write_text(json.dumps({
+          'tree_metadata': {
+              "('embedder', 'input_embedding', 'value')": {},
+          }
+      }))
+
+      manager = types.SimpleNamespace(
+          directory=root,
+          item_metadata=lambda step: {},
+      )
+      self.assertFalse(evaluator._is_full_state_checkpoint(manager, 150))
 
   def test_full_state_checkpoint_restores_only_model_subtree(self):
     class _FakeManager:
