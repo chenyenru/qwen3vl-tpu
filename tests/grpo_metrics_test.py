@@ -5,12 +5,12 @@ from __future__ import annotations
 import jax.numpy as jnp
 import numpy as np
 
-from qwen3vl import grpo_core
-from qwen3vl import grpo_metrics
+from qwen3vl.grpo import tracking
+from qwen3vl.grpo import training
 
 
 def test_global_rollout_aggregation_and_cumulative_timing() -> None:
-  metrics = grpo_metrics.aggregate_rollout_metrics(
+  metrics = tracking.aggregate_rollout_metrics(
       rewards=[0.0, 1.0, 2.0, 3.0],
       answer_rewards=[0.0, 1.0, 1.0, 2.0],
       raw_format_rewards=[0.0, 1.0, 1.0, 1.0],
@@ -38,7 +38,7 @@ def test_global_rollout_aggregation_and_cumulative_timing() -> None:
 
 
 def test_no_terminated_completions_is_well_defined() -> None:
-  metrics = grpo_metrics.aggregate_rollout_metrics(
+  metrics = tracking.aggregate_rollout_metrics(
       rewards=[0.0, 0.0], answer_rewards=[0.0, 0.0],
       raw_format_rewards=[0.0, 0.0], weighted_format_rewards=[0.0, 0.0],
       advantages=[0.0, 0.0], group_reward_stds=[0.0],
@@ -56,13 +56,13 @@ def test_clip_regions_distinguish_out_of_band_from_objective_clipping() -> None:
   ratios = jnp.array([[0.5], [1.5], [0.5], [1.5]])
   old = jnp.zeros((4, 1))
   current = jnp.log(ratios)
-  _, aux = grpo_core.grpo_objective(
+  _, aux = training.grpo_objective(
       current,
       jnp.ones_like(current),
       jnp.array([1.0, 1.0, -1.0, -1.0]),
       old_per_token_logps=old,
       ref_per_token_logps=None,
-      config=grpo_core.CoreGRPOConfig(
+      config=training.CoreGRPOConfig(
           num_generations=2, beta=0.0, epsilon=0.2
       ),
   )
@@ -86,27 +86,27 @@ def test_split_microbatch_metric_stats_match_unsplit_variable_lengths() -> None:
       [1, 0, 0], [1, 1, 0], [1, 1, 1], [1, 1, 0],
   ], dtype=jnp.float32)
   advantages = jnp.array([1.0, -1.0, 0.5, -0.5])
-  config = grpo_core.CoreGRPOConfig(
+  config = training.CoreGRPOConfig(
       num_generations=2, beta=0.0,
       loss_agg_mode='sequence-mean-token-mean',
   )
-  _, full = grpo_core.grpo_objective(
+  _, full = training.grpo_objective(
       current, mask, advantages, old_per_token_logps=old,
       ref_per_token_logps=None, config=config,
   )
-  scales = grpo_core.completion_microbatch_loss_scales(
+  scales = training.completion_microbatch_loss_scales(
       [mask[:2], mask[2:]], config.loss_agg_mode
   )
   merged = None
   for sl, scale in ((slice(0, 2), scales[0]), (slice(2, 4), scales[1])):
-    _, part = grpo_core.grpo_objective(
+    _, part = training.grpo_objective(
         current[sl], mask[sl], advantages[sl],
         old_per_token_logps=old[sl], ref_per_token_logps=None, config=config,
     )
-    merged = grpo_metrics.merge_objective_aux(merged, part, scale)
-  for key in grpo_metrics.ADDITIVE_AUX_KEYS:
+    merged = tracking.merge_objective_aux(merged, part, scale)
+  for key in tracking.ADDITIVE_AUX_KEYS:
     np.testing.assert_allclose(merged[key], full[key], rtol=1e-6, atol=1e-6)
-  for key in grpo_metrics.MIN_AUX_KEYS | grpo_metrics.MAX_AUX_KEYS:
+  for key in tracking.MIN_AUX_KEYS | tracking.MAX_AUX_KEYS:
     np.testing.assert_allclose(merged[key], full[key], rtol=1e-6, atol=1e-6)
 
 
@@ -124,7 +124,7 @@ def test_wandb_logs_every_update_and_attaches_rollout_to_final_update() -> None:
       {'optimizer_step': step, 'rollout_step': 1, 'loss/total': float(step)}
       for step in range(1, 17)
   ]
-  grpo_metrics.log_rollout_updates(wandb, records, {'reward/mean': 0.5})
+  tracking.log_rollout_updates(wandb, records, {'reward/mean': 0.5})
   assert [step for step, _, _ in wandb.calls] == list(range(1, 17))
   assert all(commit is True for _, _, commit in wandb.calls)
   assert all(
@@ -136,32 +136,28 @@ def test_wandb_logs_every_update_and_attaches_rollout_to_final_update() -> None:
 def test_entropy_sampling_cadence() -> None:
   observed = [
       step for step in range(1, 32)
-      if grpo_metrics.entropy_is_due(step, 10)
+      if tracking.entropy_is_due(step, 10)
   ]
   assert observed == [1, 11, 21, 31]
-  assert not any(grpo_metrics.entropy_is_due(step, 0) for step in range(1, 5))
+  assert not any(tracking.entropy_is_due(step, 0) for step in range(1, 5))
 
 
 def test_checkpoint_cadence_validation() -> None:
-  grpo_metrics.validate_checkpoint_cadence(
-      tunix_v1=True, checkpoints_disabled=False,
+  tracking.validate_checkpoint_cadence(
+      checkpoints_disabled=False,
       every_n_steps=224, optimizer_updates_per_rollout=16,
   )
   try:
-    grpo_metrics.validate_checkpoint_cadence(
-        tunix_v1=True, checkpoints_disabled=False,
+    tracking.validate_checkpoint_cadence(
+        checkpoints_disabled=False,
         every_n_steps=220, optimizer_updates_per_rollout=16,
     )
   except ValueError as exc:
     assert 'rollout boundaries' in str(exc)
   else:
     raise AssertionError('unaligned Tunix cadence was accepted')
-  # Legacy keeps its historical interpretation and smoke runs can disable I/O.
-  grpo_metrics.validate_checkpoint_cadence(
-      tunix_v1=False, checkpoints_disabled=False,
-      every_n_steps=220, optimizer_updates_per_rollout=16,
-  )
-  grpo_metrics.validate_checkpoint_cadence(
-      tunix_v1=True, checkpoints_disabled=True,
+  # Smoke runs can disable checkpoint I/O regardless of cadence alignment.
+  tracking.validate_checkpoint_cadence(
+      checkpoints_disabled=True,
       every_n_steps=220, optimizer_updates_per_rollout=16,
   )

@@ -5,12 +5,11 @@
 # QWEN3VL_ROLLOUT_ENGINE and source this. Both rollout engines run on the SAME
 # unified venv ($VENV) — see docs/ENVIRONMENTS.md.
 #
-# Fans the trainer (qwen3vl.grpo_example) out to ALL workers with pure-JAX
+# Fans the trainer (qwen3vl.grpo) out to ALL workers with pure-JAX
 # multi-host (no Ray). Default mesh = (fsdp=NUM_WORKERS, tp=CHIPS_PER_HOST).
 #
 # Tunables (all optional; defaults match the proven smoke):
 #   QWEN3VL_MODEL_SIZE=$MODEL_SIZE     QWEN3VL_ROLLOUT_ENGINE=vanilla|vllm
-#   QWEN3VL_GRPO_SEMANTICS=legacy-v0|tunix-v1
 #   QWEN3VL_NUM_PROMPTS=2              QWEN3VL_NUM_GENERATIONS=4   (G >= 2)
 #   QWEN3VL_NUM_ITERATIONS=1           QWEN3VL_LOSS_AGG_MODE=sequence-mean-token-mean
 #   QWEN3VL_TRAIN_MICRO_BATCH_SIZE=<global prompts>
@@ -39,7 +38,6 @@ REPO_DIR="${REPO_DIR:-$REPO_ROOT/qwen3vl-tpu}"
 # --- knobs (defaults match the proven smoke) --------------------------------
 QWEN3VL_MODEL_SIZE="${QWEN3VL_MODEL_SIZE:-$MODEL_SIZE}"
 QWEN3VL_MODEL_DIR="${QWEN3VL_MODEL_DIR:-$MODEL_DIR}"
-QWEN3VL_GRPO_SEMANTICS="${QWEN3VL_GRPO_SEMANTICS:-legacy-v0}"
 QWEN3VL_VLLM_HBM="${QWEN3VL_VLLM_HBM:-0.3}"
 QWEN3VL_DATASET="${QWEN3VL_DATASET:-HuggingFaceM4/ChartQA}"
 QWEN3VL_DATASET_SPLIT="${QWEN3VL_DATASET_SPLIT:-train}"
@@ -54,7 +52,10 @@ QWEN3VL_ROLLOUT_PROMPT_LEN="${QWEN3VL_ROLLOUT_PROMPT_LEN:-768}"
 QWEN3VL_MAX_IMAGE_SIZE="${QWEN3VL_MAX_IMAGE_SIZE:-512}"
 QWEN3VL_LR="${QWEN3VL_LR:-1e-6}"
 QWEN3VL_GRAD_CLIP="${QWEN3VL_GRAD_CLIP:-0}"
-QWEN3VL_GRAD_ACCUM_STEPS="${QWEN3VL_GRAD_ACCUM_STEPS:-1}"
+QWEN3VL_CLIP_EPS_LOW="${QWEN3VL_CLIP_EPS_LOW:-0.2}"
+QWEN3VL_CLIP_EPS_HIGH="${QWEN3VL_CLIP_EPS_HIGH:-$QWEN3VL_CLIP_EPS_LOW}"
+QWEN3VL_KL_COEFF="${QWEN3VL_KL_COEFF:-0.04}"
+QWEN3VL_LOSS_AGG_MODE="${QWEN3VL_LOSS_AGG_MODE:-sequence-mean-token-mean}"
 QWEN3VL_FORMAT_REWARD="${QWEN3VL_FORMAT_REWARD:-0.1}"
 QWEN3VL_MAX_STEPS="${QWEN3VL_MAX_STEPS:-4}"
 QWEN3VL_CKPT_EVERY_N_STEPS="${QWEN3VL_CKPT_EVERY_N_STEPS:-2}"
@@ -71,9 +72,9 @@ mkdir -p "$LOCAL_LOG_DIR"
 
 echo "[grpo] TPU=$TPU_NAME zone=$ZONE  engine=$ENGINE  venv=$VENV_PYTHON"
 echo "[grpo] model=$QWEN3VL_MODEL_DIR size=$QWEN3VL_MODEL_SIZE  mesh=$QWEN3VL_MESH_SHAPE"
-echo "[grpo] semantics=$QWEN3VL_GRPO_SEMANTICS  iterations=$QWEN3VL_NUM_ITERATIONS  loss_agg=${QWEN3VL_LOSS_AGG_MODE:-auto}"
+echo "[grpo] semantics=tunix-v1  iterations=$QWEN3VL_NUM_ITERATIONS  loss_agg=$QWEN3VL_LOSS_AGG_MODE"
 echo "[grpo] N_prompts=$QWEN3VL_NUM_PROMPTS  G=$QWEN3VL_NUM_GENERATIONS  steps=$QWEN3VL_MAX_STEPS  lr=$QWEN3VL_LR  clip=$QWEN3VL_GRAD_CLIP  overfit=${QWEN3VL_OVERFIT:-0}"
-echo "[grpo] lr_warmup_steps=${QWEN3VL_LR_WARMUP_STEPS:-0}  kl_coeff=${QWEN3VL_KL_COEFF:-0}  clip_eps=[${QWEN3VL_CLIP_EPS_LOW:-unset},${QWEN3VL_CLIP_EPS_HIGH:-unset}]  mini_batch_size=${QWEN3VL_MINI_BATCH_SIZE:-unset}  grad_accum=${QWEN3VL_GRAD_ACCUM_STEPS}"
+echo "[grpo] lr_warmup_steps=${QWEN3VL_LR_WARMUP_STEPS:-0}  kl_coeff=$QWEN3VL_KL_COEFF  clip_eps=[$QWEN3VL_CLIP_EPS_LOW,$QWEN3VL_CLIP_EPS_HIGH]  train_micro_batch_global=${QWEN3VL_TRAIN_MICRO_BATCH_SIZE:-all-prompts}"
 echo "[grpo] format_reward_weight=$QWEN3VL_FORMAT_REWARD  run_id=$QWEN3VL_RUN_ID  wandb_id=${WANDB_RUN_ID:-unset}  wandb_resume=${WANDB_RESUME:-allow}"
 echo "[grpo] ckpt=$QWEN3VL_CKPT_DIR"
 echo "[grpo] checkpointing_disabled=$QWEN3VL_DISABLE_CHECKPOINTS"
@@ -154,28 +155,13 @@ if [ -n "${QWEN3VL_SYSTEM_PROMPT:-}" ]; then
 fi
 RESUME_EXPORT_LINES=""
 if [ -n "${QWEN3VL_RESUME_FROM:-}" ]; then
-  RESUME_EXPORT_LINES="export QWEN3VL_RESUME_FROM='${QWEN3VL_RESUME_FROM}'; export QWEN3VL_RESUME_FROM_STEP='${QWEN3VL_RESUME_FROM_STEP:-}'; export QWEN3VL_RESUME_OPTIMIZER='${QWEN3VL_RESUME_OPTIMIZER:-0}'; export QWEN3VL_RESUME_UPDATE_COUNT='${QWEN3VL_RESUME_UPDATE_COUNT:-}';"
-  echo "[grpo] resume_from=$QWEN3VL_RESUME_FROM step=${QWEN3VL_RESUME_FROM_STEP:-} optimizer=${QWEN3VL_RESUME_OPTIMIZER:-0} update_count=${QWEN3VL_RESUME_UPDATE_COUNT:-auto}"
-fi
-CLIP_EXPORT_LINES=""
-if [ -n "${QWEN3VL_CLIP_EPS_LOW:-}" ] || [ -n "${QWEN3VL_CLIP_EPS_HIGH:-}" ]; then
-  CLIP_EXPORT_LINES="export QWEN3VL_CLIP_EPS_LOW='${QWEN3VL_CLIP_EPS_LOW:-}'; export QWEN3VL_CLIP_EPS_HIGH='${QWEN3VL_CLIP_EPS_HIGH:-}';"
-  echo "[grpo] clip_eps_low=${QWEN3VL_CLIP_EPS_LOW:-} clip_eps_high=${QWEN3VL_CLIP_EPS_HIGH:-}"
-fi
-KL_EXPORT=""
-if [ -n "${QWEN3VL_KL_COEFF:-}" ]; then
-  KL_EXPORT="export QWEN3VL_KL_COEFF='${QWEN3VL_KL_COEFF}';"
-fi
-MINI_BATCH_EXPORT=""
-if [ -n "${QWEN3VL_MINI_BATCH_SIZE:-}" ]; then
-  MINI_BATCH_EXPORT="export QWEN3VL_MINI_BATCH_SIZE='${QWEN3VL_MINI_BATCH_SIZE}';"
-  echo "[grpo] mini_batch_size=$QWEN3VL_MINI_BATCH_SIZE"
+  RESUME_EXPORT_LINES="export QWEN3VL_RESUME_FROM='${QWEN3VL_RESUME_FROM}'; export QWEN3VL_RESUME_FROM_STEP='${QWEN3VL_RESUME_FROM_STEP:-}';"
+  echo "[grpo] full_state_resume_from=$QWEN3VL_RESUME_FROM step=${QWEN3VL_RESUME_FROM_STEP:-}"
 fi
 TUNIX_BATCH_EXPORTS=""
 for name in \
   QWEN3VL_TRAIN_MICRO_BATCH_SIZE \
   QWEN3VL_ACTOR_TRAIN_COMPLETION_MICRO_BATCH_SIZE \
-  QWEN3VL_LOSS_AGG_MODE \
   QWEN3VL_DATA_SHUFFLE_SEED; do
   if [ -n "${!name:-}" ]; then
     TUNIX_BATCH_EXPORTS="${TUNIX_BATCH_EXPORTS} export ${name}='${!name}';"
@@ -215,7 +201,6 @@ REMOTE_CMD="set -uo pipefail; \
   export TUNIX_JAX_DISTRIBUTED_AUTO_INIT=1; \
   export QWEN3VL_MODEL_DIR='${QWEN3VL_MODEL_DIR}'; \
   export QWEN3VL_MODEL_SIZE='${QWEN3VL_MODEL_SIZE}'; \
-  export QWEN3VL_GRPO_SEMANTICS='${QWEN3VL_GRPO_SEMANTICS}'; \
   export QWEN3VL_ROLLOUT_ENGINE='${ENGINE}'; \
   export QWEN3VL_VLLM_HBM='${QWEN3VL_VLLM_HBM}'; \
   export QWEN3VL_VLLM_MAX_BATCHED_TOKENS='${QWEN3VL_VLLM_MAX_BATCHED_TOKENS:-16384}'; \
@@ -232,10 +217,12 @@ REMOTE_CMD="set -uo pipefail; \
   export QWEN3VL_MAX_IMAGE_SIZE='${QWEN3VL_MAX_IMAGE_SIZE}'; \
   export QWEN3VL_LR='${QWEN3VL_LR}'; \
   export QWEN3VL_GRAD_CLIP='${QWEN3VL_GRAD_CLIP}'; \
-  export QWEN3VL_GRAD_ACCUM_STEPS='${QWEN3VL_GRAD_ACCUM_STEPS}'; \
+  export QWEN3VL_CLIP_EPS_LOW='${QWEN3VL_CLIP_EPS_LOW}'; \
+  export QWEN3VL_CLIP_EPS_HIGH='${QWEN3VL_CLIP_EPS_HIGH}'; \
+  export QWEN3VL_KL_COEFF='${QWEN3VL_KL_COEFF}'; \
+  export QWEN3VL_LOSS_AGG_MODE='${QWEN3VL_LOSS_AGG_MODE}'; \
   export QWEN3VL_FORMAT_REWARD='${QWEN3VL_FORMAT_REWARD}'; \
   export QWEN3VL_LR_WARMUP_STEPS='${QWEN3VL_LR_WARMUP_STEPS:-0}'; \
-  ${KL_EXPORT} \
   export QWEN3VL_MAX_STEPS='${QWEN3VL_MAX_STEPS}'; \
   export QWEN3VL_CKPT_EVERY_N_STEPS='${QWEN3VL_CKPT_EVERY_N_STEPS}'; \
   export QWEN3VL_DISABLE_CHECKPOINTS='${QWEN3VL_DISABLE_CHECKPOINTS}'; \
@@ -261,14 +248,12 @@ REMOTE_CMD="set -uo pipefail; \
   export QWEN3VL_RUN_ID='${QWEN3VL_RUN_ID}'; \
   ${SYS_PROMPT_EXPORT} \
   ${RESUME_EXPORT_LINES} \
-  ${CLIP_EXPORT_LINES} \
-  ${MINI_BATCH_EXPORT} \
   ${TUNIX_BATCH_EXPORTS} \
   ${ROLLOUT_BATCH_EXPORT} \
   ${DEBUG_EXPORT_LINES} \
   if [ -d '${REPO_DIR}' ]; then cd '${REPO_DIR}'; fi; \
   set +e; \
-  '${VENV_PYTHON}' -m qwen3vl.grpo_example > ${REMOTE_LOG} 2>&1; \
+  '${VENV_PYTHON}' -m qwen3vl.grpo > ${REMOTE_LOG} 2>&1; \
   exit_code=\$?; \
   echo \"[\$(hostname)] exit=\${exit_code}; log=${REMOTE_LOG}\"; \
   tail -40 ${REMOTE_LOG} || true; \

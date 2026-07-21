@@ -10,7 +10,10 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from qwen3vl import grpo_core
+from qwen3vl.grpo import config as config_lib
+from qwen3vl.grpo import data as data_lib
+from qwen3vl.grpo import tracking
+from qwen3vl.grpo import training
 from tunix.rl import common as tunix_common
 from tunix.rl.grpo import grpo_learner
 
@@ -18,7 +21,7 @@ from tunix.rl.grpo import grpo_learner
 def test_compute_advantages_matches_tunix() -> None:
   rewards = np.array([0.0, 0.5, 1.0, 1.5, 3.0, 3.0, 5.0, 7.0])
   np.testing.assert_allclose(
-      grpo_core.compute_advantages(rewards, 4),
+      training.compute_advantages(rewards, 4),
       grpo_learner.compute_advantages(rewards, 4),
       rtol=1e-12,
       atol=1e-12,
@@ -44,7 +47,7 @@ def test_objective_matches_tunix_core_math(mode: str) -> None:
   ])
   mask = jnp.array([[1, 1, 1, 0], [1, 1, 0, 0]], dtype=jnp.float32)
   advantages = jnp.array([0.75, -0.4])
-  config = grpo_core.CoreGRPOConfig(
+  config = training.CoreGRPOConfig(
       num_generations=2,
       beta=0.04,
       epsilon=0.2,
@@ -62,7 +65,7 @@ def test_objective_matches_tunix_core_math(mode: str) -> None:
   expected_clipfrac = ((pg_2 > pg_1) * mask).sum() / mask.sum()
   expected_kl = (kl * mask).sum() / mask.sum()
 
-  loss, aux = grpo_core.grpo_objective(
+  loss, aux = training.grpo_objective(
       current,
       mask,
       advantages,
@@ -82,14 +85,14 @@ def test_single_iteration_stop_gradient_has_value_one_ratio_and_gradient() -> No
   current = jnp.array([[-1.0, -1.5], [-0.5, -0.8]])
   mask = jnp.ones_like(current)
   advantages = jnp.array([1.0, -0.5])
-  config = grpo_core.CoreGRPOConfig(
+  config = training.CoreGRPOConfig(
       num_generations=2,
       beta=0.0,
       epsilon=0.2,
   )
 
   def loss_fn(logps):
-    return grpo_core.grpo_objective(
+    return training.grpo_objective(
         logps,
         mask,
         advantages,
@@ -107,8 +110,8 @@ def test_single_iteration_stop_gradient_has_value_one_ratio_and_gradient() -> No
 def test_kl_is_applied_without_nondefault_clipping() -> None:
   current = jnp.array([[-1.0, -1.2]])
   reference = jnp.array([[-1.5, -0.9]])
-  config = grpo_core.CoreGRPOConfig(num_generations=2, beta=0.3)
-  loss, aux = grpo_core.grpo_objective(
+  config = training.CoreGRPOConfig(num_generations=2, beta=0.3)
+  loss, aux = training.grpo_objective(
       current,
       jnp.ones_like(current),
       jnp.array([0.0]),
@@ -134,12 +137,12 @@ def test_completion_microbatch_loss_scales(mode, expected) -> None:
       np.array([[1, 1, 0], [1, 1, 0]], dtype=bool),
   ]
   np.testing.assert_allclose(
-      grpo_core.completion_microbatch_loss_scales(masks, mode), expected
+      training.completion_microbatch_loss_scales(masks, mode), expected
   )
 
 
 def test_tunix_batching_counts_prompts_and_preserves_generation_groups() -> None:
-  plan = grpo_core.resolve_tunix_batching(
+  plan = config_lib.resolve_batching(
       local_num_prompts=2,
       num_generations=8,
       process_count=8,
@@ -159,7 +162,7 @@ def test_align_completion_logps_uses_shifted_model_coordinates() -> None:
       [0, 0, 0, 1, 1, 0],
       [0, 0, 0, 1, 0, 0],
   ], dtype=bool)
-  aligned = grpo_core.align_completion_logps(
+  aligned = data_lib.align_completion_logps(
       [np.array([-0.1, -0.2]), np.array([-0.3])], mask
   )
   np.testing.assert_array_equal(
@@ -194,12 +197,12 @@ def test_completion_microbatch_gradients_match_unsplit(mode: str) -> None:
       [1, 1, 1],
   ], dtype=jnp.float32)
   advantages = jnp.array([1.0, -0.5, 0.25, -1.25])
-  config = grpo_core.CoreGRPOConfig(
+  config = training.CoreGRPOConfig(
       num_generations=2, beta=0.0, loss_agg_mode=mode
   )
 
   def objective(logps, old_logps, chunk_mask, chunk_advantages):
-    return grpo_core.grpo_objective(
+    return training.grpo_objective(
         logps,
         chunk_mask,
         chunk_advantages,
@@ -210,7 +213,7 @@ def test_completion_microbatch_gradients_match_unsplit(mode: str) -> None:
 
   full_gradient = jax.grad(objective)(current, old, mask, advantages)
   masks = [mask[:2], mask[2:]]
-  scales = grpo_core.completion_microbatch_loss_scales(masks, mode)
+  scales = training.completion_microbatch_loss_scales(masks, mode)
   split_gradient = jnp.concatenate([
       jax.grad(objective)(current[:2], old[:2], mask[:2], advantages[:2])
       * scales[0],
@@ -253,9 +256,9 @@ def test_exact_trajectory_uses_raw_completion_tokens(monkeypatch) -> None:
         vision_grid='vision-grid',
     )
 
-  monkeypatch.setattr(grpo_core, 'encode_batch', fake_encode_batch)
+  monkeypatch.setattr(data_lib, 'encode_batch', fake_encode_batch)
   completions = [np.array([31, 32]), np.array([41, 42, 43])]
-  encoded = grpo_core.build_exact_trajectory(
+  encoded = data_lib.build_exact_trajectory(
       _FakeProcessor(),
       ['prompt-a', 'prompt-b'],
       [object(), object()],
@@ -277,7 +280,7 @@ def test_exact_trajectory_rejects_prompt_token_drift(monkeypatch) -> None:
   from qwen3vl.utils import EncodedBatch
   reconstructed = np.array([[0, 10, 99]], dtype=np.int32)
   monkeypatch.setattr(
-      grpo_core,
+      data_lib,
       'encode_batch',
       lambda *args, **kwargs: EncodedBatch(
           input_tokens=reconstructed,
@@ -289,7 +292,7 @@ def test_exact_trajectory_rejects_prompt_token_drift(monkeypatch) -> None:
       ),
   )
   with pytest.raises(RuntimeError, match='differ'):
-    grpo_core.build_exact_trajectory(
+    data_lib.build_exact_trajectory(
         _FakeProcessor(),
         ['prompt'],
         [object()],
@@ -300,36 +303,54 @@ def test_exact_trajectory_rejects_prompt_token_drift(monkeypatch) -> None:
     )
 
 
-def test_manifest_is_append_only_and_legacy_resume_is_explicit(tmp_path) -> None:
-  manifest = grpo_core.build_run_manifest(
-      grpo_semantics=grpo_core.TUNIX_SEMANTICS,
+def test_manifest_is_fixed_tunix_and_append_only(tmp_path) -> None:
+  manifest = tracking.build_run_manifest(
       model_id='Qwen3-VL-8B-Instruct',
   )
-  path = grpo_core.ensure_run_manifest(tmp_path, manifest)
-  assert json.loads((tmp_path / grpo_core.RUN_MANIFEST_FILENAME).read_text()) == manifest
-  assert path == str(tmp_path / grpo_core.RUN_MANIFEST_FILENAME)
-  assert grpo_core.ensure_run_manifest(tmp_path, manifest) == path
+  assert manifest['grpo_semantics'] == 'tunix-v1'
+  path = tracking.ensure_run_manifest(tmp_path, manifest)
+  assert json.loads(
+      (tmp_path / tracking.RUN_MANIFEST_FILENAME).read_text()
+  ) == manifest
+  assert path == str(tmp_path / tracking.RUN_MANIFEST_FILENAME)
+  assert tracking.ensure_run_manifest(tmp_path, manifest) == path
 
   changed = dict(manifest, model_id='different-model')
   with pytest.raises(RuntimeError, match='append-only'):
-    grpo_core.ensure_run_manifest(tmp_path, changed)
+    tracking.ensure_run_manifest(tmp_path, changed)
 
   old_checkpoint = tmp_path / 'old-checkpoint'
   old_checkpoint.mkdir()
-  grpo_core.validate_resume_semantics(
-      old_checkpoint, grpo_core.LEGACY_SEMANTICS
+  with pytest.raises(RuntimeError, match='no grpo_run_config.json'):
+    tracking.validate_resume_manifest(old_checkpoint)
+
+  legacy_checkpoint = tmp_path / 'legacy-checkpoint'
+  legacy_checkpoint.mkdir()
+  (legacy_checkpoint / tracking.RUN_MANIFEST_FILENAME).write_text(
+      json.dumps({'manifest_version': 1, 'grpo_semantics': 'legacy-v0'})
   )
-  with pytest.raises(RuntimeError, match='legacy-v0'):
-    grpo_core.validate_resume_semantics(
-        old_checkpoint, grpo_core.TUNIX_SEMANTICS
-    )
+  with pytest.raises(RuntimeError, match='tunix-v1'):
+    tracking.validate_resume_manifest(legacy_checkpoint)
+
+  with pytest.raises(ValueError, match='Only .*tunix-v1'):
+    tracking.build_run_manifest(grpo_semantics='legacy-v0')
 
 
 def test_tunix_manifest_rejects_nonempty_pre_manifest_directory(tmp_path) -> None:
   (tmp_path / '150').mkdir()
-  manifest = grpo_core.build_run_manifest(
-      grpo_semantics=grpo_core.TUNIX_SEMANTICS,
+  manifest = tracking.build_run_manifest(
       model_id='Qwen3-VL-8B-Instruct',
   )
   with pytest.raises(RuntimeError, match='non-empty pre-manifest'):
-    grpo_core.ensure_run_manifest(tmp_path, manifest)
+    tracking.ensure_run_manifest(tmp_path, manifest)
+
+
+def test_full_state_checkpoint_rejects_model_only_payload() -> None:
+  with pytest.raises(RuntimeError, match='optimizer.*rollout_step'):
+    tracking.validate_full_state_items({'model': object()})
+  tracking.validate_full_state_items({
+      'model': object(),
+      'optimizer': object(),
+      'total_updates': 12,
+      'rollout_step': 3,
+  })

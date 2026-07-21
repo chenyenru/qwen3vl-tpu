@@ -1,0 +1,190 @@
+"""Configuration, entrypoint, factory, and ordering tests for GRPO."""
+
+from __future__ import annotations
+
+import dataclasses
+from pathlib import Path
+import sys
+import types
+
+import pytest
+
+from qwen3vl.grpo import config as config_lib
+from qwen3vl.grpo import runtime
+from qwen3vl.grpo import tracking
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_defaults_are_fixed_tunix_v1() -> None:
+  config = config_lib.TrainerConfig.from_env({})
+  assert config.semantics == 'tunix-v1'
+  assert config.clip_eps_low == 0.2
+  assert config.clip_eps_high == 0.2
+  assert config.kl_coeff == 0.04
+  assert config.loss_agg_mode == 'sequence-mean-token-mean'
+
+
+@pytest.mark.parametrize('name', sorted(config_lib.REMOVED_ENV_VARS))
+def test_removed_legacy_controls_are_rejected(name: str) -> None:
+  with pytest.raises(ValueError, match='Removed legacy'):
+    config_lib.TrainerConfig.from_env({name: '1'})
+
+
+def test_full_state_resume_arguments_are_atomic() -> None:
+  with pytest.raises(ValueError, match='RESUME_FROM_STEP is required'):
+    config_lib.TrainerConfig.from_env({'QWEN3VL_RESUME_FROM': '/tmp/run'})
+  with pytest.raises(ValueError, match='RESUME_FROM is required'):
+    config_lib.TrainerConfig.from_env({'QWEN3VL_RESUME_FROM_STEP': '4'})
+
+
+def test_same_directory_wandb_resume_requires_persisted_id(tmp_path) -> None:
+  config = dataclasses.replace(
+      config_lib.TrainerConfig.from_env({}),
+      wandb_enabled=True,
+      ckpt_dir=str(tmp_path),
+      resume_from=str(tmp_path),
+      resume_from_step=4,
+  )
+  with pytest.raises(RuntimeError, match='wandb_run_id.txt'):
+    tracking.resolve_wandb_identity(config)
+  tracking.write_text_file(
+      tmp_path, tracking.WANDB_RUN_ID_FILENAME, 'stable-run-id'
+  )
+  assert tracking.resolve_wandb_identity(config) == ('stable-run-id', 'must')
+
+
+def test_prompt_count_batching_counts_logical_updates() -> None:
+  plan = config_lib.resolve_batching(
+      local_num_prompts=4,
+      num_generations=2,
+      process_count=8,
+      train_micro_batch_global=16,
+      completion_micro_batch_size=1,
+      num_iterations=2,
+  )
+  assert plan.global_prompt_batch == 32
+  assert plan.train_micro_batch_local == 2
+  assert plan.local_completions_per_logical_batch == 4
+  assert plan.logical_splits == 2
+  assert plan.optimizer_updates_per_rollout == 4
+
+
+def test_entrypoint_delegates_only_to_runner_main() -> None:
+  source = (_REPO_ROOT / 'qwen3vl' / 'grpo' / '__main__.py').read_text()
+  assert source.strip() == (
+      '"""Module entry point for ``python -m qwen3vl.grpo``."""\n\n'
+      'from qwen3vl.grpo.runner import main\n\n\n'
+      "if __name__ == '__main__':\n  main()"
+  )
+  assert not (_REPO_ROOT / 'qwen3vl' / 'grpo_example.py').exists()
+  assert not (_REPO_ROOT / 'qwen3vl' / 'grpo_core.py').exists()
+  assert not (_REPO_ROOT / 'qwen3vl' / 'grpo_metrics.py').exists()
+
+
+def test_launchers_and_watchdogs_match_only_new_entrypoint() -> None:
+  launcher = (_REPO_ROOT / 'scripts' / 'grpo_launch.sh').read_text()
+  watchdog = (_REPO_ROOT / 'scripts' / 'grpo_worker_watchdog.sh').read_text()
+  post_eval = (_REPO_ROOT / 'scripts' / 'run_eval_after_grpo.sh').read_text()
+  assert "-m qwen3vl.grpo >" in launcher
+  assert "python -m qwen3vl\\.grpo$" in watchdog
+  assert "python -m qwen3vl[.]grpo$" in post_eval
+  for name in config_lib.REMOVED_ENV_VARS:
+    assert name not in launcher
+  assert 'grpo_example' not in launcher + watchdog + post_eval
+
+
+def test_post_rollout_barrier_precedes_first_global_collective() -> None:
+  source = (_REPO_ROOT / 'qwen3vl' / 'grpo' / 'runner.py').read_text()
+  rollout_drain = source.index("runtime_lib.block_until_ready({")
+  barrier = source.index('runtime_lib.post_rollout_barrier(CONFIG, step)')
+  first_collective = source.index(
+      'multihost_utils.process_allgather(local_len)', barrier
+  )
+  assert rollout_drain < barrier < first_collective
+
+
+def test_multi_update_rollout_caches_behavior_policy_logps() -> None:
+  source = (_REPO_ROOT / 'qwen3vl' / 'grpo' / 'runner.py').read_text()
+  cache_condition = source.index(
+      'needs_old_logps = optimizer_updates_per_outer_step > 1'
+  )
+  first_update = source.index('training.apply_completion_grads(', cache_condition)
+  assert source.index('training.logps_step(model', cache_condition) < first_update
+
+
+def test_vanilla_rollout_factory(monkeypatch) -> None:
+  config = config_lib.TrainerConfig.from_env({})
+  rollout_model = object()
+  calls = []
+  monkeypatch.setattr(runtime, 'make_local_rollout_mesh', lambda use_fsdp: 'mesh')
+  monkeypatch.setattr(runtime.nnx, 'state', lambda *args: object())
+  monkeypatch.setattr(
+      runtime.params_lib,
+      'create_model_from_safe_tensors',
+      lambda *args, **kwargs: rollout_model,
+  )
+  monkeypatch.setattr(runtime, 'block_until_ready', lambda tree: calls.append('drain'))
+  monkeypatch.setattr(
+      runtime, 'host_barrier', lambda config, name: calls.append(name)
+  )
+  monkeypatch.setattr(
+      runtime.qwen3vl_vanilla_rollout,
+      'Qwen3VLVanillaRollout',
+      lambda **kwargs: types.SimpleNamespace(kwargs=kwargs),
+  )
+
+  rollout, constructed_model, rollout_config = runtime.build_rollout_engine(
+      config,
+      model=object(),
+      model_config=object(),
+      model_directory='/tmp/model',
+      actor_mesh=object(),
+      processor=types.SimpleNamespace(tokenizer=object()),
+  )
+
+  assert constructed_model is rollout_model
+  assert rollout.kwargs['model'] is rollout_model
+  assert rollout_config.max_tokens_to_generate == config.max_new_tokens
+  assert calls == [
+      'model_load_06_before_vanilla_rollout',
+      'drain',
+      'model_load_07_after_vanilla_rollout',
+  ]
+
+
+def test_vllm_rollout_factory_requests_behavior_logps(monkeypatch) -> None:
+  config = dataclasses.replace(
+      config_lib.TrainerConfig.from_env({}),
+      rollout_engine='vllm',
+      num_iterations=2,
+  )
+  captured = {}
+
+  class FakeVllmRollout:
+    def __init__(self, *args, **kwargs):
+      captured['args'] = args
+      captured['kwargs'] = kwargs
+
+  import tunix.rl.rollout as rollout_package
+  fake_module = types.SimpleNamespace(VllmRollout=FakeVllmRollout)
+  monkeypatch.setitem(
+      sys.modules, 'tunix.rl.rollout.vllm_rollout', fake_module
+  )
+  monkeypatch.setattr(
+      rollout_package, 'vllm_rollout', fake_module, raising=False
+  )
+  rollout, rollout_model, generation_config = runtime.build_rollout_engine(
+      config,
+      model=object(),
+      model_config=object(),
+      model_directory='/tmp/model',
+      actor_mesh=object(),
+      processor=types.SimpleNamespace(tokenizer=object()),
+  )
+
+  assert isinstance(rollout, FakeVllmRollout)
+  assert rollout_model is None
+  assert captured['kwargs']['rollout_config'].return_logprobs is True
+  assert generation_config.max_prompt_length == config.rollout_prompt_len

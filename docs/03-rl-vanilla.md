@@ -17,9 +17,19 @@ JAX (no vLLM in the loop). Simplest and most portable path; the default engine.
 bash scripts/run_rl_vanilla.sh        # 4-step smoke (defaults)
 ```
 
-This fans `qwen3vl.grpo_example` out to all workers via **pure-JAX
+This fans `python -m qwen3vl.grpo` out to all workers via **pure-JAX
 multi-host** (`TUNIX_JAX_DISTRIBUTED_AUTO_INIT=1` — **no Ray**). Mesh defaults to
 `(fsdp=NUM_WORKERS, tp=CHIPS_PER_HOST)`.
+
+The package implements only `tunix-v1`: exact rollout token IDs,
+completion-only masks, Tunix clipping/KL/loss aggregation, prompt-count
+batching, and optimizer-update step semantics are unconditional. Resumes must
+contain the Tunix run manifest plus full `model`, `optimizer`, `total_updates`,
+and `rollout_step` state.
+
+The former semantics switch, completion-count mini-batch alias, `MultiSteps`
+gradient-accumulation knob, and partial-resume controls have been removed;
+setting one of those legacy environment variables is an error.
 
 ### Reproduce the overfit reward-climb
 
@@ -69,7 +79,10 @@ Set as env vars before the script (full list in
 | `QWEN3VL_MODEL_SIZE` | `$MODEL_SIZE` | `4b` / `8b` (selects tunix ModelConfig) |
 | `QWEN3VL_NUM_PROMPTS` | `2` | prompts per step (per process) |
 | `QWEN3VL_NUM_GENERATIONS` | `4` | completions per prompt (**G ≥ 2** for GRPO) |
-| `QWEN3VL_MAX_STEPS` | `4` | training steps |
+| `QWEN3VL_MAX_STEPS` | `4` | optimizer updates |
+| `QWEN3VL_NUM_ITERATIONS` | `1` | optimizer passes over each rollout |
+| `QWEN3VL_TRAIN_MICRO_BATCH_SIZE` | all prompts | global prompt count per logical optimizer update |
+| `QWEN3VL_ACTOR_TRAIN_COMPLETION_MICRO_BATCH_SIZE` | `1` | local completion count used to accumulate one logical update |
 | `QWEN3VL_LR` | `1e-6` | learning rate (`3e-6` for the overfit demo) |
 | `QWEN3VL_GRAD_CLIP` | `0` | global-norm clip; `>0` enables (`1.0` for overfit) |
 | `QWEN3VL_OVERFIT` | `0` | `1` = capture the batch once, reuse every step |
@@ -77,7 +90,7 @@ Set as env vars before the script (full list in
 | `QWEN3VL_MAX_IMAGE_SIZE` | `512` | fixed square image size (see pitfall below) |
 | `QWEN3VL_MESH_SHAPE` | `NUM_WORKERS,CHIPS_PER_HOST` | `fsdp,tp` |
 | `RUN_NAME` | `qwen3vl_<size>_chartqa_grpo` | checkpoint/log subdir |
-| `QWEN3VL_RESUME_FROM` / `_STEP` | – | warm-start from a checkpoint dir + step |
+| `QWEN3VL_RESUME_FROM` / `_STEP` | – | resume a full Tunix model/optimizer/update/rollout checkpoint |
 
 ## Multi-host SPMD pitfalls (why the defaults are what they are)
 
@@ -97,6 +110,9 @@ divergence — the trainer already enforces them, but know them before you tweak
 4. **Fixed image size:** variable image sizes → variable patch counts →
    per-process recompiles → launch-id mismatch. Images are resized to a fixed
    `QWEN3VL_MAX_IMAGE_SIZE` square.
+5. **Post-rollout host barrier:** every host must finish eager generation before
+   any prompt-length check, metric gather, or FSDP training collective begins.
+   Keep the `post_rollout_<step>` barrier in this position.
 
 ## When X fails, check Y
 

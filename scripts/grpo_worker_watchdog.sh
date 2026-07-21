@@ -16,7 +16,7 @@ TPU_NAME="${TPU_NAME:-zhuangl-v5p-64}"
 ZONE="${ZONE:-us-central1-a}"
 NUM_WORKERS="${NUM_WORKERS:-8}"
 STOP_MARKER="${STOP_MARKER:-/tmp/qwen3vl_watchdog_killed}"
-TRAINER_RE='^/home/rebecca/\.venvs/qwen3vl-grpo-vllm/bin/python -m qwen3vl\.grpo_example$'
+TRAINER_RE='^/home/rebecca/\.venvs/qwen3vl-grpo-vllm/bin/python -m qwen3vl\.grpo$'
 
 log() {
   echo "[worker-watchdog $(date +%H:%M:%S) host=$(hostname)] $*" >> "$WD_LOG"
@@ -43,7 +43,7 @@ teardown() {
   log "BREACH: $reason; tearing down trainer on all workers"
   printf '%s\n' "$reason" > "$STOP_MARKER" 2>/dev/null || true
   # Exact trainer cmdline only. The local gcloud launcher embeds
-  # "qwen3vl.grpo_example" in its remote command and must not self-match.
+  # "qwen3vl.grpo" in its remote command and must not self-match.
   pkill -9 -f "$TRAINER_RE" 2>/dev/null || true
   for ((worker = 0; worker < NUM_WORKERS; worker++)); do
     timeout 40 gcloud alpha compute tpus tpu-vm ssh "$TPU_NAME" \

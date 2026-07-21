@@ -1,0 +1,914 @@
+"""Tunix-v1 GRPO runner for Qwen3-VL on ChartQA.
+
+Standalone training loop modeled on ``train_example.py`` (SFT). Bypasses
+``rl_cluster`` / ``PeftTrainer`` because their model-call signatures
+assume the text-only Qwen3 interface; here we call Qwen3VL with its
+native ``(input_tokens, positions_3d, pixel_values, vision_grid, cache,
+padding_mask)`` signature.
+
+Flow per rollout step:
+  1. Sample ``NUM_PROMPTS`` prompts (image + question + label).
+  2. Tile to G generations per prompt.
+  3. Roll out completions through the selected vanilla or vLLM engine.
+  4. Score completions with chartqa.check_answer (string match + ±1%).
+  5. Compute group-relative advantages.
+  6. Reconstruct multimodal prompt metadata and append the exact raw rollout
+     tokens with a generated-token-only loss mask.
+  7. Apply the clipped core-GRPO objective with optional reference KL.
+
+Usage::
+
+    python -m qwen3vl.grpo
+"""
+
+from __future__ import annotations
+
+import itertools
+import logging
+import os
+import time
+from typing import Any
+
+from flax import nnx
+import jax
+import jax.numpy as jnp
+from jax.experimental import multihost_utils
+import numpy as np
+from qwen3vl import model as model_lib
+from qwen3vl.grpo import config as config_lib
+from qwen3vl.grpo import data as data_lib
+from qwen3vl.grpo import runtime as runtime_lib
+from qwen3vl.grpo import tracking
+from qwen3vl.grpo import training
+from qwen3vl.train_example import resolve_model_dir
+from tunix.sft.utils import show_hbm_usage
+
+logging.basicConfig(level=logging.INFO)
+logging.getLogger().setLevel(logging.INFO)
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Hyperparameters (env-overridable)
+# ---------------------------------------------------------------------------
+
+CONFIG = config_lib.TrainerConfig.from_env()
+MODEL_ID = CONFIG.model_id
+MODEL_SIZE = CONFIG.model_size
+GRPO_SEMANTICS = CONFIG.semantics
+ROLLOUT_ENGINE = CONFIG.rollout_engine
+NUM_PROMPTS = CONFIG.num_prompts
+NUM_GENERATIONS = CONFIG.num_generations
+NUM_ITERATIONS = CONFIG.num_iterations
+MAX_NEW_TOKENS = CONFIG.max_new_tokens
+MAX_SEQ_LEN = CONFIG.max_seq_len
+ROLLOUT_PROMPT_LEN = CONFIG.rollout_prompt_len
+GRAD_CLIP = CONFIG.grad_clip
+CLIP_EPS_LOW = CONFIG.clip_eps_low
+CLIP_EPS_HIGH = CONFIG.clip_eps_high
+KL_COEFF = CONFIG.kl_coeff
+LOSS_AGG_MODE = CONFIG.loss_agg_mode
+FORMAT_REWARD_WEIGHT = CONFIG.format_reward_weight
+TRAIN_MICRO_BATCH_SIZE = CONFIG.train_micro_batch_size
+COMPLETION_MICRO_BATCH_SIZE = CONFIG.completion_micro_batch_size
+DATA_SHUFFLE_SEED = CONFIG.data_shuffle_seed
+ROLLOUT_BATCH_SIZE = CONFIG.rollout_batch_size
+MAX_STEPS = CONFIG.max_steps
+CKPT_EVERY_N_STEPS = CONFIG.ckpt_every_n_steps
+DISABLE_CHECKPOINTS = CONFIG.disable_checkpoints
+WANDB_ENABLED = CONFIG.wandb_enabled
+WANDB_ENTROPY_EVERY_N_ROLLOUTS = CONFIG.wandb_entropy_every_n_rollouts
+WANDB_RUN_NAME = CONFIG.wandb_run_name
+WANDB_LOGGED_UNTIL_FILENAME = tracking.WANDB_LOGGED_UNTIL_FILENAME
+CKPT_DIR = CONFIG.ckpt_dir
+RESUME_FROM = CONFIG.resume_from
+RESUME_FROM_STEP = CONFIG.resume_from_step
+OVERFIT = CONFIG.overfit
+MESH_SHAPE = CONFIG.mesh_shape
+SYSTEM_PROMPT = CONFIG.system_prompt
+
+WANDB_RUN_ID, WANDB_RESUME = tracking.resolve_wandb_identity(CONFIG)
+
+
+# ---------------------------------------------------------------------------
+# Dataset
+# ---------------------------------------------------------------------------
+
+
+def main():
+  # Persistent compile cache. Prefer a native gs:// path so the cache is
+  # shared across all hosts and survives reboots; JAX uses etils.epath
+  # for paths containing `://`. A gcsfuse mount is treated as local (no
+  # `://`) and would skip locking — unsafe under multi-host writes.
+  # See jax/_src/lru_cache.py:39 + jax/_src/compiler.py:796 (writes only
+  # from process_id == 0, so cross-host write contention is mitigated).
+  runtime_lib.initialize_jax()
+  is_primary = jax.process_index() == 0
+  if is_primary:
+    os.makedirs(CKPT_DIR, exist_ok=True)
+
+  # --- Tunix prompt-count batching and optimizer-update accounting.
+  local_batch_size = NUM_PROMPTS * NUM_GENERATIONS
+  batching = config_lib.resolve_batching(
+      local_num_prompts=NUM_PROMPTS,
+      num_generations=NUM_GENERATIONS,
+      process_count=jax.process_count(),
+      train_micro_batch_global=TRAIN_MICRO_BATCH_SIZE,
+      completion_micro_batch_size=COMPLETION_MICRO_BATCH_SIZE,
+      num_iterations=NUM_ITERATIONS,
+  )
+  train_micro_batch_global = batching.train_micro_batch_global
+  train_micro_batch_local = batching.train_micro_batch_local
+  completion_micro_batch_size = batching.completion_micro_batch_size
+  num_splits = batching.logical_splits
+  optimizer_updates_per_outer_step = batching.optimizer_updates_per_rollout
+  logger.info(
+      '[minibatch] semantics=tunix-v1 global_prompts=%d '
+      'train_micro_batch_global=%d train_micro_batch_local=%d '
+      'logical_splits=%d generations_per_prompt=%d iterations=%d',
+      batching.global_prompt_batch, train_micro_batch_global,
+      train_micro_batch_local, num_splits, NUM_GENERATIONS, NUM_ITERATIONS,
+  )
+  logger.info(
+      '[minibatch] actor_train_completion_micro_batch_size_local=%d',
+      completion_micro_batch_size,
+  )
+  tracking.validate_checkpoint_cadence(
+      checkpoints_disabled=DISABLE_CHECKPOINTS,
+      every_n_steps=CKPT_EVERY_N_STEPS,
+      optimizer_updates_per_rollout=optimizer_updates_per_outer_step,
+  )
+  start_step = RESUME_FROM_STEP or 0
+  logger.info(
+      '[optim] optimizer_updates_per_outer_step=%d resume_step=%d',
+      optimizer_updates_per_outer_step, start_step,
+  )
+
+  rollout_num_splits = runtime_lib.rollout_splits(
+      local_batch_size, ROLLOUT_BATCH_SIZE
+  )
+  logger.info(
+      '[rollout] rollout_splits=%d (local_batch=%d, rollout_batch_local=%d)',
+      rollout_num_splits, local_batch_size,
+      local_batch_size // rollout_num_splits,
+  )
+
+  # --- Mesh + model ---
+  config = getattr(model_lib.ModelConfig, f'qwen3vl_{MODEL_SIZE}')()
+  logger.info('[model] size=%s (from QWEN3VL_MODEL_SIZE)', MODEL_SIZE)
+  # nnx.remat conflicts with the sampler's jax.lax.while_loop (decode loop):
+  # the inner forward pass mutates Param state at a different trace level
+  # inside the while_loop body and raises TraceContextError. The SFT path
+  # disables remat only for sample generation and restores it; GRPO does
+  # rollouts every step, so we disable it for the whole run. 4B params at
+  # bf16 on 32 v5p chips fits comfortably without remat for our smoke.
+  config.remat_config = model_lib.RematConfig.NONE
+
+  # Keep every process in the same initialization phase. In particular,
+  # create_model_from_safe_tensors() internally enters multihost assertions;
+  # if one process is still resolving/downloading files while another enters
+  # those assertions, the latter can wait indefinitely.
+  runtime_lib.host_barrier(CONFIG, 'model_load_00_before_resolve')
+  model_dir = resolve_model_dir(MODEL_ID)
+  logger.info(
+      '[preload] proc=%d/%d model_id=%r model_dir=%r model_size=%s '
+      'mesh_shape=%s device_count=%d local_device_count=%d',
+      jax.process_index(),
+      jax.process_count(),
+      MODEL_ID,
+      model_dir,
+      MODEL_SIZE,
+      MESH_SHAPE,
+      jax.device_count(),
+      jax.local_device_count(),
+  )
+  if RESUME_FROM:
+    tracking.validate_resume_manifest(RESUME_FROM)
+  run_manifest = tracking.build_run_manifest(
+      model_id=MODEL_ID,
+      resolved_model_dir=(
+          model_dir if '://' in model_dir else os.path.abspath(model_dir)
+      ),
+      model_size=MODEL_SIZE,
+      rollout_engine=ROLLOUT_ENGINE,
+      num_generations=NUM_GENERATIONS,
+      num_iterations=NUM_ITERATIONS,
+      loss_agg_mode=LOSS_AGG_MODE,
+      beta=KL_COEFF,
+      epsilon=CLIP_EPS_LOW,
+      epsilon_high=CLIP_EPS_HIGH,
+      global_completion_mini_batch=None,
+      global_prompt_train_micro_batch=train_micro_batch_global,
+      completion_micro_batch_size=completion_micro_batch_size,
+      data_shuffle_seed=DATA_SHUFFLE_SEED,
+      max_steps=MAX_STEPS,
+      step_interpretation='optimizer-updates',
+  )
+  manifest_path = os.path.join(CKPT_DIR, tracking.RUN_MANIFEST_FILENAME)
+  if is_primary:
+    manifest_path = tracking.ensure_run_manifest(CKPT_DIR, run_manifest)
+  logger.info('[semantics] mode=%s manifest=%s', GRPO_SEMANTICS, manifest_path)
+  runtime_lib.host_barrier(CONFIG, 'run_manifest_ready')
+  logger.info(
+      '[preload] proc=%d local_devices=%s',
+      jax.process_index(),
+      [
+          (d.id, d.process_index, d.platform, d.device_kind)
+          for d in jax.local_devices()
+      ],
+  )
+  runtime_lib.host_barrier(CONFIG, 'model_load_01_after_resolve')
+
+  logger.info(
+      'Loading Qwen3-VL from %s on mesh %s (proc %d/%d)',
+      model_dir,
+      MESH_SHAPE,
+      jax.process_index(),
+      jax.process_count(),
+  )
+  mesh = runtime_lib.make_actor_mesh(MESH_SHAPE)
+
+  model, ref_model, processor = runtime_lib.load_model_stack(
+      CONFIG,
+      model_directory=model_dir,
+      model_config=config,
+      actor_mesh=mesh,
+  )
+  rollout, rollout_model, rollout_config = runtime_lib.build_rollout_engine(
+      CONFIG,
+      model=model,
+      model_config=config,
+      model_directory=model_dir,
+      actor_mesh=mesh,
+      processor=processor,
+  )
+
+  # --- Optimizer and full-state resume.
+  optimizer, lr_fn = training.create_optimizer(model, mesh, CONFIG)
+  total_updates = 0
+  restored_rollout_step = 0
+  if RESUME_FROM:
+    assert RESUME_FROM_STEP is not None
+    logger.info(
+        'Resuming full train state from %s step %d',
+        RESUME_FROM, RESUME_FROM_STEP,
+    )
+    total_updates, restored_rollout_step = tracking.restore_full_state(
+        RESUME_FROM, RESUME_FROM_STEP, model, optimizer
+    )
+    logger.info(
+        '[resume] restored total_updates=%d rollout_step=%d',
+        total_updates, restored_rollout_step,
+    )
+    show_hbm_usage()
+
+  # The rollout copy is loaded from pretrained weights, so synchronize it
+  # after full-state restoration.
+  if RESUME_FROM:
+    actor_params = nnx.state(model, nnx.Param)
+    runtime_lib.block_until_ready(actor_params)
+    rollout.sync_from_actor(actor_params)
+    if ROLLOUT_ENGINE != 'vllm':
+      runtime_lib.block_until_ready(nnx.state(rollout_model, nnx.Param))
+
+  # --- Dataset ---
+  data_iter = iter(data_lib.create_dataset(CONFIG))
+  fixed_batch: list[dict[str, Any]] | None = None
+  if OVERFIT:
+    fixed_batch = [next(data_iter) for _ in range(NUM_PROMPTS)]
+    logger.info(
+        '[overfit] captured %d fixed prompts; will reuse for every step',
+        len(fixed_batch),
+    )
+  elif restored_rollout_step:
+    prompts_to_skip = restored_rollout_step * NUM_PROMPTS
+    logger.info(
+        '[resume] fast-forwarding local dataset by %d prompts for %d rollouts',
+        prompts_to_skip,
+        restored_rollout_step,
+    )
+    for _ in range(prompts_to_skip):
+      next(data_iter)
+
+  # --- Checkpoint manager (process-0 writes; others participate in collective save) ---
+  # Smoke gates can disable model/optimizer checkpoints entirely while still
+  # retaining the small run manifest in CKPT_DIR for semantic evidence.
+  ckpt_mgr = tracking.create_checkpoint_manager(CONFIG)
+  if ckpt_mgr is None:
+    logger.info('[checkpoint] disabled for this run')
+
+  tracking.validate_wandb_append_only_resume(
+      enabled=WANDB_ENABLED,
+      checkpoint_directory=CKPT_DIR,
+      resume_directory=RESUME_FROM,
+      start_step=start_step,
+  )
+
+  # Process zero owns the W&B client; every host still computes metrics.
+  wandb = tracking.initialize_wandb(
+      CONFIG,
+      is_primary=is_primary,
+      run_id=WANDB_RUN_ID,
+      resume=WANDB_RESUME,
+      optimizer_updates_per_rollout=optimizer_updates_per_outer_step,
+  )
+  if wandb is not None:
+    logger.info('[wandb] logging to project=%s name=%s id=%s resume=%s',
+                os.environ.get('WANDB_PROJECT', 'qwen3vl-grpo-verify'),
+                WANDB_RUN_NAME,
+                wandb.run.id if wandb.run is not None else WANDB_RUN_ID,
+                WANDB_RESUME if WANDB_RUN_ID else None)
+  # Continue the optimizer and rollout counters from the full checkpoint.
+  if start_step:
+    logger.info(
+        '[resume] continuing from step %d -> %d; total_updates=%d',
+        start_step,
+        MAX_STEPS,
+        total_updates,
+    )
+
+  rollout_step_iterator = itertools.count(restored_rollout_step + 1)
+  for step in rollout_step_iterator:
+    if total_updates >= MAX_STEPS:
+      break
+    outer_step_start = time.perf_counter()
+    # 1. Sample NUM_PROMPTS prompts on each process (or reuse the fixed
+    # batch when running in overfit mode).
+    if fixed_batch is not None:
+      batch = fixed_batch
+    else:
+      batch = [next(data_iter) for _ in range(NUM_PROMPTS)]
+
+    # 2. Tile to NUM_GENERATIONS per prompt.
+    questions = [b['question'] for b in batch for _ in range(NUM_GENERATIONS)]
+    images = [b['image'] for b in batch for _ in range(NUM_GENERATIONS)]
+    labels = [b['label'] for b in batch for _ in range(NUM_GENERATIONS)]
+    prompt_strs = [
+        data_lib.apply_chat_template(processor, question, SYSTEM_PROMPT)
+        for question in questions
+    ]
+
+    # 3. Rollout. Vary the seed per step so we actually explore — without
+    # this the sampler is deterministic and overfit mode (fixed prompts)
+    # would loop at the same completions forever.
+    rollout_config.seed = step
+    logger.info('[step %d] rolling out %d completions', step, len(prompt_strs))
+    _t_roll = time.perf_counter()
+    stop_rollout_heartbeat = runtime_lib.start_rollout_heartbeat(step)
+    try:
+      rollout_out = runtime_lib.generate_in_chunks(
+          rollout,
+          prompt_strs,
+          images,
+          rollout_config,
+          rollout_num_splits,
+          step,
+      )
+    finally:
+      stop_rollout_heartbeat()
+    logger.info(
+      '[step %d] before rollout drain proc=%d/%d',
+      step,
+      jax.process_index(),
+      jax.process_count(),
+    )
+
+    runtime_lib.block_until_ready({
+      'tokens': rollout_out.tokens,
+      'prompt_tokens': rollout_out.left_padded_prompt_tokens,
+    })
+    local_rollout_sec = time.perf_counter() - _t_roll
+
+    logger.info(
+        '[step %d] local rollout complete sec=%.2f proc=%d/%d',
+        step,
+        local_rollout_sec,
+        jax.process_index(),
+        jax.process_count(),
+    )
+    local_barrier_sec = runtime_lib.post_rollout_barrier(CONFIG, step)
+
+    logger.info(
+        '[step %d] all hosts completed rollout; local_rollout_sec=%.2f',
+        step,
+        local_rollout_sec,
+    )
+    # 3b. One-time cluster-wide assertion that every host padded the
+    # prompt to the same forced length. The Phase 4 silent-death failure
+    # mode was per-process prompt-length divergence → different compiled
+    # decode graphs → the run hangs ~7 min in with no traceback. This
+    # check makes the regression loud at step 1 instead of silent later.
+    if step == 1:
+      local_len = jnp.asarray(rollout_out.prompt_seq_len, dtype=jnp.int32)
+      all_lens = multihost_utils.process_allgather(local_len)
+      all_lens_np = np.asarray(all_lens)
+      if not np.all(all_lens_np == ROLLOUT_PROMPT_LEN):
+        raise RuntimeError(
+            f'prompt_seq_len mismatch across hosts: got {all_lens_np.tolist()},'
+            f' expected {ROLLOUT_PROMPT_LEN}. Sampler is no longer respecting'
+            ' forced_prompt_length — multi-host SPMD will silent-die.'
+        )
+      logger.info(
+          '[step 1] prompt_seq_len OK across %d hosts: %d',
+          int(all_lens_np.size),
+          ROLLOUT_PROMPT_LEN,
+      )
+
+    # 4. Score. Keep the answer reward at its native scale and apply the
+    # configurable weight to the format reward contribution.
+    (
+        answer_rewards,
+        raw_format_rewards,
+        format_rewards,
+        rewards,
+    ) = data_lib.score_completions(
+        questions,
+        rollout_out.text,
+        labels,
+        FORMAT_REWARD_WEIGHT,
+    )
+    if step == 1 and is_primary:
+      logger.info(
+          '[reward] raw_format_unique=%s format_reward_weight=%.4g',
+          np.unique(raw_format_rewards).tolist(),
+          FORMAT_REWARD_WEIGHT,
+      )
+    completion_lengths = np.asarray(
+        [len(tokens) for tokens in rollout_out.tokens], dtype=np.float32
+    )
+    completion_terminated = getattr(rollout_out, 'terminated', None)
+    if completion_terminated is None:
+      # Generic rollout engines do not yet expose finish reasons. A completion
+      # shorter than the generation cap is the best available EOS proxy.
+      completion_terminated = completion_lengths < MAX_NEW_TOKENS
+    completion_terminated = np.asarray(
+        completion_terminated, dtype=np.float32
+    )
+    pad_id = processor.tokenizer.pad_token_id
+    if pad_id is None:
+      pad_id = processor.tokenizer.eos_token_id
+    local_prompt_token_count = int(np.sum(
+        np.asarray(rollout_out.left_padded_prompt_tokens) != pad_id
+    ))
+
+    data_lib.dump_step_samples(
+        CONFIG,
+        step,
+        batch,
+        prompt_strs,
+        rollout_out.text,
+        answer_rewards,
+        format_rewards,
+        rewards,
+    )
+
+    # Diagnostic: show what the model actually produced for the first
+    # completion so we can tell empty/truncated/no-format apart.
+    if is_primary:
+      _first = rollout_out.text[0] if rollout_out.text else ''
+      logger.info(
+          '[step %d] completion[0] len=%d label=%r ans_r=%.2f fmt_r=%.2f'
+          ' text=%r',
+          step,
+          len(_first),
+          labels[0],
+          float(answer_rewards[0]),
+          float(format_rewards[0]),
+          _first[:300],
+      )
+
+    # 5. Group-relative advantages: (r - mean) / (sample std + 1e-4).
+    grouped = rewards.reshape(NUM_PROMPTS, NUM_GENERATIONS)
+    std = grouped.std(axis=-1, ddof=1, keepdims=True)
+    advantages_np = training.compute_advantages(rewards, NUM_GENERATIONS)
+
+    logger.info(
+        '[step %d] rewards mean=%.3f min=%.3f max=%.3f advantages |range|=[%.3f, %.3f]',
+        step,
+        float(rewards.mean()),
+        float(rewards.min()),
+        float(rewards.max()),
+        float(advantages_np.min()),
+        float(advantages_np.max()),
+    )
+
+    # 6. Split into logical prompt mini-batches. Each logical batch may be
+    # split by completion purely for memory; those micro-batch
+    # gradients are weighted and summed before one optimizer update.
+    mini_bs = local_batch_size // num_splits
+    chunks = []
+    for i in range(num_splits):
+      lo, hi = i * mini_bs, (i + 1) * mini_bs
+      micro_chunks = []
+      for micro_lo in range(lo, hi, completion_micro_batch_size):
+        micro_hi = min(micro_lo + completion_micro_batch_size, hi)
+        encoded = data_lib.build_exact_trajectory(
+            processor,
+            prompt_strs[micro_lo:micro_hi],
+            images[micro_lo:micro_hi],
+            np.asarray(
+                rollout_out.left_padded_prompt_tokens[micro_lo:micro_hi]
+            ),
+            rollout_out.tokens[micro_lo:micro_hi],
+            vcfg=config.vision_config,
+            max_seq_len=MAX_SEQ_LEN,
+        )
+        micro_chunks.append({
+            'encoded': encoded,
+            'advantages': jnp.array(
+                advantages_np[micro_lo:micro_hi], dtype=jnp.float32
+            ),
+        })
+        if ROLLOUT_ENGINE == 'vllm' and NUM_ITERATIONS > 1:
+          if rollout_out.logprobs is None:
+            raise RuntimeError(
+                'tunix-v1 with vLLM and NUM_ITERATIONS>1 requires sampled '
+                'behavior log-probabilities, but rollout returned none.'
+            )
+          micro_chunks[-1]['sampled_old_logps'] = jnp.asarray(
+              data_lib.align_completion_logps(
+                  rollout_out.logprobs[micro_lo:micro_hi],
+                  encoded.completion_mask,
+              )
+          )
+      scales = training.completion_microbatch_loss_scales(
+          [micro['encoded'].completion_mask for micro in micro_chunks],
+          LOSS_AGG_MODE,
+      )
+      for micro, loss_scale in zip(micro_chunks, scales):
+        micro['loss_scale'] = jnp.asarray(loss_scale, dtype=jnp.float32)
+      chunks.append({'micro_chunks': micro_chunks})
+
+    # 6b. Behavior-policy and reference-policy logps are computed once before
+    # any update from this rollout. A one-update rollout uses Tunix's stopped-
+    # gradient current-policy shortcut; every multi-update rollout caches the
+    # behavior policy so later updates retain the original PPO denominator.
+    needs_old_logps = optimizer_updates_per_outer_step > 1
+    needs_ref_logps = KL_COEFF > 0
+    if needs_old_logps or needs_ref_logps:
+      with mesh:
+        for c in chunks:
+          for logps_chunk in c['micro_chunks']:
+            e = logps_chunk['encoded']
+            logps_kwargs = dict(
+                input_tokens=jnp.array(e.input_tokens),
+                positions=jnp.array(e.positions),
+                pixel_values=jnp.array(e.pixel_values, dtype=jnp.bfloat16),
+                vision_grid=e.vision_grid,
+                padding_mask=jnp.array(e.input_mask).astype(jnp.bool_),
+            )
+            logps_chunk['old_logps'] = (
+                logps_chunk.get('sampled_old_logps')
+                if needs_old_logps
+                and logps_chunk.get('sampled_old_logps') is not None
+                else (
+                    training.logps_step(model, **logps_kwargs)
+                    if needs_old_logps
+                    else None
+                )
+            )
+            logps_chunk['ref_logps'] = (
+                training.logps_step(ref_model, **logps_kwargs)
+                if ref_model is not None
+                else None
+            )
+
+    # 7. Sequential logical prompt-batch updates, all from this one rollout.
+    # Completion micro-batches are accumulated into one gradient before each
+    # AdamW call, so total_updates advances exactly once per logical batch.
+    last_loss = None
+    last_lr = float(lr_fn(total_updates))
+    local_train_records = [] if WANDB_ENABLED else None
+    entropy_sample_this_rollout = (
+        WANDB_ENABLED
+        and tracking.entropy_is_due(
+            step, WANDB_ENTROPY_EVERY_N_ROLLOUTS
+        )
+    )
+    local_entropy_stats = {
+        'sum': 0.0, 'count': 0.0, 'min': np.inf, 'max': -np.inf,
+        'completion_count': 0.0,
+    }
+    reached_update_limit = False
+    local_train_start = time.perf_counter()
+    with mesh:
+      iteration_chunks = []
+      for iteration_idx in range(NUM_ITERATIONS):
+        chunk_indices = np.arange(len(chunks))
+        if DATA_SHUFFLE_SEED is not None:
+          shuffle_rng = np.random.default_rng(
+              np.random.SeedSequence([
+                  DATA_SHUFFLE_SEED, step, iteration_idx
+              ])
+          )
+          shuffle_rng.shuffle(chunk_indices)
+        iteration_chunks.extend(
+            (iteration_idx, int(chunk_idx), chunks[int(chunk_idx)])
+            for chunk_idx in chunk_indices
+        )
+      for iteration_idx, chunk_idx, c in iteration_chunks:
+        if total_updates >= MAX_STEPS:
+          reached_update_limit = True
+          break
+        update_start = time.perf_counter()
+        logical_loss = jnp.asarray(0.0, dtype=jnp.float32)
+        logical_aux = None
+        logical_grads = None
+        for micro in c['micro_chunks']:
+          e = micro['encoded']
+          common_kwargs = dict(
+              input_tokens=jnp.array(e.input_tokens),
+              positions=jnp.array(e.positions),
+              pixel_values=jnp.array(e.pixel_values, dtype=jnp.bfloat16),
+              vision_grid=e.vision_grid,
+              padding_mask=jnp.array(e.input_mask).astype(jnp.bool_),
+              completion_mask=jnp.array(e.completion_mask),
+              advantages=micro['advantages'],
+          )
+          if (
+              entropy_sample_this_rollout
+              and iteration_idx == 0
+              and chunk_idx == 0
+          ):
+            esum, ecount, emin, emax = training.entropy_step(
+                model,
+                input_tokens=common_kwargs['input_tokens'],
+                positions=common_kwargs['positions'],
+                pixel_values=common_kwargs['pixel_values'],
+                vision_grid=common_kwargs['vision_grid'],
+                padding_mask=common_kwargs['padding_mask'],
+                completion_mask=common_kwargs['completion_mask'],
+            )
+            local_entropy_stats['sum'] += float(esum)
+            local_entropy_stats['count'] += float(ecount)
+            local_entropy_stats['min'] = min(
+                local_entropy_stats['min'], float(emin)
+            )
+            local_entropy_stats['max'] = max(
+                local_entropy_stats['max'], float(emax)
+            )
+            local_entropy_stats['completion_count'] += int(
+                np.asarray(e.completion_mask).shape[0]
+            )
+          micro_loss, micro_aux, micro_grads = training.completion_grad_step(
+              model,
+              **common_kwargs,
+              old_per_token_logps=micro.get('old_logps'),
+              ref_per_token_logps=micro.get('ref_logps'),
+              clip_eps_low=CLIP_EPS_LOW,
+              clip_eps_high=CLIP_EPS_HIGH,
+              kl_coeff=KL_COEFF,
+              loss_agg_mode=LOSS_AGG_MODE,
+              log_metrics=WANDB_ENABLED,
+          )
+          loss_scale = micro['loss_scale']
+          scaled_grads = jax.tree.map(
+              lambda gradient: gradient * loss_scale, micro_grads
+          )
+          logical_grads = (
+              scaled_grads
+              if logical_grads is None
+              else jax.tree.map(
+                  lambda accumulated, current: accumulated + current,
+                  logical_grads,
+                  scaled_grads,
+              )
+          )
+          logical_loss = logical_loss + micro_loss * loss_scale
+          logical_aux = tracking.merge_objective_aux(
+              logical_aux, micro_aux, loss_scale
+          )
+        last_loss = logical_loss
+        aux = logical_aux
+        gnorm = training.apply_completion_grads(
+            model, optimizer, logical_grads
+        )
+        # The AdamW transformation uses the LR at the current update count.
+        last_lr = float(lr_fn(total_updates))
+        total_updates += 1
+        logger.info(
+            '[step %d] optimizer_step=%d iteration=%d/%d '
+            'logical_prompt_chunk=%d/%d',
+            step,
+            total_updates,
+            iteration_idx + 1,
+            NUM_ITERATIONS,
+            chunk_idx + 1,
+            len(chunks),
+        )
+        if WANDB_ENABLED:
+          aux_h = {key: float(value) for key, value in aux.items()}
+          token_count = aux_h['metric_token_count']
+          loss_weight = (
+              token_count
+              if LOSS_AGG_MODE == 'token-mean'
+              else aux_h['metric_completion_count']
+          )
+          grad_norm_h = float(gnorm)
+          grad_clip_scale = (
+              1.0 if GRAD_CLIP <= 0
+              else min(1.0, GRAD_CLIP / max(grad_norm_h, 1e-12))
+          )
+          record = {
+              key: aux_h[key]
+              for key in tracking.TRAIN_HOST_FIELDS
+              if key.startswith('metric_')
+          }
+          record.update({
+              'optimizer_step': total_updates,
+              'rollout_step': step,
+              'loss_numerator': float(last_loss) * loss_weight,
+              'policy_loss_numerator': (
+                  aux_h['policy_loss'] * loss_weight
+              ),
+              'kl_penalty_loss_numerator': (
+                  aux_h['kl_penalty_loss'] * loss_weight
+              ),
+              'loss_weight': loss_weight,
+              'grad_norm': grad_norm_h,
+              'grad_clip_scale': grad_clip_scale,
+              'lr': last_lr,
+              'update_sec': time.perf_counter() - update_start,
+          })
+          local_train_records.append(record)
+    local_train_sec = time.perf_counter() - local_train_start
+    global_train_records = None
+    gathered_metrics = None
+    if WANDB_ENABLED:
+      # One aligned TPU collective after every host has finished all updates,
+      # before any host starts local rollout-model synchronization.
+      local_payload = {
+          'train': jnp.asarray(
+              tracking.pack_train_records(local_train_records)
+          ),
+          'rewards': jnp.asarray(rewards),
+          'answer_rewards': jnp.asarray(answer_rewards),
+          'raw_format_rewards': jnp.asarray(raw_format_rewards),
+          'weighted_format_rewards': jnp.asarray(format_rewards),
+          'advantages': jnp.asarray(advantages_np),
+          'group_stds': jnp.asarray(std.reshape(-1)),
+          'completion_lengths': jnp.asarray(completion_lengths),
+          'terminated': jnp.asarray(completion_terminated),
+          'prompt_token_count': jnp.asarray(
+              local_prompt_token_count, dtype=jnp.float32
+          ),
+          'entropy': jnp.asarray([
+              local_entropy_stats['sum'], local_entropy_stats['count'],
+              local_entropy_stats['min'], local_entropy_stats['max'],
+              local_entropy_stats['completion_count'],
+          ], dtype=jnp.float32),
+      }
+      gathered_metrics = multihost_utils.process_allgather(local_payload)
+      if is_primary:
+        global_train_records = (
+            tracking.aggregate_gathered_train_records(
+                gathered_metrics['train'], beta=KL_COEFF
+            )
+        )
+    actor_params = nnx.state(model, nnx.Param)
+
+    # Ensure the global-mesh training update has completed before starting
+    # a copy into the local rollout mesh.
+    logger.info('[step %d] syncing rollout weights', step)
+    sync_start = time.perf_counter()
+    runtime_lib.block_until_ready(actor_params)
+    rollout.sync_from_actor(actor_params)
+
+    # Ensure rollout weights are ready before the next generation step.
+    logger.info('[step %d] draining train work', step)
+    if ROLLOUT_ENGINE != 'vllm':
+      runtime_lib.block_until_ready(nnx.state(rollout_model, nnx.Param))
+    local_sync_sec = time.perf_counter() - sync_start
+    local_total_step_sec = time.perf_counter() - outer_step_start
+    host_timings = runtime_lib.gather_post_sync_timings(CONFIG, step, {
+        'rollout': local_rollout_sec,
+        'barrier': local_barrier_sec,
+        'train': local_train_sec,
+        'synchronization': local_sync_sec,
+        'total_step': local_total_step_sec,
+    }) if WANDB_ENABLED else None
+    logger.info(
+        '[step %d] optimizer_step=%d loss=%.4f',
+        step,
+        total_updates,
+        float(last_loss),
+    )
+    if WANDB_ENABLED and is_primary and wandb is not None:
+      rollout_metrics = tracking.aggregate_rollout_metrics(
+          rewards=np.asarray(gathered_metrics['rewards']).reshape(-1),
+          answer_rewards=np.asarray(
+              gathered_metrics['answer_rewards']
+          ).reshape(-1),
+          raw_format_rewards=np.asarray(
+              gathered_metrics['raw_format_rewards']
+          ).reshape(-1),
+          weighted_format_rewards=np.asarray(
+              gathered_metrics['weighted_format_rewards']
+          ).reshape(-1),
+          advantages=np.asarray(
+              gathered_metrics['advantages']
+          ).reshape(-1),
+          group_reward_stds=np.asarray(
+              gathered_metrics['group_stds']
+          ).reshape(-1),
+          completion_lengths=np.asarray(
+              gathered_metrics['completion_lengths']
+          ).reshape(-1),
+          terminated=np.asarray(
+              gathered_metrics['terminated']
+          ).reshape(-1).astype(bool),
+          prompt_token_count=int(np.asarray(
+              gathered_metrics['prompt_token_count']
+          ).sum()),
+          timings={
+              name: [host[name] for host in host_timings]
+              for name in host_timings[0]
+          },
+      )
+      entropy_global = np.asarray(gathered_metrics['entropy'])
+      entropy_count = float(entropy_global[..., 1].sum())
+      if entropy_count > 0:
+        rollout_metrics.update({
+            'policy/entropy_sampled/mean': (
+                float(entropy_global[..., 0].sum()) / entropy_count
+            ),
+            'policy/entropy_sampled/min': float(
+                entropy_global[..., 2].min()
+            ),
+            'policy/entropy_sampled/max': float(
+                entropy_global[..., 3].max()
+            ),
+            'policy/entropy_sampled/token_count': entropy_count,
+            'policy/entropy_sampled/completion_count': float(
+                entropy_global[..., 4].sum()
+            ),
+        })
+      tracking.log_rollout_updates(
+          wandb, global_train_records, rollout_metrics
+      )
+      wandb_step = int(global_train_records[-1]['optimizer_step'])
+      logger.info(
+          '[wandb] global rollout=%d updates=%d..%d completions=%d '
+          'entropy_completions=%d',
+          step,
+          int(global_train_records[0]['optimizer_step']),
+          wandb_step,
+          int(rollout_metrics['completion/count']),
+          int(rollout_metrics.get(
+              'policy/entropy_sampled/completion_count', 0
+          )),
+      )
+      try:
+        tracking.write_int_file(
+            CKPT_DIR, WANDB_LOGGED_UNTIL_FILENAME, wandb_step
+        )
+      except OSError as e:
+        logger.warning(
+            '[wandb] failed to save logged-step watermark in %s: %s',
+            CKPT_DIR, e,
+        )
+
+    # 7b. Characterize peak HBM after step 1 (rollout + train step both
+    # done) so we know our margin to OOM. Cheap; one-shot.
+    if step == 1:
+      show_hbm_usage()
+
+    # Save checkpoint at the configured cadence, plus always save the last
+    # step even when MAX_STEPS is not a multiple of the cadence.
+    checkpoint_step = total_updates
+    should_save_ckpt = not DISABLE_CHECKPOINTS and (
+        checkpoint_step % CKPT_EVERY_N_STEPS == 0
+        or checkpoint_step == MAX_STEPS
+    )
+    if should_save_ckpt:
+      force_ckpt_save = (
+          checkpoint_step == MAX_STEPS
+          and checkpoint_step % CKPT_EVERY_N_STEPS != 0
+      )
+      logger.info(
+          '[step %d] saving checkpoint optimizer_step=%d',
+          step,
+          checkpoint_step,
+      )
+      assert ckpt_mgr is not None
+      tracking.save_full_state(
+          ckpt_mgr,
+          step=checkpoint_step,
+          rollout_step=step,
+          model=model,
+          optimizer=optimizer,
+          force=force_ckpt_save,
+      )
+    if reached_update_limit:
+      break
+
+  if ckpt_mgr is not None:
+    ckpt_mgr.close()
+  if wandb is not None:
+    wandb.finish()
+  if DISABLE_CHECKPOINTS:
+    logger.info(
+        'GRPO smoke complete. Checkpointing disabled; run metadata in %s',
+        CKPT_DIR,
+    )
+  else:
+    logger.info('GRPO smoke complete. Checkpoints in %s', CKPT_DIR)

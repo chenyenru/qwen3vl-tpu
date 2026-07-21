@@ -82,7 +82,7 @@ RUN_NAME=qwen3vl8b_diag_D_G4_split_fsdp_prefill_20260715T213016Z
 QWEN3VL_NUM_PROMPTS=2
 QWEN3VL_NUM_GENERATIONS=4
 QWEN3VL_MAX_STEPS=1
-QWEN3VL_MINI_BATCH_SIZE=8
+QWEN3VL_TRAIN_MICRO_BATCH_SIZE=16
 QWEN3VL_ROLLOUT_BATCH_SIZE=4
 QWEN3VL_ROLLOUT_FSDP=1
 QWEN3VL_DUMP_ROLLOUT_INPUTS=/tmp/qwen3vl_rollout_debug
@@ -104,7 +104,7 @@ GRPO smoke complete
 
 Worker 1 and worker 3 were checked directly after the run. Both reached
 `local rollout complete`, `BARRIER EXIT`, `loss=0.0000`, and
-`GRPO smoke complete`; neither had a live `qwen3vl.grpo_example` process
+`GRPO smoke complete`; neither had a live `python -m qwen3vl.grpo` process
 afterwards.
 
 The smoke result means the chunked vanilla rollout path is not inherently

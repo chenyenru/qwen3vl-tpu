@@ -97,13 +97,13 @@ The trainer enforces these; warn the human before they tweak related knobs.
 | `JAX does not support per-request seed` | known; rollout passes `seed=None`. |
 | Slow cold start every run | `$JAX_COMPILATION_CACHE_DIR` must be a `gs://` URL, not a gcsfuse path. |
 | Checkpoints missing | `$BUCKET_MOUNT` gcsfuse mount absent on workers. |
-| `pkill -f grpo_example` kills your shell | use the bracket trick: `pkill -9 -f "[g]rpo_example"`. |
+| `pkill -f qwen3vl.grpo` kills your shell | anchor the exact trainer command: `pkill -9 -f '^/home/rebecca/\.venvs/qwen3vl-grpo-vllm/bin/python -m qwen3vl\.grpo$'`. |
 | `vendor/<name>` is empty / import fails right after clone | forgot `--recurse-submodules` or `git submodule update --init --recursive`. |
 
 ## Source to read when debugging deeper (in this repo + its submodules)
 
-- Trainer: `qwen3vl/grpo_example.py` (engine switch, mesh, overfit logic) —
-  this repo's own code, not inside a submodule.
+- Trainer: `qwen3vl/grpo/` (`config`, `data`, `runtime`, `training`, `tracking`,
+  and the high-level `runner`) — this repo's own code, not a submodule.
 - Rollouts: `qwen3vl/rollout/qwen3vl_vanilla_rollout.py` (this repo) and
   `vendor/tunix/tunix/rl/rollout/vllm_rollout.py` (framework-level, in tunix).
 - vLLM weight map: `qwen3vl/mapping_vllm_jax.py`.

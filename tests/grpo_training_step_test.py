@@ -8,7 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 
-from qwen3vl import grpo_example
+from qwen3vl.grpo import training
 
 
 class _TinyPolicy(nnx.Module):
@@ -64,7 +64,7 @@ def test_weighted_completion_microbatches_match_unsplit_optimizer_update() -> No
       split_model, optax.sgd(0.1), wrt=nnx.Param
   )
 
-  grpo_example._train_step(
+  training.train_step(
       full_model,
       full_optimizer,
       **_inputs(),
@@ -72,12 +72,11 @@ def test_weighted_completion_microbatches_match_unsplit_optimizer_update() -> No
       clip_eps_high=0.2,
       kl_coeff=0.0,
       loss_agg_mode='sequence-mean-token-mean',
-      tunix_v1=True,
   )
 
   accumulated_grads = None
   for row in range(2):
-    _, _, grads = grpo_example._completion_grad_step(
+    _, _, grads = training.completion_grad_step(
         split_model,
         **_inputs(slice(row, row + 1)),
         clip_eps_low=0.2,
@@ -95,7 +94,7 @@ def test_weighted_completion_microbatches_match_unsplit_optimizer_update() -> No
             grads,
         )
     )
-  grpo_example._apply_completion_grads(
+  training.apply_completion_grads(
       split_model, split_optimizer, accumulated_grads
   )
 
