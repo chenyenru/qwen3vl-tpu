@@ -117,12 +117,18 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
         rollout_config.max_tokens_to_generate,
     )
     images = kwargs.get('images')
+    row_seeds = kwargs.get('row_seeds')
     if images is None:
       images = self.consume_pending_images()
     if images is not None and len(images) != len(prompts):
       raise ValueError(
           f'Number of images ({len(images)}) must match number of prompts'
           f' ({len(prompts)}).'
+      )
+    if row_seeds is not None and len(row_seeds) != len(prompts):
+      raise ValueError(
+          f'Number of row seeds ({len(row_seeds)}) must match number of '
+          f'prompts ({len(prompts)}).'
       )
 
     top_p = rollout_config.top_p
@@ -165,6 +171,7 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
         top_k=top_k,
         eos_tokens=rollout_config.eos_tokens,
         seed=seed_int,
+        row_seeds=row_seeds,
         # Multi-host SPMD requires every process to compile the same
         # decode graph; passing a forced length pads all prompts to the
         # same multiple-of-128 boundary regardless of local data shard.

@@ -682,8 +682,20 @@ class Qwen3VLSampler:
     if mode == 'greedy':
       return jnp.argmax(logits_1d, axis=-1), seed
 
-    key = jax.random.fold_in(seed, step)
-    new_seed = jax.random.fold_in(seed, step + 1)
+    # The normal training path supplies one PRNG key for the whole batch.
+    # Standalone pass@k evaluation can instead supply one key per candidate so
+    # batching does not change the stable (checkpoint, document, candidate)
+    # seed contract.  Keep the scalar-key path unchanged for training.
+    if seed.ndim == 1:
+      key = jax.random.fold_in(seed, step)
+      new_seed = jax.random.fold_in(seed, step + 1)
+    elif seed.ndim == 2:
+      key = jax.vmap(lambda row_key: jax.random.fold_in(row_key, step))(seed)
+      new_seed = jax.vmap(
+          lambda row_key: jax.random.fold_in(row_key, step + 1)
+      )(seed)
+    else:
+      raise ValueError(f'seed must have rank 1 or 2; got shape {seed.shape}.')
     probs = jax.nn.softmax(logits_1d.astype(jnp.float32) / temperature, axis=-1)
     k = probs.shape[-1] if top_k is None else top_k
     probs_sorted, indices = jax.lax.top_k(probs, k=k)
@@ -691,7 +703,11 @@ class Qwen3VLSampler:
     mask = cumsum - probs_sorted > top_p
     probs_sorted = jnp.where(mask, 0.0, probs_sorted)
     probs_sorted = probs_sorted / jnp.sum(probs_sorted, axis=-1, keepdims=True)
-    sampled = jax.random.categorical(key, jnp.log(probs_sorted + 1e-10))
+    log_probs = jnp.log(probs_sorted + 1e-10)
+    if key.ndim == 1:
+      sampled = jax.random.categorical(key, log_probs)
+    else:
+      sampled = jax.vmap(jax.random.categorical)(key, log_probs)
     next_token = jnp.take_along_axis(indices, sampled[:, None], axis=-1)[:, 0]
     return next_token, new_seed
 
@@ -710,6 +726,7 @@ class Qwen3VLSampler:
       eos_tokens: Sequence[int] | None = None,
       forbidden_tokens: Sequence[int] | None = None,
       seed: int = 0,
+      row_seeds: Sequence[int] | None = None,
       forced_prompt_length: int | None = None,
       forced_vision_length: int | None = None,
       forced_vision_windows: int | None = None,
@@ -746,7 +763,16 @@ class Qwen3VLSampler:
 
     sampling_mode = 'top_p' if top_p is not None else 'greedy'
     forbidden_token_ids = tuple(forbidden_tokens) if forbidden_tokens else None
-    rng = jax.random.PRNGKey(seed)
+    if row_seeds is None:
+      rng = jax.random.PRNGKey(seed)
+    else:
+      seed_values = np.asarray(row_seeds, dtype=np.uint32)
+      if seed_values.shape != (len(prompts),):
+        raise ValueError(
+            'row_seeds must contain exactly one seed per prompt; got '
+            f'{seed_values.shape} for {len(prompts)} prompts.'
+        )
+      rng = jax.vmap(jax.random.PRNGKey)(jnp.asarray(seed_values))
 
     eos_id = self._tokenizer.eos_token_id
     eos_ids = jnp.array(eos_tokens if eos_tokens else [eos_id])
