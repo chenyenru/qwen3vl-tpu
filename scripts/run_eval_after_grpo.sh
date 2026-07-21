@@ -61,7 +61,7 @@ fi
 # Query every worker in one fan-out. Exact one-word status lines make the
 # aggregate output countable even though gcloud interleaves worker output.
 remote_complete="GRPO smoke complete. Checkpoints in $CHECKPOINT_DIR"
-remote_status_cmd="if pgrep -af 'qwen3vl[.]grpo_example' >/dev/null; then echo TRAINING; elif grep -Fq '$remote_complete' '$TRAIN_LOG'; then echo COMPLETE; else echo FAILED; fi"
+remote_status_cmd="if pgrep -af '^/home/rebecca/\\.venvs/qwen3vl-grpo-vllm/bin/python -m qwen3vl[.]grpo$' >/dev/null; then echo TRAINING; elif grep -Fq '$remote_complete' '$TRAIN_LOG'; then echo COMPLETE; else echo FAILED; fi"
 
 while true; do
   set +e

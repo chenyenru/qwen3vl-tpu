@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
-import ast
 import importlib.util
 import json
 from pathlib import Path
 import tempfile
+import threading
+import time
 import types
 import unittest
 from unittest import mock
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 
 from qwen3vl import chartqa_passk
+from qwen3vl.grpo.config import DEFAULT_SYSTEM_PROMPT
+from qwen3vl import sampler as sampler_lib
 from qwen3vl.rollout import qwen3vl_vanilla_rollout
 
 
@@ -26,12 +31,18 @@ _SPEC.loader.exec_module(evaluator)
 
 
 class _FakeImage:
+  copy_count = 0
+
   def convert(self, mode):
     self.convert_mode = mode
     return self
 
   def resize(self, size):
     self.resize_size = size
+    return self
+
+  def copy(self):
+    type(self).copy_count += 1
     return self
 
 
@@ -45,6 +56,8 @@ class _FakeProcessor:
 class _FakeRollout:
   def __init__(self):
     self.seeds = []
+    self.batch_sizes = []
+    self.row_seed_arguments = []
 
   def pad_id(self):
     return 0
@@ -52,24 +65,79 @@ class _FakeRollout:
   def eos_id(self):
     return 2
 
-  def generate(self, prompts, rollout_config, images):
-    self.seeds.append(int(rollout_config.seed))
-    index = len(self.seeds) - 1
-    text = '<answer>100</answer>' if index == 0 else '<answer>104</answer>'
+  def generate(self, prompts, rollout_config, images, row_seeds=None):
+    self.row_seed_arguments.append(row_seeds)
+    row_seeds = list(row_seeds or [int(rollout_config.seed)])
+    if len(row_seeds) == 1 and len(prompts) > 1:
+      row_seeds *= len(prompts)
+    assert len(prompts) == len(images) == len(row_seeds)
+    start = len(self.seeds)
+    self.seeds.extend(int(seed) for seed in row_seeds)
+    self.batch_sizes.append(len(prompts))
+    texts = [
+        '<answer>100</answer>' if start + row == 0
+        else '<answer>104</answer>'
+        for row in range(len(prompts))
+    ]
     return qwen3vl_vanilla_rollout.Qwen3VLRolloutOutput(
-        text=[text],
+        text=texts,
         logits=None,
-        tokens=[np.asarray([10 + index, 11 + index], dtype=np.int32)],
+        tokens=[
+            np.asarray([10 + start + row, 11 + start + row], dtype=np.int32)
+            for row in range(len(prompts))
+        ],
+        left_padded_prompt_tokens=np.ones(
+            (len(prompts), rollout_config.max_prompt_length), dtype=np.int32
+        ),
+        logprobs=None,
+        prompt_seq_len=rollout_config.max_prompt_length,
+        terminated=[start + row == 0 for row in range(len(prompts))],
+    )
+
+
+class _FakeScalarLane:
+  def __init__(self, lane_index):
+    self.lane_index = lane_index
+    self.calls = []
+    self._lock = threading.Lock()
+
+  def pad_id(self):
+    return 0
+
+  def eos_id(self):
+    return 2
+
+  def generate(self, prompts, rollout_config, images, **kwargs):
+    assert len(prompts) == len(images) == 1
+    assert not kwargs
+    seed = int(rollout_config.seed)
+    with self._lock:
+      self.calls.append((seed, len(prompts)))
+    # Deliberately finish higher-numbered lanes first. The evaluator must
+    # still serialize candidates in candidate-index order.
+    time.sleep(0.004 * (3 - self.lane_index))
+    token = seed % 10000
+    return qwen3vl_vanilla_rollout.Qwen3VLRolloutOutput(
+        text=[f'<answer>{token}</answer>'],
+        logits=None,
+        tokens=[np.asarray([token], dtype=np.int32)],
         left_padded_prompt_tokens=np.ones(
             (1, rollout_config.max_prompt_length), dtype=np.int32
         ),
         logprobs=None,
         prompt_seq_len=rollout_config.max_prompt_length,
-        terminated=[index == 0],
+        terminated=[False],
     )
 
 
 class ChartQAPassKHelpersTest(unittest.TestCase):
+
+  def test_base_model_requires_unambiguous_synthetic_step_zero(self):
+    evaluator._validate_evaluation_steps([0], base_model_only=True)
+    with self.assertRaisesRegex(ValueError, 'requires --checkpoint-steps=0'):
+      evaluator._validate_evaluation_steps([224], base_model_only=True)
+    with self.assertRaisesRegex(ValueError, 'must be positive'):
+      evaluator._validate_evaluation_steps([0], base_model_only=False)
 
   def test_all_documents_are_partitioned_once(self):
     all_ids = []
@@ -114,12 +182,37 @@ class ChartQAPassKHelpersTest(unittest.TestCase):
     self.assertEqual(standard, [True, True, False])
     self.assertEqual(strict, [True, False, False])
 
-  def test_pass_at_k_matches_known_values(self):
-    self.assertEqual(chartqa_passk.calculate_pass_at_k(64, 0, 64), 0.0)
-    self.assertEqual(chartqa_passk.calculate_pass_at_k(64, 1, 64), 1.0)
-    self.assertAlmostEqual(
-        chartqa_passk.calculate_pass_at_k(64, 1, 1), 1 / 64
+  def test_pass_at_k_is_any_success_in_candidate_prefix(self):
+    correct = [False, False, True, False]
+    self.assertEqual(chartqa_passk.calculate_pass_at_k(correct, 1), 0.0)
+    self.assertEqual(chartqa_passk.calculate_pass_at_k(correct, 2), 0.0)
+    self.assertEqual(chartqa_passk.calculate_pass_at_k(correct, 3), 1.0)
+    self.assertEqual(chartqa_passk.calculate_pass_at_k(correct, 4), 1.0)
+
+  def test_document_pass1_matches_first_candidate_and_overall_alias(self):
+    metrics = chartqa_passk.document_metrics(
+        [False, True, True], [True, False, False]
     )
+    self.assertEqual(metrics['pass@1'], 0.0)
+    self.assertEqual(metrics['relaxed_overall'], metrics['pass@1'])
+    self.assertEqual(metrics['train_strict_pass@1'], 1.0)
+    self.assertEqual(
+        metrics['train_strict_overall'], metrics['train_strict_pass@1']
+    )
+
+  def test_stored_document_can_be_rescored_without_generation(self):
+    document = {
+        'metrics': {'pass@1': 0.5},
+        'candidates': [
+            {'standard_correct': False, 'train_strict_correct': False},
+            {'standard_correct': True, 'train_strict_correct': False},
+            {'standard_correct': False, 'train_strict_correct': True},
+        ],
+    }
+    rescored = chartqa_passk.rescore_document(document)
+    self.assertEqual(rescored['metrics']['pass@1'], 0.0)
+    self.assertEqual(rescored['metrics']['pass@3'], 1.0)
+    self.assertEqual(rescored['metrics']['train_strict_pass@3'], 1.0)
 
   def test_split_microbatch_aggregation_equals_unsplit(self):
     docs = []
@@ -235,11 +328,20 @@ class VanillaEvaluatorContractTest(unittest.TestCase):
     np.testing.assert_array_equal(restored['weight'], [3.0, 4.0])
 
   def test_completed_shard_is_retry_safe(self):
-    with mock.patch.object(evaluator, '_gcs_exists', return_value=True):
+    with (
+        mock.patch.object(evaluator, '_gcs_exists', return_value=True),
+        mock.patch.object(
+            evaluator,
+            '_download_text',
+            return_value=json.dumps({
+                'metric_semantics': chartqa_passk.METRIC_SEMANTICS
+            }),
+        ),
+    ):
       evaluator._evaluate_shard(
           args=types.SimpleNamespace(gcs_output='gs://test', total_shards=256),
           dataset=None,
-          rollout=None,
+          rollouts=None,
           rollout_config=None,
           processor=None,
           checkpoint_step=224,
@@ -294,18 +396,272 @@ class VanillaEvaluatorContractTest(unittest.TestCase):
     self.assertTrue(document['candidates'][0]['terminated'])
     self.assertFalse(document['candidates'][1]['terminated'])
 
-  def test_system_prompt_matches_grpo_example_default(self):
-    tree = ast.parse((_REPO_ROOT / 'qwen3vl' / 'grpo_example.py').read_text())
-    expected = None
-    for node in tree.body:
-      if isinstance(node, ast.Assign) and any(
-          isinstance(target, ast.Name) and target.id == 'SYSTEM_PROMPT'
-          for target in node.targets
-      ):
-        expected = ast.literal_eval(node.value.args[1])
-        break
-    self.assertIsNotNone(expected)
-    self.assertEqual(evaluator.SYSTEM_PROMPT, expected)
+  def test_candidate_batching_preserves_order_seeds_and_tail_batch(self):
+    rollout = _FakeRollout()
+    config = evaluator._make_rollout_config(types.SimpleNamespace(
+        max_new_tokens=128,
+        prompt_length=768,
+        temperature=1.0,
+        top_p=0.95,
+    ))
+    document = evaluator._evaluate_document(
+        rollout=rollout,
+        rollout_config=config,
+        processor=_FakeProcessor(),
+        item={
+            'query': 'value?',
+            'label': ['100'],
+            'human_or_machine': 0,
+            'image': _FakeImage(),
+        },
+        doc_id=3,
+        checkpoint_step=224,
+        num_candidates=5,
+        image_size=512,
+        candidate_batch_size=2,
+    )
+    expected_seeds = [
+        chartqa_passk.candidate_seed(224, 3, index) for index in range(5)
+    ]
+    self.assertEqual(rollout.batch_sizes, [2, 2, 1])
+    self.assertEqual(rollout.seeds, expected_seeds)
+    self.assertEqual(
+        [candidate['candidate_index'] for candidate in document['candidates']],
+        list(range(5)),
+    )
+    self.assertEqual(
+        [candidate['seed'] for candidate in document['candidates']],
+        expected_seeds,
+    )
+    self.assertTrue(all(
+        candidate['sampling_seed_applied']
+        for candidate in document['candidates']
+    ))
+
+  def test_vllm_batching_does_not_forward_unsupported_per_request_seeds(self):
+    rollout = _FakeRollout()
+    config = evaluator._make_rollout_config(types.SimpleNamespace(
+        max_new_tokens=128,
+        prompt_length=768,
+        temperature=1.0,
+        top_p=0.95,
+    ))
+    document = evaluator._evaluate_document(
+        rollout=rollout,
+        rollout_config=config,
+        processor=_FakeProcessor(),
+        item={
+            'query': 'value?',
+            'label': ['100'],
+            'human_or_machine': 0,
+            'image': _FakeImage(),
+        },
+        doc_id=3,
+        checkpoint_step=1760,
+        num_candidates=4,
+        image_size=512,
+        candidate_batch_size=4,
+        rollout_engine='vllm',
+        sampling_seeds_supported=False,
+    )
+    self.assertEqual(rollout.row_seed_arguments, [None])
+    self.assertFalse(any(
+        candidate['sampling_seed_applied']
+        for candidate in document['candidates']
+    ))
+
+  def test_vllm_engine_config_uses_all_local_devices(self):
+    args = types.SimpleNamespace(
+        max_new_tokens=128,
+        prompt_length=768,
+        temperature=1.0,
+        top_p=0.95,
+        vllm_hbm_utilization=0.5,
+        vllm_max_num_seqs=16,
+        vllm_max_num_batched_tokens=16384,
+    )
+    with mock.patch.object(
+        evaluator.jax, 'local_devices', return_value=[object()] * 4
+    ):
+      config = evaluator._make_vllm_engine_config(args, '/model')
+    self.assertEqual(config.tensor_parallel_size, 4)
+    self.assertEqual(config.data_parallel_size, 1)
+    self.assertEqual(config.rollout_vllm_model_version, '/model')
+    self.assertEqual(config.rollout_vllm_hf_config_path, '/model')
+    self.assertEqual(config.rollout_vllm_hbm_utilization, 0.5)
+    self.assertEqual(config.rollout_vllm_max_num_seqs, 16)
+    self.assertEqual(config.rollout_vllm_max_num_batched_tokens, 16384)
+
+  def test_scalar_lanes_keep_batch_one_seed_order_and_tail_group(self):
+    _FakeImage.copy_count = 0
+    lanes = [_FakeScalarLane(index) for index in range(4)]
+    config = evaluator._make_rollout_config(types.SimpleNamespace(
+        max_new_tokens=128,
+        prompt_length=768,
+        temperature=1.0,
+        top_p=0.95,
+    ))
+    document = evaluator._evaluate_document(
+        rollouts=lanes,
+        rollout_config=config,
+        processor=_FakeProcessor(),
+        item={
+            'query': 'value?',
+            'label': ['100'],
+            'human_or_machine': 0,
+            'image': _FakeImage(),
+        },
+        doc_id=9,
+        checkpoint_step=1760,
+        num_candidates=6,
+        image_size=512,
+    )
+    expected_seeds = [
+        chartqa_passk.candidate_seed(1760, 9, index) for index in range(6)
+    ]
+    self.assertEqual(
+        [candidate['candidate_index'] for candidate in document['candidates']],
+        list(range(6)),
+    )
+    self.assertEqual(
+        [candidate['seed'] for candidate in document['candidates']],
+        expected_seeds,
+    )
+    self.assertEqual(
+        [candidate['completion_token_ids'][0] for candidate in document['candidates']],
+        [seed % 10000 for seed in expected_seeds],
+    )
+    self.assertEqual(
+        [call for lane in lanes for call in lane.calls],
+        [
+            (expected_seeds[0], 1),
+            (expected_seeds[4], 1),
+            (expected_seeds[1], 1),
+            (expected_seeds[5], 1),
+            (expected_seeds[2], 1),
+            (expected_seeds[3], 1),
+        ],
+    )
+    self.assertEqual(_FakeImage.copy_count, 6)
+
+  def test_scalar_lane_models_receive_independent_processors(self):
+    model = object()
+    processors = [object(), object()]
+    fake_devices = [object(), object()]
+    fake_state = {'weight': np.asarray([1.0])}
+    merged_models = [object(), object()]
+    with (
+        mock.patch.object(evaluator.jax, 'local_devices', return_value=fake_devices),
+        mock.patch.object(evaluator.nnx, 'graphdef', return_value='graph'),
+        mock.patch.object(evaluator.nnx, 'state', return_value=fake_state),
+        mock.patch.object(evaluator.jax, 'device_put', side_effect=lambda state, _: state),
+        mock.patch.object(evaluator.nnx, 'merge', side_effect=merged_models),
+        mock.patch.object(evaluator, '_block_until_ready'),
+        mock.patch.object(
+            evaluator.qwen3vl_vanilla_rollout,
+            'Qwen3VLVanillaRollout',
+            side_effect=lambda model, processor, cache_config_or_size: (
+                types.SimpleNamespace(
+                    model=lambda: model,
+                    processor=processor,
+                    cache_size=cache_config_or_size,
+                )
+            ),
+        ),
+        mock.patch.object(evaluator.jax.sharding, 'SingleDeviceSharding'),
+    ):
+      rollouts, devices = evaluator._create_scalar_rollout_lanes(
+          model,
+          processors[0],
+          cache_size=1536,
+          lane_count=2,
+          lane_processors=processors,
+      )
+    self.assertEqual(devices, fake_devices)
+    self.assertIs(rollouts[0].processor, processors[0])
+    self.assertIs(rollouts[1].processor, processors[1])
+
+  def test_scalar_lanes_reject_tensor_candidate_batching(self):
+    with self.assertRaisesRegex(ValueError, 'mutually exclusive'):
+      evaluator._evaluate_document(
+          rollouts=[_FakeScalarLane(0), _FakeScalarLane(1)],
+          rollout_config=evaluator._make_rollout_config(types.SimpleNamespace(
+              max_new_tokens=128,
+              prompt_length=768,
+              temperature=1.0,
+              top_p=0.95,
+          )),
+          processor=_FakeProcessor(),
+          item={
+              'query': 'value?',
+              'label': ['100'],
+              'human_or_machine': 0,
+              'image': _FakeImage(),
+          },
+          doc_id=0,
+          checkpoint_step=1760,
+          num_candidates=2,
+          image_size=512,
+          candidate_batch_size=2,
+      )
+
+  def test_row_seed_sampling_matches_individual_candidate_sampling(self):
+    sampler = object.__new__(sampler_lib.Qwen3VLSampler)
+    logits = jnp.asarray([
+        [[0.1, 0.7, -0.2, 0.4]],
+        [[0.5, -0.1, 0.2, 0.9]],
+        [[-0.3, 0.8, 0.6, 0.0]],
+    ])
+    seeds = [17, 23, 29]
+    row_keys = jax.vmap(jax.random.PRNGKey)(jnp.asarray(seeds))
+    batched, _ = sampler._sample_token(
+        logits, 'top_p', 1.0, 0.95, None, None, row_keys, 4
+    )
+    individual = []
+    for row, seed in enumerate(seeds):
+      token, _ = sampler._sample_token(
+          logits[row:row + 1],
+          'top_p',
+          1.0,
+          0.95,
+          None,
+          None,
+          jax.random.PRNGKey(seed),
+          4,
+      )
+      individual.append(int(token[0]))
+    self.assertEqual(np.asarray(batched).tolist(), individual)
+
+  def test_system_prompt_matches_grpo_default(self):
+    self.assertEqual(evaluator.SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT)
+
+  def test_launcher_wires_batching_and_enables_cpu_autokill(self):
+    launcher = (
+        _REPO_ROOT / 'scripts' / 'run_eval_chartqa_vanilla_passk.sh'
+    ).read_text()
+    watchdog = (
+        _REPO_ROOT / 'scripts' / 'eval_resource_watchdog.sh'
+    ).read_text()
+    self.assertIn('CANDIDATE_BATCH_SIZE="${CANDIDATE_BATCH_SIZE:-1}"', launcher)
+    self.assertIn("--candidate-batch-size '${CANDIDATE_BATCH_SIZE}'", launcher)
+    self.assertIn('SCALAR_ROLLOUT_LANES="${SCALAR_ROLLOUT_LANES:-4}"', launcher)
+    self.assertIn("--scalar-rollout-lanes '${SCALAR_ROLLOUT_LANES}'", launcher)
+    self.assertIn('ROLLOUT_ENGINE="${ROLLOUT_ENGINE:-vanilla}"', launcher)
+    self.assertIn("--rollout-engine '${ROLLOUT_ENGINE}'", launcher)
+    self.assertIn('EVALUATE_BASE_MODEL="${EVALUATE_BASE_MODEL:-0}"', launcher)
+    self.assertIn("BASE_MODEL_ARG='--base-model-only'", launcher)
+    self.assertIn(r'\$BASE_MODEL_ARG', launcher)
+    self.assertIn('! sudo fuser /tmp/libtpu_lockfile', launcher)
+    self.assertIn('sudo rm -f /tmp/libtpu_lockfile', launcher)
+    self.assertIn('EVAL_WORKER_TARGET="${EVAL_WORKER_TARGET:-all}"', launcher)
+    self.assertIn('EVAL_WORKER_COUNT="${EVAL_WORKER_COUNT:-$NUM_WORKERS}"', launcher)
+    self.assertIn('EVAL_WORKER_INDEX_OFFSET="${EVAL_WORKER_INDEX_OFFSET:-0}"', launcher)
+    self.assertIn('LOGICAL_WID=', launcher)
+    self.assertIn(r'--worker-index "\$LOGICAL_WID"', launcher)
+    self.assertIn("--worker-count '${EVAL_WORKER_COUNT}'", launcher)
+    self.assertIn('--worker="$EVAL_WORKER_TARGET"', launcher)
+    self.assertIn('EVAL_CPU_KILL_PCT="${EVAL_CPU_KILL_PCT:-95}"', launcher)
+    self.assertIn('CPU_KILL_PCT="${EVAL_CPU_KILL_PCT:-95}"', watchdog)
 
 
 if __name__ == '__main__':

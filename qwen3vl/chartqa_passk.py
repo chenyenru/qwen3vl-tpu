@@ -18,6 +18,7 @@ from qwen3vl.reward_fn import chartqa as chartqa_reward
 
 
 PASS_K_VALUES = (1, 3, 5, 10, 16, 32, 64)
+METRIC_SEMANTICS = 'prefix_any_v1'
 
 
 def shard_doc_ids(num_docs: int, total_shards: int, shard_id: int) -> list[int]:
@@ -107,15 +108,18 @@ def score_completions(
   return [bool(x) for x in standard], [bool(x) for x in strict]
 
 
-def calculate_pass_at_k(n: int, c: int, k: int) -> float:
-  """Unbiased pass@k estimator used by the VERO/lmms-eval task."""
-  if not 0 <= c <= n:
-    raise ValueError(f'correct count must be in [0, {n}]; got {c}.')
+def calculate_pass_at_k(correct: Sequence[bool], k: int) -> float:
+  """Returns whether any of the first ``k`` sampled candidates is correct.
+
+  This is the empirical pass@k metric: generate k candidates for a document
+  and score the document as solved if at least one candidate succeeds.  It is
+  deliberately not the combinatorial estimator that treats a larger sample
+  pool as all possible random subsets of size k.
+  """
+  n = len(correct)
   if not 1 <= k <= n:
     raise ValueError(f'k must be in [1, {n}]; got {k}.')
-  if n - c < k:
-    return 1.0
-  return 1.0 - math.comb(n - c, k) / math.comb(n, k)
+  return float(any(bool(value) for value in correct[:k]))
 
 
 def document_metrics(
@@ -127,19 +131,35 @@ def document_metrics(
   n = len(standard_correct)
   if n < 1:
     raise ValueError('at least one completion is required.')
-  standard_count = int(np.sum(np.asarray(standard_correct, dtype=np.int64)))
-  strict_count = int(np.sum(np.asarray(strict_correct, dtype=np.int64)))
+  relaxed_pass1 = calculate_pass_at_k(standard_correct, 1)
+  strict_pass1 = calculate_pass_at_k(strict_correct, 1)
   metrics = {
-      'relaxed_overall': float(bool(standard_correct[0])),
-      'train_strict_overall': float(bool(strict_correct[0])),
+      'relaxed_overall': relaxed_pass1,
+      'train_strict_overall': strict_pass1,
   }
   for k in PASS_K_VALUES:
     if k <= n:
-      metrics[f'pass@{k}'] = calculate_pass_at_k(n, standard_count, k)
+      metrics[f'pass@{k}'] = calculate_pass_at_k(standard_correct, k)
       metrics[f'train_strict_pass@{k}'] = calculate_pass_at_k(
-          n, strict_count, k
+          strict_correct, k
       )
   return metrics
+
+
+def rescore_document(document: dict) -> dict:
+  """Recomputes a stored document's metrics from its candidate outcomes."""
+  candidates = document.get('candidates', ())
+  if not candidates:
+    raise ValueError('stored document has no candidates to rescore.')
+  standard_correct = [
+      bool(candidate['standard_correct']) for candidate in candidates
+  ]
+  strict_correct = [
+      bool(candidate['train_strict_correct']) for candidate in candidates
+  ]
+  rescored = dict(document)
+  rescored['metrics'] = document_metrics(standard_correct, strict_correct)
+  return rescored
 
 
 def aggregate_documents(documents: Iterable[dict]) -> dict:

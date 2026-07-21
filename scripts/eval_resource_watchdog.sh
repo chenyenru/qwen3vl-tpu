@@ -17,10 +17,10 @@ INTERVAL="${EVAL_MONITOR_INTERVAL:-12}"
 STALL_SECS="${EVAL_STALL_SECS:-1800}"
 HBM_KILL_PCT="${EVAL_HBM_KILL_PCT:-96}"
 RAM_KILL_PCT="${EVAL_RAM_KILL_PCT:-93}"
-# CPU saturation is normally expected during preprocessing, so it is sampled
-# and logged but not fatal by default. Set this to a positive threshold to
-# enforce it.
-CPU_KILL_PCT="${EVAL_CPU_KILL_PCT:-0}"
+# CPU is measured across the entire host, so 95% still permits normal
+# preprocessing bursts while preventing a runaway evaluator from saturating
+# the VM indefinitely. Set to 0 explicitly to disable this guard.
+CPU_KILL_PCT="${EVAL_CPU_KILL_PCT:-95}"
 
 mkdir -p "$(dirname "$WD_LOG")" "$(dirname "$SHARED_STOP_MARKER")"
 touch "$WD_LOG"
