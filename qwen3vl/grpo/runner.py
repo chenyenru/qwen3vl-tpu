@@ -85,6 +85,8 @@ RESUME_FROM_STEP = CONFIG.resume_from_step
 OVERFIT = CONFIG.overfit
 MESH_SHAPE = CONFIG.mesh_shape
 SYSTEM_PROMPT = CONFIG.system_prompt
+GRADIENT_DIAGNOSTICS_DIR = CONFIG.gradient_diagnostics_dir
+GRADIENT_DIAGNOSTICS_ENABLED = CONFIG.gradient_diagnostics_enabled
 
 WANDB_RUN_ID, WANDB_RESUME = tracking.resolve_wandb_identity(CONFIG)
 
@@ -121,6 +123,16 @@ def main():
   completion_micro_batch_size = batching.completion_micro_batch_size
   num_splits = batching.logical_splits
   optimizer_updates_per_outer_step = batching.optimizer_updates_per_rollout
+  if (
+      GRADIENT_DIAGNOSTICS_ENABLED
+      and completion_micro_batch_size != NUM_GENERATIONS
+  ):
+    raise ValueError(
+        'Prompt gradient diagnostics require '
+        'QWEN3VL_ACTOR_TRAIN_COMPLETION_MICRO_BATCH_SIZE to equal '
+        f'QWEN3VL_NUM_GENERATIONS ({NUM_GENERATIONS}); received '
+        f'{completion_micro_batch_size}.'
+    )
   logger.info(
       '[minibatch] semantics=tunix-v1 global_prompts=%d '
       'train_micro_batch_global=%d train_micro_batch_local=%d '
@@ -517,6 +529,7 @@ def main():
             'advantages': jnp.array(
                 advantages_np[micro_lo:micro_hi], dtype=jnp.float32
             ),
+            'prompt_index': micro_lo // NUM_GENERATIONS,
         })
         if ROLLOUT_ENGINE == 'vllm' and NUM_ITERATIONS > 1:
           if rollout_out.logprobs is None:
@@ -613,6 +626,7 @@ def main():
         logical_loss = jnp.asarray(0.0, dtype=jnp.float32)
         logical_aux = None
         logical_grads = None
+        prompt_gradient_records = []
         for micro in c['micro_chunks']:
           e = micro['encoded']
           common_kwargs = dict(
@@ -664,6 +678,31 @@ def main():
           scaled_grads = jax.tree.map(
               lambda gradient: gradient * loss_scale, micro_grads
           )
+          if GRADIENT_DIAGNOSTICS_ENABLED:
+            prompt_index = int(micro['prompt_index'])
+            prompt_gradient_records.append({
+                'prompt_index': prompt_index,
+                'question': str(batch[prompt_index]['question']),
+                'label': list(batch[prompt_index]['label']),
+                'reward_mean': float(np.mean(grouped[prompt_index])),
+                'reward_std': float(np.std(
+                    grouped[prompt_index], ddof=1
+                )),
+                'advantage_l2': float(np.linalg.norm(
+                    advantages_np[
+                        prompt_index * NUM_GENERATIONS:
+                        (prompt_index + 1) * NUM_GENERATIONS
+                    ]
+                )),
+                'completion_token_count': int(np.sum(
+                    np.asarray(e.completion_mask)
+                )),
+                'prompt_grad_norm': training.gradient_norm(micro_grads),
+                'prompt_contribution_grad_norm': training.gradient_norm(
+                    scaled_grads
+                ),
+                'loss_scale': float(loss_scale),
+            })
           logical_grads = (
               scaled_grads
               if logical_grads is None
@@ -679,9 +718,18 @@ def main():
           )
         last_loss = logical_loss
         aux = logical_aux
-        gnorm = training.apply_completion_grads(
-            model, optimizer, logical_grads
-        )
+        update_norm = None
+        param_norm = None
+        if GRADIENT_DIAGNOSTICS_ENABLED:
+          gnorm, update_norm, param_norm = (
+              training.apply_completion_grads_with_diagnostics(
+                  model, optimizer, logical_grads
+              )
+          )
+        else:
+          gnorm = training.apply_completion_grads(
+              model, optimizer, logical_grads
+          )
         # The AdamW transformation uses the LR at the current update count.
         last_lr = float(lr_fn(total_updates))
         total_updates += 1
@@ -695,6 +743,55 @@ def main():
             chunk_idx + 1,
             len(chunks),
         )
+        if GRADIENT_DIAGNOSTICS_ENABLED:
+          grad_norm_h = float(gnorm)
+          update_norm_h = float(update_norm)
+          param_norm_h = float(param_norm)
+          diag_records = []
+          for prompt_record in prompt_gradient_records:
+            prompt_grad_norm_h = float(prompt_record.pop('prompt_grad_norm'))
+            contribution_norm_h = float(
+                prompt_record.pop('prompt_contribution_grad_norm')
+            )
+            diag_records.append({
+                'run_id': CONFIG.run_id,
+                'rollout_step': step,
+                'optimizer_step': total_updates,
+                'iteration': iteration_idx + 1,
+                'logical_prompt_chunk': chunk_idx + 1,
+                'process_index': jax.process_index(),
+                'process_count': jax.process_count(),
+                **prompt_record,
+                'prompt_grad_norm': prompt_grad_norm_h,
+                'prompt_contribution_grad_norm': contribution_norm_h,
+                'prompt_contribution_to_batch_norm_ratio': (
+                    contribution_norm_h / max(grad_norm_h, 1e-30)
+                ),
+                'batch_grad_norm': grad_norm_h,
+                'optimizer_update_norm': update_norm_h,
+                'parameter_norm_before_update': param_norm_h,
+                'relative_optimizer_update_norm': (
+                    update_norm_h / max(param_norm_h, 1e-30)
+                ),
+                'learning_rate': last_lr,
+            })
+          diag_path = tracking.append_gradient_diagnostics(
+              GRADIENT_DIAGNOSTICS_DIR,
+              jax.process_index(),
+              diag_records,
+          )
+          if is_primary:
+            logger.info(
+                '[grad-diag] optimizer_step=%d batch_grad_norm=%.6g '
+                'optimizer_update_norm=%.6g relative_update_norm=%.6g '
+                'prompt_grad_norms=%s path=%s',
+                total_updates,
+                grad_norm_h,
+                update_norm_h,
+                update_norm_h / max(param_norm_h, 1e-30),
+                [round(row['prompt_grad_norm'], 6) for row in diag_records],
+                diag_path,
+            )
         if WANDB_ENABLED:
           aux_h = {key: float(value) for key, value in aux.items()}
           token_count = aux_h['metric_token_count']

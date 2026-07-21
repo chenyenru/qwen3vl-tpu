@@ -12,6 +12,7 @@ WD_LOG="${WD_LOG:-/tmp/qwen3vl_worker_watchdog.out}"
 INTERVAL="${INTERVAL:-12}"
 TPU_KILL_PCT="${TPU_KILL_PCT:-96}"
 RAM_KILL_PCT="${RAM_KILL_PCT:-93}"
+CPU_KILL_PCT="${CPU_KILL_PCT:-95}"
 TPU_NAME="${TPU_NAME:-zhuangl-v5p-64}"
 ZONE="${ZONE:-us-central1-a}"
 NUM_WORKERS="${NUM_WORKERS:-8}"
@@ -38,6 +39,18 @@ ram_pct() {
   awk '/MemTotal/{t=$2} /MemAvailable/{a=$2} END{if(t>0) printf "%.1f", 100*(1-a/t); else print 0}' /proc/meminfo
 }
 
+read_cpu_counters() {
+  awk '
+    /^cpu / {
+      idle=$5+$6
+      total=0
+      for (i=2; i<=NF; i++) total+=$i
+      print total, idle
+      exit
+    }
+  ' /proc/stat
+}
+
 teardown() {
   local reason="$1"
   log "BREACH: $reason; tearing down trainer on all workers"
@@ -56,7 +69,8 @@ teardown() {
 
 start_epoch=$(date +%s)
 run_seen=0
-log "started LOG=$LOG interval=${INTERVAL}s hbm_limit=${TPU_KILL_PCT}% ram_limit=${RAM_KILL_PCT}%"
+read -r prev_cpu_total prev_cpu_idle < <(read_cpu_counters)
+log "started LOG=$LOG interval=${INTERVAL}s hbm_limit=${TPU_KILL_PCT}% ram_limit=${RAM_KILL_PCT}% cpu_limit=${CPU_KILL_PCT}%"
 
 fresh() {
   [ "$(stat -c %Y "$LOG" 2>/dev/null || echo 0)" -ge "$start_epoch" ]
@@ -82,13 +96,29 @@ while true; do
 
   hbm=$(hbm_pct)
   ram=$(ram_pct)
-  log "HBM_max=${hbm}% RAM=${ram}%"
+  read -r cpu_total cpu_idle < <(read_cpu_counters)
+  cpu_delta=$((cpu_total - prev_cpu_total))
+  idle_delta=$((cpu_idle - prev_cpu_idle))
+  if (( cpu_delta > 0 )); then
+    cpu=$(awk -v total="$cpu_delta" -v idle="$idle_delta" \
+      'BEGIN {printf "%.1f", 100 * (total-idle) / total}')
+  else
+    cpu="0.0"
+  fi
+  prev_cpu_total="$cpu_total"
+  prev_cpu_idle="$cpu_idle"
+  log "HBM_max=${hbm}% CPU=${cpu}% RAM=${ram}%"
   if awk -v value="$hbm" -v limit="$TPU_KILL_PCT" 'BEGIN{exit !(value>=limit)}'; then
     teardown "TPU HBM ${hbm}% >= ${TPU_KILL_PCT}%"
     exit 1
   fi
   if awk -v value="$ram" -v limit="$RAM_KILL_PCT" 'BEGIN{exit !(value>=limit)}'; then
     teardown "host RAM ${ram}% >= ${RAM_KILL_PCT}%"
+    exit 1
+  fi
+  if awk -v value="$cpu" -v limit="$CPU_KILL_PCT" \
+      'BEGIN{exit !(limit>0 && value>=limit)}'; then
+    teardown "host CPU ${cpu}% >= ${CPU_KILL_PCT}%"
     exit 1
   fi
   sleep "$INTERVAL"

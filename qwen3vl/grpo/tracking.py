@@ -27,6 +27,23 @@ FULL_STATE_ITEMS = frozenset({
 })
 
 
+def append_gradient_diagnostics(
+    directory: str | os.PathLike[str],
+    process_index: int,
+    records: Sequence[Mapping[str, Any]],
+) -> str:
+  """Append prompt and optimizer-update magnitudes to one process JSONL."""
+  directory = os.fspath(directory)
+  os.makedirs(directory, exist_ok=True)
+  path = os.path.join(
+      directory, f'process_{int(process_index):05d}.jsonl'
+  )
+  with open(path, 'a', encoding='utf-8') as file:
+    for record in records:
+      file.write(json.dumps(dict(record), ensure_ascii=False) + '\n')
+  return path
+
+
 def read_text_file(
     directory: str | os.PathLike[str] | None, filename: str
 ) -> str | None:
@@ -164,6 +181,10 @@ def initialize_wandb(
           'wandb_entropy_every_n_rollouts': (
               config.wandb_entropy_every_n_rollouts
           ),
+          'gradient_diagnostics_enabled': (
+              config.gradient_diagnostics_enabled
+          ),
+          'replicate_prompts': config.replicate_prompts,
           'checkpoint_every_n_optimizer_steps': config.ckpt_every_n_steps,
           'format_reward_weight': config.format_reward_weight,
           'max_new_tokens': config.max_new_tokens,

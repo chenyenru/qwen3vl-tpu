@@ -151,6 +151,8 @@ class TrainerConfig:
   run_id: str
   ckpt_dir: str
   sample_dump_dir: str | None
+  gradient_diagnostics_dir: str | None
+  replicate_prompts: bool
   resume_from: str | None
   resume_from_step: int | None
   overfit: bool
@@ -170,6 +172,12 @@ class TrainerConfig:
   @property
   def sample_dump_enabled(self) -> bool:
     return self.sample_dump_dir not in (None, '', '0', 'false', 'False')
+
+  @property
+  def gradient_diagnostics_enabled(self) -> bool:
+    return self.gradient_diagnostics_dir not in (
+        None, '', '0', 'false', 'False'
+    )
 
   @classmethod
   def from_env(
@@ -197,6 +205,7 @@ class TrainerConfig:
     sample_dump_dir = env.get('QWEN3VL_SAMPLE_DUMP_DIR')
     if sample_dump_dir is None:
       sample_dump_dir = os.path.join(os.path.dirname(ckpt_dir), 'samples')
+    gradient_diagnostics_dir = env.get('QWEN3VL_GRADIENT_DIAGNOSTICS_DIR')
     loss_agg_mode = env.get(
         'QWEN3VL_LOSS_AGG_MODE', 'sequence-mean-token-mean'
     )
@@ -253,6 +262,8 @@ class TrainerConfig:
         run_id=env.get('QWEN3VL_RUN_ID', 'default'),
         ckpt_dir=ckpt_dir,
         sample_dump_dir=sample_dump_dir,
+        gradient_diagnostics_dir=gradient_diagnostics_dir,
+        replicate_prompts=_bool(env, 'QWEN3VL_REPLICATE_PROMPTS'),
         resume_from=env.get('QWEN3VL_RESUME_FROM') or None,
         resume_from_step=_optional_int(env, 'QWEN3VL_RESUME_FROM_STEP'),
         overfit=_bool(env, 'QWEN3VL_OVERFIT'),

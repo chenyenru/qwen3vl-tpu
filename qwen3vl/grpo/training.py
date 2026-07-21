@@ -365,6 +365,37 @@ apply_completion_grads = nnx.jit(
 )
 
 
+def _gradient_norm_impl(grads):
+  return optax.global_norm(grads)
+
+
+gradient_norm = nnx.jit(_gradient_norm_impl)
+
+
+def _apply_completion_grads_with_diagnostics_impl(model, optimizer, grads):
+  """Apply one optimizer step and return exact gradient/update magnitudes."""
+  grad_norm = optax.global_norm(grads)
+  param_arrays = nnx.pure(nnx.state(model, optimizer.wrt))
+  grad_arrays = nnx.pure(nnx.state(grads, optimizer.wrt))
+  opt_state_arrays = nnx.pure(optimizer.opt_state)
+  updates, new_opt_state = optimizer.tx.update(
+      grad_arrays, opt_state_arrays, param_arrays
+  )
+  update_norm = optax.global_norm(updates)
+  param_norm = optax.global_norm(param_arrays)
+  new_params = optax.apply_updates(param_arrays, updates)
+  nnx.update(model, new_params)
+  nnx.update(optimizer.opt_state, nnx.state(new_opt_state))
+  optimizer.step[...] += 1
+  return grad_norm, update_norm, param_norm
+
+
+apply_completion_grads_with_diagnostics = nnx.jit(
+    _apply_completion_grads_with_diagnostics_impl,
+    donate_argnames=('optimizer',),
+)
+
+
 def _logps_step_impl(
     model, input_tokens, positions, pixel_values, vision_grid, padding_mask
 ):

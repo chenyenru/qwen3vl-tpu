@@ -168,6 +168,14 @@ for name in \
     echo "[grpo] ${name}=${!name}"
   fi
 done
+for name in \
+  QWEN3VL_GRADIENT_DIAGNOSTICS_DIR \
+  QWEN3VL_REPLICATE_PROMPTS; do
+  if [ -n "${!name:-}" ]; then
+    TUNIX_BATCH_EXPORTS="${TUNIX_BATCH_EXPORTS} export ${name}='${!name}';"
+    echo "[grpo] ${name}=${!name}"
+  fi
+done
 ROLLOUT_BATCH_EXPORT=""
 if [ -n "${QWEN3VL_ROLLOUT_BATCH_SIZE:-}" ]; then
   ROLLOUT_BATCH_EXPORT="export QWEN3VL_ROLLOUT_BATCH_SIZE='${QWEN3VL_ROLLOUT_BATCH_SIZE}';"

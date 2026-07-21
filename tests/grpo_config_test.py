@@ -24,6 +24,28 @@ def test_defaults_are_fixed_tunix_v1() -> None:
   assert config.clip_eps_high == 0.2
   assert config.kl_coeff == 0.04
   assert config.loss_agg_mode == 'sequence-mean-token-mean'
+  assert not config.gradient_diagnostics_enabled
+  assert not config.replicate_prompts
+
+
+def test_gradient_diagnostic_controls_are_parsed() -> None:
+  config = config_lib.TrainerConfig.from_env({
+      'QWEN3VL_GRADIENT_DIAGNOSTICS_DIR': '/tmp/grad-diag',
+      'QWEN3VL_REPLICATE_PROMPTS': '1',
+  })
+  assert config.gradient_diagnostics_enabled
+  assert config.gradient_diagnostics_dir == '/tmp/grad-diag'
+  assert config.replicate_prompts
+
+
+def test_gradient_diagnostic_jsonl_is_process_scoped(tmp_path) -> None:
+  path = tracking.append_gradient_diagnostics(
+      tmp_path, 3, [{'optimizer_step': 1, 'question': 'How many?'}]
+  )
+  assert path == str(tmp_path / 'process_00003.jsonl')
+  assert (tmp_path / 'process_00003.jsonl').read_text() == (
+      '{"optimizer_step": 1, "question": "How many?"}\n'
+  )
 
 
 @pytest.mark.parametrize('name', sorted(config_lib.REMOVED_ENV_VARS))

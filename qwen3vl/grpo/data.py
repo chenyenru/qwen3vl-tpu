@@ -40,7 +40,7 @@ class PrepareChartQA(grain.MapTransform):
 def create_dataset(config: TrainerConfig) -> grain.DataLoader:
   """Create the process-sharded ChartQA input stream."""
   hf_ds = datasets.load_dataset(config.dataset_id, split=config.dataset_split)
-  if config.overfit or jax.process_count() == 1:
+  if config.overfit or config.replicate_prompts or jax.process_count() == 1:
     shard_options = grain.NoSharding()
   else:
     shard_options = grain.ShardByJaxProcess(drop_remainder=True)
