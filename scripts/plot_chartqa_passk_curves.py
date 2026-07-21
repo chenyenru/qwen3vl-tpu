@@ -16,6 +16,7 @@ from matplotlib.ticker import PercentFormatter
 
 
 PASS_KS = (1, 3, 5, 10, 16, 32, 64)
+METRIC_SEMANTICS = 'codex_unbiased_v1'
 
 
 def _parse_steps(value: str) -> list[int]:
@@ -27,7 +28,7 @@ def _parse_steps(value: str) -> list[int]:
 
 def _load_metrics(results_root: Path, step: int) -> dict[str, float]:
   step_dir = results_root / f'step_{step:04d}'
-  corrected_path = step_dir / 'merged_results_prefix_any_v1.json'
+  corrected_path = step_dir / 'merged_results_codex_unbiased_v1.json'
   path = (
       corrected_path
       if corrected_path.is_file()
@@ -39,6 +40,11 @@ def _load_metrics(results_root: Path, step: int) -> dict[str, float]:
     raise ValueError(
         f'{path} reports checkpoint_step={result.get("checkpoint_step")}, '
         f'expected {step}'
+    )
+  if result.get('metric_semantics') != METRIC_SEMANTICS:
+    raise ValueError(
+        f'{path} uses metric_semantics={result.get("metric_semantics")!r}; '
+        f'expected {METRIC_SEMANTICS!r}'
     )
   if result.get('num_documents') != 2500 or result.get('num_completions') != 160000:
     raise ValueError(f'{path} does not contain a complete pass@64 evaluation')

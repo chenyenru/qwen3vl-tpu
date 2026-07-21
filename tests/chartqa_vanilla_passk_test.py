@@ -182,20 +182,23 @@ class ChartQAPassKHelpersTest(unittest.TestCase):
     self.assertEqual(standard, [True, True, False])
     self.assertEqual(strict, [True, False, False])
 
-  def test_pass_at_k_is_any_success_in_candidate_prefix(self):
+  def test_pass_at_k_uses_codex_unbiased_estimator(self):
     correct = [False, False, True, False]
-    self.assertEqual(chartqa_passk.calculate_pass_at_k(correct, 1), 0.0)
-    self.assertEqual(chartqa_passk.calculate_pass_at_k(correct, 2), 0.0)
-    self.assertEqual(chartqa_passk.calculate_pass_at_k(correct, 3), 1.0)
+    self.assertEqual(chartqa_passk.calculate_pass_at_k(correct, 1), 0.25)
+    self.assertEqual(chartqa_passk.calculate_pass_at_k(correct, 2), 0.5)
+    self.assertEqual(chartqa_passk.calculate_pass_at_k(correct, 3), 0.75)
     self.assertEqual(chartqa_passk.calculate_pass_at_k(correct, 4), 1.0)
+    self.assertEqual(
+        chartqa_passk.calculate_pass_at_k(list(reversed(correct)), 2), 0.5
+    )
 
-  def test_document_pass1_matches_first_candidate_and_overall_alias(self):
+  def test_document_pass1_matches_empirical_success_rate(self):
     metrics = chartqa_passk.document_metrics(
         [False, True, True], [True, False, False]
     )
-    self.assertEqual(metrics['pass@1'], 0.0)
+    self.assertAlmostEqual(metrics['pass@1'], 2 / 3)
     self.assertEqual(metrics['relaxed_overall'], metrics['pass@1'])
-    self.assertEqual(metrics['train_strict_pass@1'], 1.0)
+    self.assertAlmostEqual(metrics['train_strict_pass@1'], 1 / 3)
     self.assertEqual(
         metrics['train_strict_overall'], metrics['train_strict_pass@1']
     )
@@ -210,7 +213,7 @@ class ChartQAPassKHelpersTest(unittest.TestCase):
         ],
     }
     rescored = chartqa_passk.rescore_document(document)
-    self.assertEqual(rescored['metrics']['pass@1'], 0.0)
+    self.assertAlmostEqual(rescored['metrics']['pass@1'], 1 / 3)
     self.assertEqual(rescored['metrics']['pass@3'], 1.0)
     self.assertEqual(rescored['metrics']['train_strict_pass@3'], 1.0)
 

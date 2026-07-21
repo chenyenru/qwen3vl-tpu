@@ -73,13 +73,18 @@ class DocVQAPassKTest(unittest.TestCase):
     self.assertAlmostEqual(docvqa_passk.anls_score('helo', ['hello']), 0.8)
     self.assertEqual(docvqa_passk.anls_score('x', ['hello']), 0.0)
 
-  def test_prefix_metrics_use_best_anls_and_any_thresholded_match(self):
+  def test_metrics_average_candidate_subsets_without_order_bias(self):
     metrics = docvqa_passk.document_metrics([0.0, 0.8, 1.0])
-    self.assertEqual(metrics['anls'], 0.0)
-    self.assertEqual(metrics['anls@1'], 0.0)
+    self.assertAlmostEqual(metrics['anls'], 0.6)
+    self.assertAlmostEqual(metrics['anls@1'], 0.6)
+    self.assertAlmostEqual(
+        docvqa_passk.expected_best_at_k([0.0, 0.8, 1.0], 2), 14 / 15
+    )
     self.assertEqual(metrics['anls@3'], 1.0)
-    self.assertEqual(metrics['pass@1'], 0.0)
+    self.assertAlmostEqual(metrics['pass@1'], 2 / 3)
     self.assertEqual(metrics['pass@3'], 1.0)
+    reversed_metrics = docvqa_passk.document_metrics([1.0, 0.8, 0.0])
+    self.assertEqual(metrics, reversed_metrics)
 
   def test_shard_merge_equals_unsplit_document_aggregation(self):
     documents = []
@@ -119,8 +124,8 @@ class DocVQAPassKTest(unittest.TestCase):
         candidate_batch_size=2, task='docvqa',
     )
     self.assertEqual(document['question_id'], 17)
-    self.assertEqual(document['metrics']['anls@1'], 1.0)
-    self.assertEqual(document['metrics']['pass@1'], 1.0)
+    self.assertEqual(document['metrics']['anls@1'], 0.5)
+    self.assertEqual(document['metrics']['pass@1'], 0.5)
     self.assertEqual(document['candidates'][0]['parsed_answer'], 'hello world')
     self.assertIn('document image', document['prompt'])
 

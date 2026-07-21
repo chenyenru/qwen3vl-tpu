@@ -10,7 +10,7 @@ from qwen3vl import chartqa_passk
 
 
 PASS_K_VALUES = chartqa_passk.PASS_K_VALUES
-METRIC_SEMANTICS = 'docvqa_anls_prefix_max_v1'
+METRIC_SEMANTICS = 'docvqa_codex_unbiased_v1'
 
 # Sharding, retry-stable trajectory identifiers, and Tunix-compatible token
 # accounting are task-independent.
@@ -75,17 +75,31 @@ def anls_score(
   return float(score if score >= threshold else 0.0)
 
 
+def expected_best_at_k(scores: Sequence[float], k: int) -> float:
+  """Returns the mean best ANLS over all size-``k`` candidate subsets."""
+  values = sorted(float(score) for score in scores)
+  n = len(values)
+  if not 1 <= k <= n:
+    raise ValueError(f'k must be in [1, {n}]; got {k}.')
+  subset_count = math.comb(n, k)
+  return sum(
+      value * math.comb(index, k - 1) / subset_count
+      for index, value in enumerate(values)
+      if index >= k - 1
+  )
+
+
 def document_metrics(scores: Sequence[float]) -> dict[str, float]:
-  """Builds first-candidate ANLS and prefix-best ANLS/pass@k metrics."""
+  """Builds order-invariant ANLS and Codex/HumanEval pass@k metrics."""
   if not scores:
     raise ValueError('at least one completion is required.')
   values = [float(score) for score in scores]
-  metrics = {'anls': values[0]}
+  metrics = {'anls': sum(values) / len(values)}
+  correct = [score > 0.0 for score in values]
   for k in PASS_K_VALUES:
     if k <= len(values):
-      prefix = values[:k]
-      metrics[f'anls@{k}'] = max(prefix)
-      metrics[f'pass@{k}'] = float(any(score > 0.0 for score in prefix))
+      metrics[f'anls@{k}'] = expected_best_at_k(values, k)
+      metrics[f'pass@{k}'] = chartqa_passk.calculate_pass_at_k(correct, k)
   return metrics
 
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rescore stored ChartQA candidates with empirical prefix-any pass@k."""
+"""Rescore stored ChartQA candidates with Codex/HumanEval pass@k."""
 
 from __future__ import annotations
 
@@ -94,7 +94,7 @@ def _rescore_step(
         f'step {checkpoint_step}: {aggregate["num_completions"]} completions '
         f'!= {expected_completions}'
     )
-  _write_json(step_dir / 'merged_results_prefix_any_v1.json', aggregate)
+  _write_json(step_dir / 'merged_results_codex_unbiased_v1.json', aggregate)
   return aggregate
 
 

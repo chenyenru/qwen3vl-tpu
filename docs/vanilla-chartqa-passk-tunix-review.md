@@ -28,7 +28,7 @@ vendored Tunix revision.
 | Termination | Completion length stops at padding and EOS is recorded by rollout output | Preserves sampler `terminated`; token inference is only a fallback for engines lacking metadata | Match |
 | Alignment | Repeated prompts, completions, labels, tokens, and reward inputs retain the same row order | Stable trajectory ID `<doc_id>_<candidate_index>` and aligned candidate arrays | Match |
 | Reward | Reward functions receive aligned prompt/completion/label arrays | Reports canonical ChartQA ±5% and the training reward's strict ±1% | Match plus explicit dual scoring |
-| Aggregation | Tunix metrics declare mean/min/max/sum reducers | Stores empirical prefix pass@k (`any(correct[:k])`) per document and merges shard numerators weighted by document/split counts | Intentional metric definition; never averages shard averages |
+| Aggregation | Tunix metrics declare mean/min/max/sum reducers | Stores the Codex/HumanEval unbiased combinatorial pass@k estimate per document and merges shard numerators weighted by document/split counts | Match; never averages shard averages |
 | Evaluation lifecycle | One generation pass in `Mode.EVAL`; no `num_iterations` replay | One generation per candidate and no replay or optimizer mutation | Match |
 | Trainer-only work | Embedded eval also builds advantages, optional reference/old log-probs, `TrainExample`, and actor eval loss | Omits all of these | Intentional: pass@k needs rollout and scoring, not GRPO training diagnostics |
 | Checkpoint load | Actor state is already resident in the learner | Partially restores only the `model` subtree into the vanilla rollout model | Intentional standalone equivalent; hardware smoke is the restore gate |
@@ -38,10 +38,10 @@ marker. A checkpoint-level `_SUCCESS` is written only after all 256 shard
 summaries merge to exactly 2,500 unique document IDs and the expected
 candidate count.
 
-`pass@k` is a binary solve indicator for each document: it is 1 when any of
-the first `k` generated candidates is correct and 0 otherwise. The reported
-dataset metric is the mean of those indicators. Stored outputs carry the
-`prefix_any_v1` metric-semantics tag; retrying an older completed output
+`pass@k` uses the Codex/HumanEval estimator
+`1 - C(n - c, k) / C(n, k)`, where `n` is the number of stored candidates and
+`c` is the number of correct candidates. Stored outputs carry the
+`codex_unbiased_v1` metric-semantics tag; retrying an older completed output
 rescores its saved candidate outcomes under this definition without rerunning
 generation.
 

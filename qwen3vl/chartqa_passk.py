@@ -18,7 +18,7 @@ from qwen3vl.reward_fn import chartqa as chartqa_reward
 
 
 PASS_K_VALUES = (1, 3, 5, 10, 16, 32, 64)
-METRIC_SEMANTICS = 'prefix_any_v1'
+METRIC_SEMANTICS = 'codex_unbiased_v1'
 
 
 def shard_doc_ids(num_docs: int, total_shards: int, shard_id: int) -> list[int]:
@@ -109,17 +109,22 @@ def score_completions(
 
 
 def calculate_pass_at_k(correct: Sequence[bool], k: int) -> float:
-  """Returns whether any of the first ``k`` sampled candidates is correct.
+  """Returns the Codex/HumanEval unbiased pass@k estimate.
 
-  This is the empirical pass@k metric: generate k candidates for a document
-  and score the document as solved if at least one candidate succeeds.  It is
-  deliberately not the combinatorial estimator that treats a larger sample
-  pool as all possible random subsets of size k.
+  Given ``n`` sampled candidates and ``c`` correct candidates, this computes
+  ``1 - C(n - c, k) / C(n, k)`` using the numerically stable product form from
+  Chen et al., *Evaluating Large Language Models Trained on Code*.
   """
   n = len(correct)
   if not 1 <= k <= n:
     raise ValueError(f'k must be in [1, {n}]; got {k}.')
-  return float(any(bool(value) for value in correct[:k]))
+  c = sum(bool(value) for value in correct)
+  if n - c < k:
+    return 1.0
+  return 1.0 - math.prod(
+      1.0 - k / denominator
+      for denominator in range(n - c + 1, n + 1)
+  )
 
 
 def document_metrics(
