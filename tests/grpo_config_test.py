@@ -26,6 +26,14 @@ def test_defaults_are_fixed_tunix_v1() -> None:
   assert config.loss_agg_mode == 'sequence-mean-token-mean'
   assert not config.gradient_diagnostics_enabled
   assert not config.replicate_prompts
+  assert not config.vllm_global_mesh
+
+
+def test_global_vllm_mesh_control_is_parsed() -> None:
+  config = config_lib.TrainerConfig.from_env({
+      'QWEN3VL_VLLM_GLOBAL_MESH': '1',
+  })
+  assert config.vllm_global_mesh
 
 
 def test_gradient_diagnostic_controls_are_parsed() -> None:
@@ -36,6 +44,39 @@ def test_gradient_diagnostic_controls_are_parsed() -> None:
   assert config.gradient_diagnostics_enabled
   assert config.gradient_diagnostics_dir == '/tmp/grad-diag'
   assert config.replicate_prompts
+
+
+def test_logprob_parity_control_is_parsed() -> None:
+  config = config_lib.TrainerConfig.from_env({
+      'QWEN3VL_LOGPROB_PARITY_DIR': '/tmp/logprob-parity',
+  })
+  assert config.logprob_parity_enabled
+  assert config.logprob_parity_dir == '/tmp/logprob-parity'
+
+
+def test_zero_learning_rate_is_allowed_only_for_logprob_parity() -> None:
+  config = config_lib.TrainerConfig.from_env({
+      'QWEN3VL_LR': '0',
+      'QWEN3VL_LOGPROB_PARITY_DIR': '/tmp/logprob-parity',
+  })
+  assert config.learning_rate == 0
+  with pytest.raises(ValueError, match='positive for training'):
+    config_lib.TrainerConfig.from_env({'QWEN3VL_LR': '0'})
+
+
+def test_forced_vision_padding_caps_are_atomic() -> None:
+  config = config_lib.TrainerConfig.from_env({
+      'QWEN3VL_FORCED_VISION_LENGTH': '4096',
+      'QWEN3VL_FORCED_VISION_WINDOWS': '5',
+      'QWEN3VL_FORCED_VISION_HW': '4096',
+  })
+  assert config.forced_vision_length == 4096
+  assert config.forced_vision_windows == 5
+  assert config.forced_vision_hw == 4096
+  with pytest.raises(ValueError, match='must be set together'):
+    config_lib.TrainerConfig.from_env({
+        'QWEN3VL_FORCED_VISION_LENGTH': '4096',
+    })
 
 
 def test_gradient_diagnostic_jsonl_is_process_scoped(tmp_path) -> None:
@@ -115,6 +156,11 @@ def test_launchers_and_watchdogs_match_only_new_entrypoint() -> None:
   for name in config_lib.REMOVED_ENV_VARS:
     assert name not in launcher
   assert 'grpo_example' not in launcher + watchdog + post_eval
+  assert "--worker=all --batch-size=\"$NUM_WORKERS\"" in watchdog
+  assert 'for ((worker = 0; worker < NUM_WORKERS; worker++))' not in watchdog
+  assert launcher.index("if [ -e '${REMOTE_LOG}' ]") < launcher.index(
+      "nohup env LOG='${REMOTE_LOG}'"
+  )
 
 
 def test_post_rollout_barrier_precedes_first_global_collective() -> None:
@@ -125,6 +171,35 @@ def test_post_rollout_barrier_precedes_first_global_collective() -> None:
       'multihost_utils.process_allgather(local_len)', barrier
   )
   assert rollout_drain < barrier < first_collective
+
+
+def test_input_ownership_local_to_global_barrier_precedes_allgather() -> None:
+  source = (
+      _REPO_ROOT / 'qwen3vl' / 'grpo' / 'text_logprob_diagnostic.py'
+  ).read_text()
+  execute_teacher = source.index('def _execute_teacher_path(')
+  selected_phase = source.index(
+      "f'{barrier_prefix}_selected_logits'", execute_teacher
+  )
+  vision_phase = source.index(
+      "f'{barrier_prefix}_vision_trace'", selected_phase
+  )
+  assert execute_teacher < selected_phase < vision_phase
+
+  local_teacher = source.index(
+      '_, local_reference, local_metadata = _execute_teacher_path('
+  )
+  barrier = source.index(
+      "f'input_ownership_post_local_{vision_mode}_{case_name}'",
+      local_teacher,
+  )
+  rollout_timeout = source.index(
+      "'QWEN3VL_POST_ROLLOUT_BARRIER_TIMEOUT_MS'", barrier
+  )
+  first_collective = source.index(
+      'global_reference = _gather_process_rows(local_reference)', barrier
+  )
+  assert local_teacher < barrier < rollout_timeout < first_collective
 
 
 def test_multi_update_rollout_caches_behavior_policy_logps() -> None:
@@ -168,6 +243,7 @@ def test_vanilla_rollout_factory(monkeypatch) -> None:
 
   assert constructed_model is rollout_model
   assert rollout.kwargs['model'] is rollout_model
+  assert rollout.kwargs['forced_vision_length'] is None
   assert rollout_config.max_tokens_to_generate == config.max_new_tokens
   assert calls == [
       'model_load_06_before_vanilla_rollout',
@@ -181,6 +257,9 @@ def test_vllm_rollout_factory_requests_behavior_logps(monkeypatch) -> None:
       config_lib.TrainerConfig.from_env({}),
       rollout_engine='vllm',
       num_iterations=2,
+      num_prompts=16,
+      num_generations=8,
+      rollout_batch_size=8,
   )
   captured = {}
 
@@ -209,4 +288,74 @@ def test_vllm_rollout_factory_requests_behavior_logps(monkeypatch) -> None:
   assert isinstance(rollout, FakeVllmRollout)
   assert rollout_model is None
   assert captured['kwargs']['rollout_config'].return_logprobs is True
+  assert captured['kwargs']['rollout_config'].rollout_vllm_max_num_seqs == 8
+  assert captured['kwargs']['rollout_config'].rollout_vllm_kwargs == {
+      'mm_processor_kwargs': {'max_pixels': 512 * 512}
+  }
   assert generation_config.max_prompt_length == config.rollout_prompt_len
+
+
+def test_vllm_rollout_factory_uses_global_process_mesh(monkeypatch) -> None:
+  config = dataclasses.replace(
+      config_lib.TrainerConfig.from_env({}),
+      rollout_engine='vllm',
+      vllm_global_mesh=True,
+      rollout_batch_size=8,
+  )
+  captured = {}
+
+  class FakeVllmRollout:
+    def __init__(self, *args, **kwargs):
+      captured['kwargs'] = kwargs
+
+  import tunix.rl.rollout as rollout_package
+  fake_module = types.SimpleNamespace(VllmRollout=FakeVllmRollout)
+  monkeypatch.setitem(
+      sys.modules, 'tunix.rl.rollout.vllm_rollout', fake_module
+  )
+  monkeypatch.setattr(
+      rollout_package, 'vllm_rollout', fake_module, raising=False
+  )
+  monkeypatch.setattr(runtime.jax, 'process_count', lambda: 8)
+  monkeypatch.setenv('TUNIX_VLLM_USE_LOCAL_TPU_DEVICE_IDS', '1')
+  # build_rollout_engine intentionally exports this process-wide flag for
+  # vLLM. Register it with monkeypatch first so the test restores the caller's
+  # environment instead of leaking global-mesh mode into later tests.
+  monkeypatch.setenv('QWEN3VL_VLLM_GLOBAL_MESH', '')
+
+  runtime.build_rollout_engine(
+      config,
+      model=object(),
+      model_config=object(),
+      model_directory='/tmp/model',
+      actor_mesh=object(),
+      processor=types.SimpleNamespace(tokenizer=object()),
+  )
+
+  engine_config = captured['kwargs']['rollout_config']
+  assert engine_config.data_parallel_size == 8
+  assert engine_config.tensor_parallel_size == config.mesh_shape[1]
+  assert engine_config.rollout_vllm_max_num_seqs == 64
+  assert 'TUNIX_VLLM_USE_LOCAL_TPU_DEVICE_IDS' not in runtime.os.environ
+  assert runtime.os.environ['QWEN3VL_VLLM_GLOBAL_MESH'] == '1'
+
+
+def test_vllm_rollout_factory_rejects_multihost_local_engines(
+    monkeypatch,
+) -> None:
+  config = dataclasses.replace(
+      config_lib.TrainerConfig.from_env({}),
+      rollout_engine='vllm',
+      vllm_global_mesh=False,
+  )
+  monkeypatch.setattr(runtime.jax, 'process_count', lambda: 8)
+
+  with pytest.raises(ValueError, match='VLLM_GLOBAL_MESH=1'):
+    runtime.build_rollout_engine(
+        config,
+        model=object(),
+        model_config=object(),
+        model_directory='/tmp/model',
+        actor_mesh=object(),
+        processor=types.SimpleNamespace(tokenizer=object()),
+    )

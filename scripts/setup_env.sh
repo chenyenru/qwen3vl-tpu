@@ -76,6 +76,7 @@ if [ "${TPU_VLM_ON_WORKER:-0}" != "1" ]; then
   gcloud alpha compute tpus tpu-vm ssh "$REMOTE_USER@$TPU_NAME" --zone="$ZONE" \
     --worker=all --batch-size="$NUM_WORKERS" \
     --ssh-key-file="$SSH_KEY_FILE" \
+    --ssh-flag=-A \
     --command="bash -lc \"${EXPORTS} bash $REMOTE_HOME/tpuvlm_setup_env.sh\""
 
   echo "[setup_env] done on all $NUM_WORKERS workers. venv=$VENV"

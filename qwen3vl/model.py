@@ -106,6 +106,7 @@ class ModelConfig:
   shd_config: ShardingConfig = ShardingConfig.get_default_sharding()
   remat_config: RematConfig = RematConfig.NONE
   param_dtype: jnp.dtype = jnp.bfloat16
+  stable_parity_math: bool = False
   vision_config: VisionModelConfig | None = None
 
   @classmethod
@@ -619,9 +620,42 @@ class Attention(nnx.Module):
   ) -> tuple[LayerCache | None, jaxtyping.Array]:
     seq_len = x.shape[1]
 
-    query_proj = self.q_norm(self.q_proj(x))
-    key_proj = self.k_norm(self.k_proj(x))
-    value_proj = self.v_proj(x)
+    # As in the MLP, the contracted D axis must be replicated across TP.
+    # Keeping x on act_btd while q/k/v weights shard D over FSDP makes XLA
+    # reshard the same contraction over two unrelated mesh axes.  Besides
+    # being needlessly expensive, that layout produced different BF16 results
+    # for identical FSDP rows and for the actor versus local rollout meshes.
+    batch_axis = self.shd_config.act_btd[0]
+    x = shard(x, (batch_axis, None, None))
+    q_weight = shard(
+        self.q_proj.w, (None, self.shd_config.q_weight_dnh[1], None)
+    )
+    k_weight = shard(
+        self.k_proj.w, (None, self.shd_config.kv_weight_dnh[1], None)
+    )
+    v_weight = shard(
+        self.v_proj.w, (None, self.shd_config.kv_weight_dnh[1], None)
+    )
+    query_proj = jnp.einsum('BTD,DNH->BTNH', x, q_weight)
+    key_proj = jnp.einsum('BSD,DKH->BSKH', x, k_weight)
+    value_proj = jnp.einsum('BSD,DKH->BSKH', x, v_weight)
+
+    def _head_norm(
+        inputs: jax.Array, norm: RMSNorm
+    ) -> jax.Array:
+      dtype = inputs.dtype
+      inputs_f32 = inputs.astype(jnp.float32)
+      rms_inv = jax.lax.rsqrt(
+          jnp.mean(inputs_f32**2, axis=-1, keepdims=True)
+          + norm.norm_eps
+      )
+      # N/K is TP-sharded and the per-head H axis is replicated, so the
+      # q/k normalization weight must be replicated across TP as well.
+      weight = shard(norm.w, (None,))
+      return weight * (inputs_f32 * rms_inv).astype(dtype)
+
+    query_proj = _head_norm(query_proj, self.q_norm)
+    key_proj = _head_norm(key_proj, self.k_norm)
 
     query_proj = shard(query_proj, self.shd_config.act_btnh)
     key_proj = shard(key_proj, self.shd_config.act_btnh)
@@ -644,24 +678,63 @@ class Attention(nnx.Module):
     )
 
     if cache is not None:
-      end_index = cache['end_index'][0]
-      slice_indices = (0, end_index % cache['v'].shape[1], 0, 0)
-      value_proj = jax.lax.dynamic_update_slice(
-          cache['v'],
-          value_proj,
-          slice_indices,
+      end_index = cache['end_index']
+
+      def _update_cache_row(
+          cache_row: jax.Array,
+          update_row: jax.Array,
+          row_end_index: jax.Array,
+      ) -> jax.Array:
+        return jax.lax.dynamic_update_slice(
+            cache_row,
+            update_row,
+            (row_end_index % cache_row.shape[0], 0, 0),
+        )
+
+      # Each row owns its cache cursor.  Using end_index[0] silently writes
+      # every row at row 0's position when callers decode ragged/chunked
+      # sequences.
+      value_proj = jax.vmap(_update_cache_row)(
+          cache['v'], value_proj, end_index
       )
-      key_proj = jax.lax.dynamic_update_slice(
-          cache['k'], key_proj, slice_indices
+      key_proj = jax.vmap(_update_cache_row)(
+          cache['k'], key_proj, end_index
       )
 
     # GQA flash attention: query [B,T,N,H], key/value [B,S,K,H], mask [B,1,T,S]
     mask = jnp.expand_dims(attn_mask, -3) if attn_mask is not None else None
-    qkv = jax.nn.dot_product_attention(
-        query_proj, key_proj, value_proj, mask=mask, scale=self.scale
-    )
+    if self.config.stable_parity_math:
+      # The TPU XLA attention path returns BF16 after its probability/value
+      # contraction.  Its rounding depends on the global FSDP batch shape
+      # even when every q/k/v row is bit-exact.  Keep only the attention
+      # reduction in FP32; cache storage and the residual boundary remain
+      # BF16, so this does not inflate the persistent decode state.
+      qkv = jax.nn.dot_product_attention(
+          query_proj.astype(jnp.float32),
+          key_proj.astype(jnp.float32),
+          value_proj.astype(jnp.float32),
+          mask=mask,
+          scale=self.scale,
+      )
+    else:
+      qkv = jax.nn.dot_product_attention(
+          query_proj, key_proj, value_proj, mask=mask, scale=self.scale
+      )
 
-    outputs = self.o_proj(qkv)
+    o_weight = shard(
+        self.o_proj.w, (self.shd_config.o_weight_nhd[0], None, None)
+    )
+    if self.config.stable_parity_math:
+      outputs = jnp.einsum(
+          'BTNH,NHD->BTD',
+          qkv,
+          o_weight,
+          precision=jax.lax.Precision.HIGHEST,
+          preferred_element_type=jnp.float32,
+      ).astype(x.dtype)
+    else:
+      outputs = jnp.einsum('BTNH,NHD->BTD', qkv, o_weight)
+    outputs = shard(outputs, (batch_axis, None, None))
     outputs = shard(outputs, self.shd_config.act_btd)
 
     if cache is not None:
@@ -716,6 +789,7 @@ class MLP(nnx.Module):
       param_dtype: jnp.dtype = jnp.bfloat16,
   ):
     self.shd_config = config.shd_config
+    self.stable_parity_math = config.stable_parity_math
     kernel_init_fn = nnx.initializers.zeros_init()
     self.gate_proj = nnx.Linear(
         in_features=config.embed_dim,
@@ -750,10 +824,55 @@ class MLP(nnx.Module):
 
   @jax.named_scope('feed_forward')
   def __call__(self, x: jaxtyping.ArrayLike) -> jaxtyping.Array:
-    activations = nnx.silu(self.gate_proj(x)) * self.up_proj(x)
+    # Column-parallel gate/up projections require the contracted model
+    # dimension to be replicated across TP.  Leaving ``x`` on ``act_btd``
+    # shards D over TP while the checkpoint weights shard D over FSDP; that
+    # two-axis reshard produced process/row-slot-dependent BF16 results on a
+    # multi-host v5p mesh.  Keep the parameters FSDP-sharded at rest, but
+    # gather their contracted/output dimensions only for the projection.
+    batch_axis = self.shd_config.act_btd[0]
+    x = shard(x, (batch_axis, None, None))
+    gate_weight = shard(
+        self.gate_proj.kernel, (None, self.shd_config.ffw_weight_df[1])
+    )
+    up_weight = shard(
+        self.up_proj.kernel, (None, self.shd_config.ffw_weight_df[1])
+    )
+    if self.stable_parity_math:
+      gate = jnp.einsum(
+          'BTD,DF->BTF',
+          x,
+          gate_weight,
+          precision=jax.lax.Precision.HIGHEST,
+          preferred_element_type=jnp.float32,
+      )
+      up = jnp.einsum(
+          'BTD,DF->BTF',
+          x,
+          up_weight,
+          precision=jax.lax.Precision.HIGHEST,
+          preferred_element_type=jnp.float32,
+      )
+    else:
+      gate = jnp.einsum('BTD,DF->BTF', x, gate_weight)
+      up = jnp.einsum('BTD,DF->BTF', x, up_weight)
+    activations = nnx.silu(gate) * up
     activations = shard(activations, self.shd_config.act_btf)
-    outputs = self.down_proj(activations)
-    return outputs
+    down_weight = shard(
+        self.down_proj.kernel, (self.shd_config.ffw_weight_fd[0], None)
+    )
+    if self.stable_parity_math:
+      outputs = jnp.einsum(
+          'BTF,FD->BTD',
+          activations,
+          down_weight,
+          precision=jax.lax.Precision.HIGHEST,
+          preferred_element_type=jnp.float32,
+      ).astype(x.dtype)
+    else:
+      outputs = jnp.einsum('BTF,FD->BTD', activations, down_weight)
+    outputs = shard(outputs, (batch_axis, None, None))
+    return shard(outputs, self.shd_config.act_btd)
 
 
 class DecoderLayer(nnx.Module):
@@ -813,7 +932,7 @@ class DecoderLayer(nnx.Module):
     attn_output = self.post_attention_layernorm(attn_output)
     outputs = self.mlp(attn_output)
     outputs = residual + outputs
-    return cache, outputs
+    return cache, shard(outputs, self.mlp.shd_config.act_btd)
 
 
 class Qwen3VL(BackendMappingMixin, nnx.Module):
@@ -874,11 +993,58 @@ class Qwen3VL(BackendMappingMixin, nnx.Module):
         for i in range(config.num_layers)
     }
 
+  def decode_logits(self, x: jax.Array) -> jax.Array:
+    """Project hidden states to vocabulary logits with one TP contraction.
+
+    ``act_btd`` shards the hidden ``D`` dimension over TP, while the
+    checkpoint LM-head layout shards that same ``D`` dimension over FSDP.
+    Contracting those layouts directly makes XLA reshard the reduction over
+    two unrelated mesh axes.  On a multi-host v5p mesh that produced
+    row-slot-dependent BF16 logits even when every input row was bit-exact.
+
+    Replicate the contracted ``D`` dimension and retain only vocabulary
+    sharding over TP.  This is the same canonical contraction used by the
+    attention and MLP projections.
+    """
+    batch_axis = self.config.shd_config.act_btd[0]
+    x = shard(x, (batch_axis, None, None))
+    if self.config.use_tied_embedding:
+      vocab_axis = self.config.shd_config.emb_vd[0]
+      embedding = shard(
+          self.embedder.input_embedding, (vocab_axis, None)
+      )
+      if self.config.stable_parity_math:
+        logits = jnp.einsum(
+            'BTD,VD->BTV',
+            x,
+            embedding,
+            precision=jax.lax.Precision.HIGHEST,
+            preferred_element_type=jnp.float32,
+        )
+      else:
+        logits = jnp.einsum('BTD,VD->BTV', x, embedding)
+    else:
+      vocab_axis = self.config.shd_config.emb_dv[1]
+      lm_head_weight = shard(self.lm_head.w, (None, vocab_axis))
+      if self.config.stable_parity_math:
+        logits = jnp.einsum(
+            'BTD,DV->BTV',
+            x,
+            lm_head_weight,
+            precision=jax.lax.Precision.HIGHEST,
+            preferred_element_type=jnp.float32,
+        )
+      else:
+        logits = jnp.einsum('BTD,DV->BTV', x, lm_head_weight)
+    return shard(logits, (batch_axis, None, vocab_axis))
+
   def __call__(
       self,
       input_tokens: jaxtyping.Array,  # [B, L]
       positions: jaxtyping.Array,  # [3, B, L] - 3D M-RoPE position ids from get_rope_index
-      pixel_values: jaxtyping.Array | None,  # [N_tokens, patch_volume]
+      pixel_values: jaxtyping.Array | None,
+      # Local rollout: [N_tokens, patch_volume].
+      # Distributed actor: [B, N_tokens, patch_volume], with B on FSDP.
       vision_precomputed: VisionGridData | None,
       cache: Cache | None,  # (sequence length L')
       padding_mask: jaxtyping.Array | None,  # [B, L]
@@ -926,12 +1092,11 @@ class Qwen3VL(BackendMappingMixin, nnx.Module):
       if seq_len_q == 1:
         # Decode step: attend to all filled cache slots (0..end_index inclusive,
         # since Attention.block writes the new token before computing attention).
-        end_index = first_layer_cache['end_index'][0]  # scalar
+        end_index = first_layer_cache['end_index']  # [B]
         cache_pos = jnp.arange(cache_size)  # [cache_size]
-        causal_mask = (cache_pos[None, None, :] <= end_index).astype(jnp.bool_)
-        causal_mask = jnp.broadcast_to(
-            causal_mask, (input_tokens.shape[0], 1, cache_size)
-        )
+        causal_mask = (
+            cache_pos[None, None, :] <= end_index[:, None, None]
+        ).astype(jnp.bool_)
         # Gate out KV slots holding pad / not-yet-generated tokens. Without
         # this, left-padded prompts leave hundreds of pad-token K/V entries
         # in the cache that the decode token would attend to, producing
@@ -958,21 +1123,14 @@ class Qwen3VL(BackendMappingMixin, nnx.Module):
       vision_embeds = self.encode_vision(pixel_values, vision_precomputed)
       vision_embeds = vision_embeds.cast(
           self.config.param_dtype
-      ).with_batch_dim(bsz)
+      ).with_batch_dim(
+          bsz,
+          row_token_counts=vision_precomputed.row_token_counts,
+      )
       # Inject vision tokens at <|image_pad|> positions
       visual_mask = input_tokens == jnp.int32(image_pad_id)
-
-      def _inject(h, tok, vis):
-        num_vis = vis.shape[0]
-        pos = jnp.where(
-            tok == jnp.int32(image_pad_id), size=num_vis, fill_value=-1
-        )[0]
-        valid = pos >= 0
-        pos = jnp.where(valid, pos, 0)
-        updates = jnp.where(valid[:, None], vis.astype(h.dtype), h[pos])
-        return h.at[pos].set(updates)
-
-      x = jax.vmap(_inject)(x, input_tokens, vision_embeds.tokens)
+      x = self._inject_vision(x, visual_mask, vision_embeds.tokens)
+      x = shard(x, self.config.shd_config.act_btd)
 
     deepstack = vision_embeds.deepstack if vision_embeds else ()
     # `deepstack_visual_indexes` ([8,16,24]) are the VISION-encoder layers the
@@ -997,14 +1155,12 @@ class Qwen3VL(BackendMappingMixin, nnx.Module):
         new_cache[layer_name] = layer_cache  # pytype: disable=container-type-mismatch
       if i in deepstack_map and visual_mask is not None:
         x = self._apply_deepstack(x, visual_mask, deepstack_map[i])
+        x = shard(x, self.config.shd_config.act_btd)
 
     x = self.final_norm(x)
     if output_hidden_states:
       self.sow(nnx.Intermediate, 'all_hidden_states', x)
-    if self.config.use_tied_embedding:
-      logits = self.embedder.decode(x)
-    else:
-      logits = self.lm_head(x)
+    logits = self.decode_logits(x)
 
     return logits, new_cache  # pytype: disable=bad-return-type
 
@@ -1013,7 +1169,27 @@ class Qwen3VL(BackendMappingMixin, nnx.Module):
   ) -> VisionEmbeddings:
     if self.visual is None:
       raise ValueError('Vision backbone not configured')
-    tokens, deepstack = self.visual(pixel_values, precomputed)
+    if pixel_values.ndim == 2:
+      tokens, deepstack = self.visual(pixel_values, precomputed)
+    elif pixel_values.ndim == 3:
+      tokens, deepstack = jax.vmap(
+          lambda owned_pixels, owned_grid: self.visual(
+              owned_pixels, owned_grid
+          )
+      )(pixel_values, precomputed)
+      # Vision is data-parallel by text-row owner. Keep its hidden dimension
+      # replicated across TP so the tower has the same arithmetic as the local
+      # rollout; reshard only when injecting into TP-sharded text activations.
+      tokens = shard(tokens, ('fsdp', None, None))
+      deepstack = tuple(
+          shard(feature, ('fsdp', None, None))
+          for feature in deepstack
+      )
+    else:
+      raise ValueError(
+          'pixel_values must be rank 2 (local) or rank 3 (row-owned actor), '
+          f'got {pixel_values.shape}.'
+      )
     return VisionEmbeddings(tokens=tokens, deepstack=tuple(deepstack))
 
   @staticmethod
@@ -1024,20 +1200,46 @@ class Qwen3VL(BackendMappingMixin, nnx.Module):
     if visual_mask is None or features.size == 0:
       return hidden
 
-    def _add(h, mask, feat):
-      if feat.shape[0] == 0:
-        return h
-      idx = jnp.where(mask, size=feat.shape[0], fill_value=-1)[0]
-      valid = idx >= 0
-      idx = jnp.where(valid, idx, 0)
-      updates = jnp.where(
-          valid[:, None],
-          feat.astype(h.dtype),
-          jnp.zeros_like(feat, dtype=h.dtype),
-      )
-      return h.at[idx].add(updates)
+    aligned = Qwen3VL._align_owned_vision_features(visual_mask, features)
+    return hidden + jnp.where(
+        visual_mask[..., None],
+        aligned.astype(hidden.dtype),
+        jnp.zeros_like(hidden),
+    )
 
-    return jax.vmap(_add)(hidden, visual_mask.astype(bool), features)
+  @staticmethod
+  def _inject_vision(
+      hidden: jax.Array, visual_mask: jax.Array, features: jax.Array
+  ) -> jax.Array:
+    """Replace image-token states with their row-owned vision features."""
+    if features.size == 0:
+      return hidden
+    aligned = Qwen3VL._align_owned_vision_features(visual_mask, features)
+    return jnp.where(
+        visual_mask[..., None], aligned.astype(hidden.dtype), hidden
+    )
+
+  @staticmethod
+  def _align_owned_vision_features(
+      visual_mask: jax.Array, features: jax.Array
+  ) -> jax.Array:
+    """Align packed row-owned features to their text-token positions.
+
+    This dense gather/where formulation avoids the TPU
+    ``scatter_custom_fusion`` generated by indexed ``.at[].set/add`` while
+    preserving the explicit batch owner of every vision token.
+    """
+    feature_indices = jnp.maximum(
+        jnp.cumsum(visual_mask, axis=1, dtype=jnp.int32) - 1,
+        jnp.int32(0),
+    )
+    feature_indices = jnp.minimum(
+        feature_indices, jnp.int32(features.shape[1] - 1)
+    )
+    batch_indices = jnp.arange(
+        visual_mask.shape[0], dtype=jnp.int32
+    )[:, None]
+    return features[batch_indices, feature_indices]
 
   def get_model_input(self):
     """Returns a dummy model input for the transformer.

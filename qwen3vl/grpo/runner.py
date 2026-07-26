@@ -37,7 +37,9 @@ import numpy as np
 from qwen3vl import model as model_lib
 from qwen3vl.grpo import config as config_lib
 from qwen3vl.grpo import data as data_lib
+from qwen3vl.grpo import logprob_parity
 from qwen3vl.grpo import runtime as runtime_lib
+from qwen3vl.grpo import text_logprob_diagnostic
 from qwen3vl.grpo import tracking
 from qwen3vl.grpo import training
 from qwen3vl.train_example import resolve_model_dir
@@ -96,6 +98,49 @@ WANDB_RUN_ID, WANDB_RESUME = tracking.resolve_wandb_identity(CONFIG)
 # ---------------------------------------------------------------------------
 
 
+def _global_actor_model_inputs(
+    mesh: jax.sharding.Mesh,
+    encoded: Any,
+) -> dict[str, Any]:
+  """Build the global FSDP text inputs for one process-local micro-batch."""
+  pixel_values, vision_grid = runtime_lib.make_process_global_vision_inputs(
+      mesh,
+      encoded.pixel_values,
+      encoded.vision_grid,
+      spatial_merge_size=2,
+      dtype=jnp.bfloat16,
+  )
+  return {
+      'input_tokens': runtime_lib.make_process_global_array(
+          mesh, encoded.input_tokens, batch_axis=0, dtype=np.int32
+      ),
+      'positions': runtime_lib.make_process_global_array(
+          mesh, encoded.positions, batch_axis=1, dtype=np.int32
+      ),
+      'pixel_values': pixel_values,
+      'vision_grid': vision_grid,
+      'padding_mask': runtime_lib.make_process_global_array(
+          mesh, encoded.input_mask, batch_axis=0, dtype=np.bool_
+      ),
+  }
+
+
+def _global_actor_loss_inputs(
+    mesh: jax.sharding.Mesh,
+    encoded: Any,
+    advantages: Any,
+) -> dict[str, jax.Array]:
+  """Build globally owned per-row tensors consumed by the GRPO objective."""
+  return {
+      'completion_mask': runtime_lib.make_process_global_array(
+          mesh, encoded.completion_mask, batch_axis=0, dtype=np.bool_
+      ),
+      'advantages': runtime_lib.make_process_global_array(
+          mesh, advantages, batch_axis=0, dtype=np.float32
+      ),
+  }
+
+
 def main():
   # Persistent compile cache. Prefer a native gs:// path so the cache is
   # shared across all hosts and survives reboots; JAX uses etils.epath
@@ -125,13 +170,13 @@ def main():
   optimizer_updates_per_outer_step = batching.optimizer_updates_per_rollout
   if (
       GRADIENT_DIAGNOSTICS_ENABLED
-      and completion_micro_batch_size != NUM_GENERATIONS
+      and NUM_GENERATIONS % completion_micro_batch_size
   ):
     raise ValueError(
-        'Prompt gradient diagnostics require '
-        'QWEN3VL_ACTOR_TRAIN_COMPLETION_MICRO_BATCH_SIZE to equal '
-        f'QWEN3VL_NUM_GENERATIONS ({NUM_GENERATIONS}); received '
-        f'{completion_micro_batch_size}.'
+        'Prompt gradient diagnostics require QWEN3VL_NUM_GENERATIONS '
+        'to be divisible by '
+        'QWEN3VL_ACTOR_TRAIN_COMPLETION_MICRO_BATCH_SIZE; received '
+        f'{NUM_GENERATIONS} and {completion_micro_batch_size}.'
     )
   logger.info(
       '[minibatch] semantics=tunix-v1 global_prompts=%d '
@@ -166,7 +211,13 @@ def main():
 
   # --- Mesh + model ---
   config = getattr(model_lib.ModelConfig, f'qwen3vl_{MODEL_SIZE}')()
+  config.stable_parity_math = os.environ.get(
+      'QWEN3VL_STABLE_PARITY_MATH', '0'
+  ).strip().lower() not in ('0', 'false', 'no', 'off')
   logger.info('[model] size=%s (from QWEN3VL_MODEL_SIZE)', MODEL_SIZE)
+  logger.info(
+      '[model] stable_parity_math=%s', config.stable_parity_math
+  )
   # nnx.remat conflicts with the sampler's jax.lax.while_loop (decode loop):
   # the inner forward pass mutates Param state at a different trace level
   # inside the while_loop body and raises TraceContextError. The SFT path
@@ -253,6 +304,29 @@ def main():
       actor_mesh=mesh,
       processor=processor,
   )
+
+  if CONFIG.logprob_parity_enabled:
+    if os.environ.get('QWEN3VL_TEXT_LOGPROB_DIAGNOSTIC', '0') == '1':
+      text_logprob_diagnostic.run(
+          CONFIG,
+          model=model,
+          processor=processor,
+          rollout=rollout,
+          rollout_model=rollout_model,
+          model_directory=model_dir,
+          model_config=config,
+          actor_mesh=mesh,
+      )
+    else:
+      logprob_parity.run(
+          CONFIG,
+          model=model,
+          processor=processor,
+          rollout=rollout,
+          rollout_config=rollout_config,
+          actor_mesh=mesh,
+      )
+    return
 
   # --- Optimizer and full-state resume.
   optimizer, lr_fn = training.create_optimizer(model, mesh, CONFIG)
@@ -526,8 +600,8 @@ def main():
         )
         micro_chunks.append({
             'encoded': encoded,
-            'advantages': jnp.array(
-                advantages_np[micro_lo:micro_hi], dtype=jnp.float32
+            'advantages': np.asarray(
+                advantages_np[micro_lo:micro_hi], dtype=np.float32
             ),
             'prompt_index': micro_lo // NUM_GENERATIONS,
         })
@@ -537,11 +611,12 @@ def main():
                 'tunix-v1 with vLLM and NUM_ITERATIONS>1 requires sampled '
                 'behavior log-probabilities, but rollout returned none.'
             )
-          micro_chunks[-1]['sampled_old_logps'] = jnp.asarray(
+          micro_chunks[-1]['sampled_old_logps'] = np.asarray(
               data_lib.align_completion_logps(
                   rollout_out.logprobs[micro_lo:micro_hi],
                   encoded.completion_mask,
-              )
+              ),
+              dtype=np.float32,
           )
       scales = training.completion_microbatch_loss_scales(
           [micro['encoded'].completion_mask for micro in micro_chunks],
@@ -549,6 +624,31 @@ def main():
       )
       for micro, loss_scale in zip(micro_chunks, scales):
         micro['loss_scale'] = jnp.asarray(loss_scale, dtype=jnp.float32)
+      if GRADIENT_DIAGNOSTICS_ENABLED:
+        # A memory micro-batch may contain only part of one prompt's G
+        # completions. Keep the training scale above (relative to the whole
+        # logical batch), and separately normalize each prompt's pieces so
+        # diagnostics still report one exact gradient norm per prompt.
+        for _, prompt_micro_group in itertools.groupby(
+            micro_chunks, key=lambda micro: micro['prompt_index']
+        ):
+          prompt_micro_chunks = list(prompt_micro_group)
+          prompt_scales = training.completion_microbatch_loss_scales(
+              [
+                  micro['encoded'].completion_mask
+                  for micro in prompt_micro_chunks
+              ],
+              LOSS_AGG_MODE,
+          )
+          for group_idx, (micro, prompt_scale) in enumerate(
+              zip(prompt_micro_chunks, prompt_scales)
+          ):
+            micro['prompt_loss_scale'] = jnp.asarray(
+                prompt_scale, dtype=jnp.float32
+            )
+            micro['prompt_group_complete'] = (
+                group_idx == len(prompt_micro_chunks) - 1
+            )
       chunks.append({'micro_chunks': micro_chunks})
 
     # 6b. Behavior-policy and reference-policy logps are computed once before
@@ -562,17 +662,19 @@ def main():
         for c in chunks:
           for logps_chunk in c['micro_chunks']:
             e = logps_chunk['encoded']
-            logps_kwargs = dict(
-                input_tokens=jnp.array(e.input_tokens),
-                positions=jnp.array(e.positions),
-                pixel_values=jnp.array(e.pixel_values, dtype=jnp.bfloat16),
-                vision_grid=e.vision_grid,
-                padding_mask=jnp.array(e.input_mask).astype(jnp.bool_),
-            )
+            logps_kwargs = _global_actor_model_inputs(mesh, e)
+            sampled_old_logps = logps_chunk.get('sampled_old_logps')
+            if sampled_old_logps is not None:
+              sampled_old_logps = runtime_lib.make_process_global_array(
+                  mesh,
+                  sampled_old_logps,
+                  batch_axis=0,
+                  dtype=np.float32,
+              )
             logps_chunk['old_logps'] = (
-                logps_chunk.get('sampled_old_logps')
+                sampled_old_logps
                 if needs_old_logps
-                and logps_chunk.get('sampled_old_logps') is not None
+                and sampled_old_logps is not None
                 else (
                     training.logps_step(model, **logps_kwargs)
                     if needs_old_logps
@@ -627,17 +729,17 @@ def main():
         logical_aux = None
         logical_grads = None
         prompt_gradient_records = []
+        prompt_grad_accumulator = None
+        prompt_global_loss_scale = 0.0
+        prompt_completion_token_count = 0
         for micro in c['micro_chunks']:
           e = micro['encoded']
-          common_kwargs = dict(
-              input_tokens=jnp.array(e.input_tokens),
-              positions=jnp.array(e.positions),
-              pixel_values=jnp.array(e.pixel_values, dtype=jnp.bfloat16),
-              vision_grid=e.vision_grid,
-              padding_mask=jnp.array(e.input_mask).astype(jnp.bool_),
-              completion_mask=jnp.array(e.completion_mask),
-              advantages=micro['advantages'],
-          )
+          common_kwargs = {
+              **_global_actor_model_inputs(mesh, e),
+              **_global_actor_loss_inputs(
+                  mesh, e, micro['advantages']
+              ),
+          }
           if (
               entropy_sample_this_rollout
               and iteration_idx == 0
@@ -680,29 +782,51 @@ def main():
           )
           if GRADIENT_DIAGNOSTICS_ENABLED:
             prompt_index = int(micro['prompt_index'])
-            prompt_gradient_records.append({
-                'prompt_index': prompt_index,
-                'question': str(batch[prompt_index]['question']),
-                'label': list(batch[prompt_index]['label']),
-                'reward_mean': float(np.mean(grouped[prompt_index])),
-                'reward_std': float(np.std(
-                    grouped[prompt_index], ddof=1
-                )),
-                'advantage_l2': float(np.linalg.norm(
-                    advantages_np[
-                        prompt_index * NUM_GENERATIONS:
-                        (prompt_index + 1) * NUM_GENERATIONS
-                    ]
-                )),
-                'completion_token_count': int(np.sum(
-                    np.asarray(e.completion_mask)
-                )),
-                'prompt_grad_norm': training.gradient_norm(micro_grads),
-                'prompt_contribution_grad_norm': training.gradient_norm(
-                    scaled_grads
-                ),
-                'loss_scale': float(loss_scale),
-            })
+            prompt_scaled_grads = jax.tree.map(
+                lambda gradient: gradient * micro['prompt_loss_scale'],
+                micro_grads,
+            )
+            prompt_grad_accumulator = (
+                prompt_scaled_grads
+                if prompt_grad_accumulator is None
+                else jax.tree.map(
+                    lambda accumulated, current: accumulated + current,
+                    prompt_grad_accumulator,
+                    prompt_scaled_grads,
+                )
+            )
+            prompt_global_loss_scale += float(loss_scale)
+            prompt_completion_token_count += int(
+                np.sum(np.asarray(e.completion_mask))
+            )
+            if micro['prompt_group_complete']:
+              prompt_grad_norm = training.gradient_norm(
+                  prompt_grad_accumulator
+              )
+              prompt_gradient_records.append({
+                  'prompt_index': prompt_index,
+                  'question': str(batch[prompt_index]['question']),
+                  'label': list(batch[prompt_index]['label']),
+                  'reward_mean': float(np.mean(grouped[prompt_index])),
+                  'reward_std': float(np.std(
+                      grouped[prompt_index], ddof=1
+                  )),
+                  'advantage_l2': float(np.linalg.norm(
+                      advantages_np[
+                          prompt_index * NUM_GENERATIONS:
+                          (prompt_index + 1) * NUM_GENERATIONS
+                      ]
+                  )),
+                  'completion_token_count': prompt_completion_token_count,
+                  'prompt_grad_norm': prompt_grad_norm,
+                  'prompt_contribution_grad_norm': (
+                      prompt_grad_norm * prompt_global_loss_scale
+                  ),
+                  'loss_scale': prompt_global_loss_scale,
+              })
+              prompt_grad_accumulator = None
+              prompt_global_loss_scale = 0.0
+              prompt_completion_token_count = 0
           logical_grads = (
               scaled_grads
               if logical_grads is None
@@ -715,6 +839,11 @@ def main():
           logical_loss = logical_loss + micro_loss * loss_scale
           logical_aux = tracking.merge_objective_aux(
               logical_aux, micro_aux, loss_scale
+          )
+        if GRADIENT_DIAGNOSTICS_ENABLED and prompt_grad_accumulator is not None:
+          raise RuntimeError(
+              'A prompt gradient diagnostic group ended before all of its '
+              'completion micro-batches were accumulated.'
           )
         last_loss = logical_loss
         aux = logical_aux

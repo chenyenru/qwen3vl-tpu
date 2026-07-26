@@ -53,6 +53,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from transformers import AutoProcessor
+from qwen3vl import diagnostics
 from qwen3vl import model as model_lib
 from qwen3vl import params as params_lib
 from qwen3vl.utils import encode_batch
@@ -182,6 +183,12 @@ class _SamplingState:
   # Token buffer: filled left-to-right, prompt first then generated tokens.
   token_buffer: jnp.ndarray  # [B, total_steps]
 
+  # Structural validity of each token-buffer slot.  This must not be inferred
+  # from token IDs: a model is allowed to emit the tokenizer's pad ID, and
+  # Qwen commonly aliases special-token IDs in ways that make value-based
+  # cache masking ambiguous.
+  token_valid_mask: jnp.ndarray  # [B, total_steps]
+
   # 1-D position of the *next* token to generate (all three M-RoPE axes
   # receive the same value for a pure-text token).
   next_position: jnp.ndarray  # [B]
@@ -194,6 +201,11 @@ class _SamplingState:
 
   # Accumulated logits (None when not requested).
   logits_buffer: jnp.ndarray | None  # [B, total_steps, V]
+
+  # Raw-model log-probability of each sampled token (None when not requested).
+  # This deliberately precedes temperature/top-p/top-k sampling transforms so
+  # it can be compared directly with a teacher-forced policy forward pass.
+  sampled_logprobs_buffer: jnp.ndarray | None  # [B, total_steps]
 
   # Random key threaded through top-p sampling.
   seed: jax.Array
@@ -208,6 +220,36 @@ class _SamplingState:
   forbidden_token_ids: tuple[int, ...] | None = flax.struct.field(
       pytree_node=False
   )
+
+
+def _trim_generated_row(
+    generated_tokens: np.ndarray,
+    generated_valid_mask: np.ndarray,
+    eos_tokens: set[int],
+) -> tuple[np.ndarray, bool, int]:
+  """Trim structural buffer padding and the first stop token.
+
+  Token values are never treated as padding here.  In particular, a pad-ID
+  token generated before a stop token remains part of the completion.
+  """
+  generated_tokens = np.asarray(generated_tokens)
+  generated_valid_mask = np.asarray(generated_valid_mask, dtype=bool)
+  invalid = np.flatnonzero(~generated_valid_mask)
+  cut = int(invalid[0]) if invalid.size else len(generated_tokens)
+  terminated = False
+  for index, token_id in enumerate(generated_tokens[:cut]):
+    if int(token_id) in eos_tokens:
+      cut = index
+      terminated = True
+      break
+  return generated_tokens[:cut], terminated, cut
+
+
+def _stop_token_mask(
+    token_ids: jax.Array, eos_ids: jax.Array
+) -> jax.Array:
+  """Return the per-row stop state for the complete configured stop set."""
+  return jnp.isin(token_ids, eos_ids)
 
 
 # ---------------------------------------------------------------------------
@@ -268,9 +310,11 @@ class Qwen3VLSampler:
       temperature: float,
       top_p: float,
       top_k: int | None,
+      eos_ids: jax.Array,
       forbidden_token_ids: tuple[int, ...] | None,
       seed: jax.Array,
       include_logits: bool,
+      include_sampled_logprobs: bool,
   ) -> _SamplingState:
     """Run the prefill pass and initialise the sampling state."""
     prefill_start = time.perf_counter()
@@ -345,6 +389,11 @@ class Qwen3VLSampler:
     )
     token_buffer[:, :seq_len] = input_ids
     token_buffer_jax = jnp.array(token_buffer)
+    token_valid_mask = np.zeros(
+        (batch_size, total_sampling_steps), dtype=bool
+    )
+    token_valid_mask[:, :seq_len] = np.asarray(attention_mask, dtype=bool)
+    token_valid_mask_jax = jnp.asarray(token_valid_mask, dtype=jnp.bool_)
 
     _log_rollout_stage(
         'kv_cache_init_start',
@@ -432,6 +481,50 @@ class Qwen3VLSampler:
         _tree_shape_summary(cache),
         _local_device_ids(),
         time.perf_counter() - prefill_start,
+    )
+    diagnostics.record_rollout_stage(
+        'vision_prefill_model_start',
+        elapsed_sec=time.perf_counter() - prefill_start,
+        step=debug_step,
+        outer_chunk=debug_outer_chunk,
+        inner_chunk=f'{inner_idx + 1}/{num_inner_chunks}',
+        prompts=batch_size,
+        input_tokens_shape=_array_shape(input_ids_jax),
+        positions_shape=_array_shape(positions_3d),
+        pixel_values_shape=_array_shape(pixel_values_jax),
+        vision_grid_cu_seqlens=grid_cu_seqlens,
+        vision_grid_cos_shape=(
+            _array_shape(vision_grid.cos) if vision_grid is not None else None
+        ),
+        vision_grid_sin_shape=(
+            _array_shape(vision_grid.sin) if vision_grid is not None else None
+        ),
+        vision_grid_pos_embed_idx_shape=(
+            _array_shape(vision_grid.pos_embed_idx)
+            if vision_grid is not None else None
+        ),
+        vision_grid_pos_embed_weights_shape=(
+            _array_shape(vision_grid.pos_embed_weights)
+            if vision_grid is not None else None
+        ),
+        vision_grid_pos_embed_gather_shape=(
+            _array_shape(vision_grid.pos_embed_gather)
+            if vision_grid is not None else None
+        ),
+        vision_grid_hashes={
+            'cos': _array_sha256(vision_grid.cos)
+            if vision_grid is not None else None,
+            'sin': _array_sha256(vision_grid.sin)
+            if vision_grid is not None else None,
+            'cu_seqlens': _array_sha256(vision_grid.cu_seqlens)
+            if vision_grid is not None else None,
+            'pos_embed_idx': _array_sha256(vision_grid.pos_embed_idx)
+            if vision_grid is not None else None,
+            'pos_embed_weights': _array_sha256(vision_grid.pos_embed_weights)
+            if vision_grid is not None else None,
+            'pos_embed_gather': _array_sha256(vision_grid.pos_embed_gather)
+            if vision_grid is not None else None,
+        },
     )
     _log_rollout_stage(
         'vision_prefill_model_dispatch_start',
@@ -529,6 +622,23 @@ class Qwen3VLSampler:
     _block_until_ready(first_token)
     _log_rollout_stage('first_token_sample_done', prefill_start)
     token_buffer_jax = token_buffer_jax.at[:, seq_len].set(first_token)
+    token_valid_mask_jax = token_valid_mask_jax.at[:, seq_len].set(True)
+
+    if include_sampled_logprobs:
+      first_raw_logps = jax.nn.log_softmax(
+          logits[:, -1, :].astype(jnp.float32), axis=-1
+      )
+      first_sampled_logps = jnp.take_along_axis(
+          first_raw_logps, first_token[:, None], axis=-1
+      )[:, 0]
+      sampled_logprobs_buffer = jnp.zeros(
+          (batch_size, total_sampling_steps), dtype=jnp.float32
+      )
+      sampled_logprobs_buffer = sampled_logprobs_buffer.at[:, seq_len].set(
+          first_sampled_logps
+      )
+    else:
+      sampled_logprobs_buffer = None
 
     next_position = jnp.max(positions_3d[0], axis=-1) + 1  # [B]
 
@@ -543,16 +653,17 @@ class Qwen3VLSampler:
     else:
       logits_buffer = None
 
-    eos_id = self._tokenizer.eos_token_id
-    done = jnp.isin(first_token, jnp.array([eos_id]))
+    done = _stop_token_mask(first_token, eos_ids)
 
     state = _SamplingState(
         decoding_step=jnp.int32(seq_len),
         token_buffer=token_buffer_jax,
+        token_valid_mask=token_valid_mask_jax,
         next_position=next_position,
         cache=cache,
         done=done,
         logits_buffer=logits_buffer,
+        sampled_logprobs_buffer=sampled_logprobs_buffer,
         seed=seed,
         total_sampling_steps=total_sampling_steps,
         num_input_tokens=seq_len,
@@ -600,17 +711,11 @@ class Qwen3VLSampler:
     pos = state.next_position[:, None]  # [B, 1]
     positions_3d = jnp.stack([pos, pos, pos], axis=0)  # [3, B, 1]
 
-    # KV-cache validity mask. With left-padded prompts the cache holds
-    # hundreds of pad-token K/V entries (slots 0..pad_len-1); without
-    # this mask the decode step attends to them and produces gibberish.
-    # token_buffer position i aligns with cache slot i, so pad/not-yet-
-    # generated slots are exactly where token_buffer == pad_id.
-    pad_id = (
-        self._tokenizer.pad_token_id
-        if self._tokenizer.pad_token_id is not None
-        else self._tokenizer.eos_token_id
-    )
-    cache_padding_mask = state.token_buffer != jnp.int32(pad_id)  # [B, buf]
+    # KV-cache validity is structural, not a property of the token value.
+    # This preserves a legitimately generated token even when its ID equals
+    # the tokenizer's pad ID, while still excluding left padding and future
+    # buffer slots.
+    cache_padding_mask = state.token_valid_mask  # [B, buf]
 
     model = nnx.merge(self._model_graphdef, params)
     logits, new_cache = model(
@@ -634,7 +739,8 @@ class Qwen3VLSampler:
     )
 
     new_token_buffer = state.token_buffer.at[:, step + 1].set(next_token)
-    new_done = state.done | jnp.isin(next_token, eos_ids)
+    new_token_valid_mask = state.token_valid_mask.at[:, step + 1].set(True)
+    new_done = state.done | _stop_token_mask(next_token, eos_ids)
 
     new_logits_buffer = state.logits_buffer
     if state.logits_buffer is not None:
@@ -642,13 +748,27 @@ class Qwen3VLSampler:
           logits[:, 0, :].astype(jnp.float32)
       )
 
+    new_sampled_logprobs_buffer = state.sampled_logprobs_buffer
+    if state.sampled_logprobs_buffer is not None:
+      raw_logps = jax.nn.log_softmax(
+          logits[:, 0, :].astype(jnp.float32), axis=-1
+      )
+      sampled_logps = jnp.take_along_axis(
+          raw_logps, next_token[:, None], axis=-1
+      )[:, 0]
+      new_sampled_logprobs_buffer = (
+          state.sampled_logprobs_buffer.at[:, step + 1].set(sampled_logps)
+      )
+
     return _SamplingState(
         decoding_step=step + 1,
         token_buffer=new_token_buffer,
+        token_valid_mask=new_token_valid_mask,
         next_position=state.next_position + 1,
         cache=new_cache,
         done=new_done,
         logits_buffer=new_logits_buffer,
+        sampled_logprobs_buffer=new_sampled_logprobs_buffer,
         seed=new_seed,
         total_sampling_steps=state.total_sampling_steps,
         num_input_tokens=state.num_input_tokens,
@@ -731,6 +851,7 @@ class Qwen3VLSampler:
       forced_vision_length: int | None = None,
       forced_vision_windows: int | None = None,
       forced_vision_hw: int | None = None,
+      return_logprobs: bool = False,
   ):
     """Generate and return both decoded strings and raw token arrays.
 
@@ -740,6 +861,8 @@ class Qwen3VLSampler:
       completion_tokens: list[np.ndarray]    — per-sample completion tokens,
           trimmed at the first EOS and stripped of pad tokens
       completion_terminated: list[bool]      — whether EOS was observed
+      completion_logprobs: list[np.ndarray] | None — raw-model sampled-token
+          log-probabilities aligned one-for-one with completion_tokens
       token_buffer: np.ndarray [B, total_steps] — full buffer (prompt + gen)
       prompt_seq_len: int             — left-padded prompt length L_prompt
 
@@ -817,6 +940,15 @@ class Qwen3VLSampler:
         input_shape=getattr(batch.input_tokens, 'shape', None),
         pixel_shape=getattr(batch.pixel_values, 'shape', None),
     )
+    diagnostics.record_rollout_stage(
+        'preprocess_done',
+        elapsed_sec=time.perf_counter() - generate_start,
+        step=getattr(self, 'debug_step', None),
+        outer_chunk=getattr(self, 'debug_outer_chunk', None),
+        prompts=len(prompts),
+        input_tokens_shape=_array_shape(batch.input_tokens),
+        pixel_values_shape=_array_shape(batch.pixel_values),
+    )
 
     # Vision SPMD fix: pad the (ragged) vision inputs to fixed shapes so every
     # host compiles the identical vision graph. Without this, an FSDP-sharded
@@ -876,9 +1008,11 @@ class Qwen3VLSampler:
         temperature=temperature,
         top_p=top_p if top_p is not None else 1.0,
         top_k=top_k,
+        eos_ids=eos_ids,
         forbidden_token_ids=forbidden_token_ids,
         seed=rng,
         include_logits=False,
+        include_sampled_logprobs=return_logprobs,
     )
     _log_rollout_stage('prefill_call_done', generate_start)
 
@@ -912,6 +1046,12 @@ class Qwen3VLSampler:
     )
     try:
       token_buffer_np = np.array(state.token_buffer)
+      sampled_logprobs_buffer_np = (
+          np.array(state.sampled_logprobs_buffer)
+          if state.sampled_logprobs_buffer is not None
+          else None
+      )
+      token_valid_mask_np = np.array(state.token_valid_mask, dtype=bool)
     finally:
       stop_transfer_heartbeat()
     _log_rollout_stage(
@@ -924,22 +1064,24 @@ class Qwen3VLSampler:
     _log_rollout_stage('text_decode_start', generate_start)
     texts: list[str] = []
     completion_tokens: list[np.ndarray] = []
+    completion_logprobs: list[np.ndarray] = []
     completion_terminated: list[bool] = []
-    for tb in token_buffer_np:
+    for row, tb in enumerate(token_buffer_np):
       gen = tb[seq_len:]
-      cut = len(gen)
-      terminated = False
-      for j, tok in enumerate(gen):
-        if int(tok) in eos_set:
-          cut = j
-          terminated = True
-          break
-      comp = gen[:cut]
-      comp_no_pad = comp[comp != pad_id]
-      completion_tokens.append(comp_no_pad.astype(np.int32))
+      gen_valid = token_valid_mask_np[row, seq_len:]
+      comp, terminated, cut = _trim_generated_row(
+          gen, gen_valid, eos_set
+      )
+      completion_tokens.append(comp.astype(np.int32))
+      if sampled_logprobs_buffer_np is not None:
+        completion_logprobs.append(
+            sampled_logprobs_buffer_np[row, seq_len:seq_len + cut].astype(
+                np.float32
+            )
+        )
       completion_terminated.append(terminated)
       texts.append(
-          self._tokenizer.decode(comp_no_pad.tolist(), skip_special_tokens=True)
+          self._tokenizer.decode(comp.tolist(), skip_special_tokens=True)
       )
     _log_rollout_stage('text_decode_done', generate_start)
 
@@ -948,6 +1090,11 @@ class Qwen3VLSampler:
         'prompt_tokens': batch.input_tokens.astype(np.int32),
         'completion_tokens': completion_tokens,
         'completion_terminated': completion_terminated,
+        'completion_logprobs': (
+            completion_logprobs
+            if sampled_logprobs_buffer_np is not None
+            else None
+        ),
         'token_buffer': token_buffer_np.astype(np.int32),
         'prompt_seq_len': int(seq_len),
     }

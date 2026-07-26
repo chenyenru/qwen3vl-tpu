@@ -19,7 +19,9 @@ import numpy as np
 from tunix.rl.rollout import base_rollout
 from tunix.sft.utils import show_hbm_usage
 
+from qwen3vl import diagnostics
 from qwen3vl import params as params_lib
+from qwen3vl import vision as vision_lib
 from qwen3vl.grpo.config import TrainerConfig
 from qwen3vl.rollout import qwen3vl_vanilla_rollout
 from qwen3vl.train_example import _maybe_initialize_jax_distributed
@@ -27,6 +29,17 @@ from qwen3vl.utils import load_processor
 
 
 logger = logging.getLogger(__name__)
+
+_QWEN_STOP_TOKEN_IDS = (151643, 151645)
+
+
+def qwen_stop_token_ids(processor: Any) -> list[int]:
+  """Return both Qwen end-of-text and end-of-message stop tokens."""
+  tokenizer_eos = getattr(processor.tokenizer, 'eos_token_id', None)
+  candidates = (tokenizer_eos, *_QWEN_STOP_TOKEN_IDS)
+  return list(dict.fromkeys(
+      int(token_id) for token_id in candidates if token_id is not None
+  ))
 
 
 def initialize_jax() -> None:
@@ -37,6 +50,11 @@ def initialize_jax() -> None:
       os.environ.get('JAX_COMPILATION_CACHE_DIR', '/tmp/jax_cache'),
   )
   jax.config.update('jax_explain_cache_misses', True)
+  diagnostics.write_identity_file(include_jax=True)
+  logger.info(
+      '[identity] %s',
+      json.dumps(diagnostics.identity_payload(include_jax=True)),
+  )
 
 
 def block_until_ready(tree: Any) -> None:
@@ -56,11 +74,117 @@ def make_actor_mesh(mesh_shape: tuple[int, ...]) -> jax.sharding.Mesh:
   return jax.make_mesh(mesh_shape, ('fsdp', 'tp'))
 
 
+def make_process_global_array(
+    mesh: jax.sharding.Mesh,
+    process_local_value: Any,
+    *,
+    batch_axis: int,
+    dtype: Any | None = None,
+) -> jax.Array:
+  """Construct an FSDP batch from process-major process-local data.
+
+  A plain ``jnp.asarray`` gives each process an unrelated fully addressable
+  array. Passing those arrays to a model whose activations are globally
+  sharded over ``fsdp`` leaves their row ownership implicit and can associate
+  a process's text/masks with another process's actor row. This constructor
+  makes that ownership explicit. JAX concatenates the process-local slices in
+  process order along ``batch_axis`` and places the resulting global batch on
+  the FSDP mesh.
+
+  This helper is only for tensors with a real batch/row axis. Use
+  ``make_process_global_vision_inputs`` to add that axis to flattened vision
+  inputs before global construction.
+  """
+  local = np.asarray(process_local_value, dtype=dtype)
+  if local.ndim == 0:
+    raise ValueError('A process-global batch array must have rank at least 1.')
+  if not -local.ndim <= batch_axis < local.ndim:
+    raise ValueError(
+        f'batch_axis={batch_axis} is invalid for shape {local.shape}.'
+    )
+  normalized_axis = batch_axis % local.ndim
+  if 'fsdp' not in mesh.axis_names:
+    raise ValueError(
+        f'Actor mesh must contain an fsdp axis; got {mesh.axis_names}.'
+    )
+  partition = [None] * local.ndim
+  partition[normalized_axis] = 'fsdp'
+  sharding = jax.sharding.NamedSharding(
+      mesh, jax.sharding.PartitionSpec(*partition)
+  )
+  return jax.make_array_from_process_local_data(sharding, local)
+
+
+def make_process_global_vision_inputs(
+    mesh: jax.sharding.Mesh,
+    pixel_values: Any,
+    vision_grid: vision_lib.VisionGridData,
+    *,
+    spatial_merge_size: int,
+    dtype: Any | None = None,
+) -> tuple[jax.Array, vision_lib.VisionGridData]:
+  """Construct process-global row-owned pixels and vision-grid metadata."""
+  owned_pixels, owned_grid = vision_lib.with_row_owner_axis(
+      pixel_values,
+      vision_grid,
+      spatial_merge_size=spatial_merge_size,
+  )
+  return (
+      make_process_global_array(
+          mesh,
+          owned_pixels,
+          batch_axis=0,
+          dtype=(
+              np.asarray(pixel_values).dtype
+              if dtype is None else dtype
+          ),
+      ),
+      vision_lib.VisionGridData(
+          cos=make_process_global_array(
+              mesh, owned_grid.cos, batch_axis=0
+          ),
+          sin=make_process_global_array(
+              mesh, owned_grid.sin, batch_axis=0
+          ),
+          cu_seqlens=make_process_global_array(
+              mesh, owned_grid.cu_seqlens, batch_axis=0
+          ),
+          pos_embed_idx=make_process_global_array(
+              mesh, owned_grid.pos_embed_idx, batch_axis=0
+          ),
+          pos_embed_weights=make_process_global_array(
+              mesh, owned_grid.pos_embed_weights, batch_axis=0
+          ),
+          pos_embed_gather=make_process_global_array(
+              mesh, owned_grid.pos_embed_gather, batch_axis=0
+          ),
+          row_token_counts=make_process_global_array(
+              mesh, owned_grid.row_token_counts, batch_axis=0
+          ),
+      ),
+  )
+
+
 def make_local_rollout_mesh(use_fsdp: bool) -> jax.sharding.Mesh:
   """Create a fully addressable per-host rollout mesh."""
   devices = jax.local_devices() if use_fsdp else [jax.local_devices()[0]]
   return jax.sharding.Mesh(
       np.asarray(devices, dtype=object).reshape((len(devices), 1)),
+      ('fsdp', 'tp'),
+  )
+
+
+def make_local_tensor_parallel_mesh() -> jax.sharding.Mesh:
+  """Create a fully addressable per-host mesh with all devices on TP.
+
+  The production vanilla rollout mesh is intentionally either TP1 or local
+  FSDP.  Parity diagnostics also need a same-TP-layout control: it separates
+  process/FSDP ownership bugs from the expected numerical effects of comparing
+  a distributed TP actor against a TP1 rollout model.
+  """
+  devices = np.asarray(jax.local_devices(), dtype=object)
+  return jax.sharding.Mesh(
+      devices.reshape((1, devices.size)),
       ('fsdp', 'tp'),
   )
 
@@ -129,11 +253,30 @@ def build_rollout_engine(
       temperature=config.temperature,
       top_p=config.top_p,
       top_k=config.top_k,
+      eos_tokens=qwen_stop_token_ids(processor),
+      return_logprobs=config.logprob_parity_enabled,
   )
   if config.rollout_engine == 'vllm':
+    if jax.process_count() > 1 and not config.vllm_global_mesh:
+      raise ValueError(
+          'Multi-host GRPO requires QWEN3VL_VLLM_GLOBAL_MESH=1. '
+          'Independent host-local vLLM engines advance PJRT launch IDs '
+          'independently and can hang when execution returns to the actor '
+          'global collectives.'
+      )
     from tunix.rl.rollout import vllm_rollout
 
-    os.environ.setdefault('TUNIX_VLLM_USE_LOCAL_TPU_DEVICE_IDS', '1')
+    if config.vllm_global_mesh:
+      # Independent per-host vLLM programs advance PJRT launch IDs by
+      # different amounts and cannot safely alternate with the actor's global
+      # FSDP collectives. Keep vLLM on the same global 8x4 device set instead.
+      os.environ['QWEN3VL_VLLM_GLOBAL_MESH'] = '1'
+      os.environ.pop('TUNIX_VLLM_USE_LOCAL_TPU_DEVICE_IDS', None)
+      vllm_data_parallel_size = jax.process_count()
+    else:
+      os.environ.pop('QWEN3VL_VLLM_GLOBAL_MESH', None)
+      os.environ.setdefault('TUNIX_VLLM_USE_LOCAL_TPU_DEVICE_IDS', '1')
+      vllm_data_parallel_size = config.vllm_dp
     tensor_parallel_size = (
         config.mesh_shape[1] if len(config.mesh_shape) > 1 else 1
     )
@@ -143,23 +286,48 @@ def build_rollout_engine(
         temperature=config.temperature,
         top_p=config.top_p,
         top_k=config.top_k,
+        eos_tokens=qwen_stop_token_ids(processor),
         tensor_parallel_size=tensor_parallel_size,
-        data_parallel_size=config.vllm_dp,
+        data_parallel_size=vllm_data_parallel_size,
         rollout_vllm_model_version=model_directory,
         rollout_vllm_hf_config_path=model_directory,
         rollout_vllm_tpu_backend_type='jax',
-        return_logprobs=config.num_iterations > 1,
+        return_logprobs=(
+            config.num_iterations > 1 or config.logprob_parity_enabled
+        ),
         rollout_vllm_init_with_random_weights=True,
         rollout_vllm_hbm_utilization=config.vllm_hbm,
+        # The runner chunks the local completion batch before calling the
+        # rollout engine.  Size vLLM for that actual request, not for every
+        # completion produced by the whole outer step; otherwise large VERO
+        # batches allocate a needlessly huge scheduler/KV-cache state even
+        # when QWEN3VL_ROLLOUT_BATCH_SIZE is small.
         rollout_vllm_max_num_seqs=(
-            config.num_prompts * config.num_generations
+            (
+                config.rollout_batch_size
+                or config.num_prompts * config.num_generations
+            )
+            * (jax.process_count() if config.vllm_global_mesh else 1)
         ),
         rollout_vllm_max_num_batched_tokens=config.vllm_max_batched_tokens,
+        # ChartQA images are normalized to a fixed square before rollout.
+        # Tell vLLM the same bound so it does not reserve/validate against the
+        # model processor's much larger default (16,777,216 pixels, or 16,384
+        # merged visual tokens for Qwen3-VL).  Keeping the rollout processor
+        # contract aligned lets max_num_batched_tokens reflect the real input
+        # shapes instead of that unreachable worst case.
+        rollout_vllm_kwargs={
+            'mm_processor_kwargs': {
+                'max_pixels': config.max_image_size * config.max_image_size,
+            },
+        },
     )
     logger.info(
-        '[rollout] engine=vllm tp=%d dp=%d hbm_util=%s model_dir=%s',
+        '[rollout] engine=vllm tp=%d dp=%d global_mesh=%s '
+        'hbm_util=%s model_dir=%s',
         tensor_parallel_size,
-        config.vllm_dp,
+        vllm_data_parallel_size,
+        config.vllm_global_mesh,
         config.vllm_hbm,
         model_directory,
     )
@@ -194,6 +362,15 @@ def build_rollout_engine(
       model=rollout_model,
       processor=processor,
       cache_config_or_size=config.rollout_cache_size,
+      forced_vision_length=config.forced_vision_length,
+      forced_vision_windows=config.forced_vision_windows,
+      forced_vision_hw=config.forced_vision_hw,
+  )
+  logger.info(
+      '[rollout] forced_vision_padding length=%s windows=%s hw=%s',
+      config.forced_vision_length,
+      config.forced_vision_windows,
+      config.forced_vision_hw,
   )
   return rollout, rollout_model, rollout_config
 
@@ -229,6 +406,8 @@ def generate_in_chunks(
         '[step %d] rollout chunk 1/1 start proc=%d prompts=%d seed=%s',
         step, jax.process_index(), len(prompt_texts), rollout_config.seed,
     )
+    setattr(rollout, 'debug_step', step)
+    setattr(rollout, 'debug_outer_chunk', '1/1')
     output = rollout.generate(
         prompts=prompt_texts, rollout_config=rollout_config, images=images
     )
@@ -263,6 +442,8 @@ def generate_in_chunks(
         step, index + 1, num_splits, jax.process_index(), lo, hi, hi - lo,
         rollout_config.seed,
     )
+    setattr(rollout, 'debug_step', step)
+    setattr(rollout, 'debug_outer_chunk', f'{index + 1}/{num_splits}')
     output = rollout.generate(
         prompts=prompt_texts[lo:hi],
         rollout_config=rollout_config,
@@ -323,8 +504,13 @@ def runtime_identity() -> str:
   )
 
 
-def host_barrier(config: TrainerConfig, name: str) -> None:
-  """Synchronize model-loading phases through the host coordination service."""
+def host_barrier(
+    config: TrainerConfig,
+    name: str,
+    *,
+    timeout_ms: int | None = None,
+) -> None:
+  """Synchronize host phases through the coordination service."""
   if jax.process_count() == 1:
     return
   client = jax_distributed.global_state.client
@@ -338,10 +524,11 @@ def host_barrier(config: TrainerConfig, name: str) -> None:
       barrier_name, jax.process_index(), jax.process_count(), runtime_identity(),
   )
   started = time.perf_counter()
-  client.wait_at_barrier(
-      barrier_name,
-      int(os.environ.get('QWEN3VL_MODEL_LOAD_BARRIER_TIMEOUT_MS', '180000')),
-  )
+  if timeout_ms is None:
+    timeout_ms = int(
+        os.environ.get('QWEN3VL_MODEL_LOAD_BARRIER_TIMEOUT_MS', '180000')
+    )
+  client.wait_at_barrier(barrier_name, timeout_ms)
   logger.info(
       '[model-load barrier] exited %s proc=%d elapsed_sec=%.2f identity=%s',
       barrier_name, jax.process_index(), time.perf_counter() - started,
@@ -363,6 +550,16 @@ def post_rollout_barrier(config: TrainerConfig, step: int) -> float:
   ))
   barrier_name = f'{config.run_id}_post_rollout_{step}'
   proc = jax.process_index()
+  last_stage = diagnostics.last_stage_payload()
+  try:
+    client.key_value_set(
+        f'{barrier_name}_arrival_{proc}', json.dumps(last_stage)
+    )
+  except Exception:
+    logger.exception(
+        '[step %d] failed to write post-rollout arrival metadata proc=%d',
+        step, proc,
+    )
   logger.info(
       '[step %d] BARRIER ARRIVAL name=%s proc=%d/%d identity=%s',
       step, barrier_name, proc, jax.process_count(), runtime_identity(),
@@ -371,11 +568,22 @@ def post_rollout_barrier(config: TrainerConfig, step: int) -> float:
   try:
     client.wait_at_barrier(barrier_name, timeout_ms)
   except Exception:
+    arrivals = {}
+    missing = []
+    for candidate in range(jax.process_count()):
+      try:
+        raw = client.blocking_key_value_get(
+            f'{barrier_name}_arrival_{candidate}', 100
+        )
+        arrivals[str(candidate)] = json.loads(raw)
+      except Exception:
+        missing.append(candidate)
     logger.exception(
         '[step %d] BARRIER FAILED name=%s proc=%d/%d elapsed_sec=%.2f '
-        'identity=%s',
+        'identity=%s missing_procs=%s arrivals=%s',
         step, barrier_name, proc, jax.process_count(),
-        time.perf_counter() - started, runtime_identity(),
+        time.perf_counter() - started, runtime_identity(), missing,
+        json.dumps(arrivals, sort_keys=True),
     )
     raise
   elapsed = time.perf_counter() - started

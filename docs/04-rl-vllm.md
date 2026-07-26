@@ -38,28 +38,37 @@ actor→vLLM weight sync is correct. Curve:
 
 ## How the vLLM rollout is wired (the important architecture note)
 
-This is **not** vLLM data-parallelism. Each host runs an **independent**
-`TP=CHIPS_PER_HOST` vLLM engine on its **local** chips (`dp=1`); the
-data-parallelism across the slice is the `NUM_WORKERS` separate JAX processes —
-exactly mirroring the vanilla per-host replicated rollout. The launcher
-therefore sets:
+Multi-host GRPO uses one global `DP=NUM_WORKERS, TP=CHIPS_PER_HOST` vLLM mesh.
+Every JAX controller receives the same host-ordered global prompt/image batch,
+executes the same global vLLM schedule, and returns only its process-local
+rows. This is required because the rollout and actor share one distributed
+PJRT runtime: independent host-local engines advance launch IDs differently
+and can hang when execution returns to the actor's global FSDP collectives.
 
-- `TUNIX_VLLM_USE_LOCAL_TPU_DEVICE_IDS=1` — otherwise the TPU worker is handed a
-  *global* device index it doesn't own → `KeyError` in `tpu_worker.init_device`.
-- `tensor_parallel_size = CHIPS_PER_HOST`, `data_parallel_size = 1`.
+The `run_rl_vllm.sh` wrapper therefore enables
+`QWEN3VL_VLLM_GLOBAL_MESH=1`. The runtime fails closed if a multi-host vLLM
+run attempts to use local engines.
 
-Weight sync each step: the FSDP-sharded actor params are gathered
-(`process_allgather`, tiled) then pushed into vLLM via
-`transfer_state_with_mappings` using `BACKEND_MAPPINGS['vllm_jax']` (defined in
-`qwen3vl/mapping_vllm_jax.py` — it maps tunix nnx params →
-tpu-inference flat state, including the vision patch-embed `Conv3D` reshape).
+Weight sync each step reshards the actor's global FSDP state directly into
+vLLM via `transfer_state_with_mappings` and
+`BACKEND_MAPPINGS['vllm_jax']` (defined in
+`qwen3vl/mapping_vllm_jax.py`; it maps Tunix nnx params to tpu-inference flat
+state, including the vision patch-embed `Conv3D` reshape). It does not first
+replicate the full 8B state into every host.
+
+Qwen3-VL's current vision encoder still has literal tensor batch `B=1`.
+Multiple images are concatenated along the vision sequence and separated by
+segment IDs. Vision attention is consequently replicated over vLLM's DP axis
+while its heads remain TP-sharded. This is correct but leaves a rollout
+throughput optimization opportunity.
 
 ## vLLM-specific tunables
 
 | Var | Default | Meaning |
 |---|---|---|
 | `QWEN3VL_VLLM_HBM` | `0.3` | HBM fraction for vLLM's paged KV. **Lower to ~0.15 if the train step OOMs** (the actor + gradient program also need HBM). |
-| `QWEN3VL_VLLM_MAX_BATCHED_TOKENS` | `16384` | token budget; must exceed the per-image multimodal expansion (~16k tokens for one Qwen3-VL image) or vLLM rejects the batch. |
+| `QWEN3VL_VLLM_MAX_BATCHED_TOKENS` | `16384` | Scheduler token budget. It must cover the configured prompt and multimodal prefill shape. With fixed 512×512 images and matching `mm_processor_kwargs.max_pixels`, `4096` is verified. |
+| `QWEN3VL_VLLM_GLOBAL_MESH` | `1` in `run_rl_vllm.sh` | Required for multi-host GRPO; uses one global DP/TP rollout mesh. |
 
 All other knobs are shared with pipeline B — see
 [`03-rl-vanilla.md`](03-rl-vanilla.md) and [`grpo_launch.sh`](../scripts/grpo_launch.sh).
@@ -81,8 +90,9 @@ fallback with the fewest moving parts.
 
 | Symptom | Check |
 |---|---|
-| `KeyError: <n>` in `tpu_worker.init_device` | `TUNIX_VLLM_USE_LOCAL_TPU_DEVICE_IDS=1` + `dp=1` (launcher sets these). |
-| `max_tokens_per_mm_item > max_num_batched_tokens` | raise `QWEN3VL_VLLM_MAX_BATCHED_TOKENS` (≥16384). |
+| Multi-host runtime rejects local vLLM engines | Launch through `run_rl_vllm.sh` or set `QWEN3VL_VLLM_GLOBAL_MESH=1`. |
+| `KeyError: <n>` in `tpu_worker.init_device` | Check that the global-mesh tpu-inference patches are present on every worker. |
+| `max_tokens_per_mm_item > max_num_batched_tokens` | Align `QWEN3VL_MAX_IMAGE_SIZE` with the real preprocessing bound, then raise `QWEN3VL_VLLM_MAX_BATCHED_TOKENS` if the resulting prefill still exceeds it. |
 | OOM at train step (vLLM fit, gradient didn't) | lower `QWEN3VL_VLLM_HBM` (0.3 → 0.15). |
 | `JAX does not support per-request seed` | known TPU constraint; the rollout passes `seed=None`. |
 | `has no sync_from_actor` / weight-sync crash | stale `vendor/tunix` checkout — pinned to the `setup-repo-extraction` branch; `git submodule update --init --recursive` to refresh. |

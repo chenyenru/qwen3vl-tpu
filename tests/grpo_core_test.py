@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -12,10 +13,43 @@ import pytest
 
 from qwen3vl.grpo import config as config_lib
 from qwen3vl.grpo import data as data_lib
+from qwen3vl.grpo import runtime as runtime_lib
 from qwen3vl.grpo import tracking
 from qwen3vl.grpo import training
 from tunix.rl import common as tunix_common
 from tunix.rl.grpo import grpo_learner
+
+
+def test_load_hf_dataset_uses_load_dataset_for_non_saved_path(
+    monkeypatch,
+) -> None:
+  expected = object()
+  monkeypatch.setattr(
+      data_lib.datasets,
+      'load_dataset',
+      lambda dataset_id, split: (dataset_id, split, expected),
+  )
+  assert data_lib._load_hf_dataset('HuggingFaceM4/ChartQA', 'train') == (
+      'HuggingFaceM4/ChartQA',
+      'train',
+      expected,
+  )
+
+
+def test_load_hf_dataset_uses_load_from_disk_for_saved_dataset(
+    tmp_path: Path, monkeypatch
+) -> None:
+  (tmp_path / 'state.json').write_text('{}')
+  expected = object()
+  monkeypatch.setattr(
+      data_lib.datasets, 'load_from_disk', lambda path: expected
+  )
+  monkeypatch.setattr(
+      data_lib.datasets,
+      'load_dataset',
+      lambda *args, **kwargs: pytest.fail('load_dataset must not be called'),
+  )
+  assert data_lib._load_hf_dataset(str(tmp_path), 'train') is expected
 
 
 def test_compute_advantages_matches_tunix() -> None:
@@ -26,6 +60,49 @@ def test_compute_advantages_matches_tunix() -> None:
       rtol=1e-12,
       atol=1e-12,
   )
+
+
+@pytest.mark.parametrize(
+    ('shape', 'batch_axis', 'expected_spec'),
+    [
+        ((2, 4), 0, jax.sharding.PartitionSpec('fsdp', None)),
+        ((3, 2, 4), 1, jax.sharding.PartitionSpec(None, 'fsdp', None)),
+        ((2,), 0, jax.sharding.PartitionSpec('fsdp')),
+    ],
+)
+def test_make_process_global_array_preserves_values_and_batch_axis_sharding(
+    shape, batch_axis, expected_spec
+) -> None:
+  devices = np.asarray(jax.devices()[:1], dtype=object).reshape(1, 1)
+  mesh = jax.sharding.Mesh(devices, ('fsdp', 'tp'))
+  local = np.arange(np.prod(shape), dtype=np.int32).reshape(shape)
+
+  global_array = runtime_lib.make_process_global_array(
+      mesh, local, batch_axis=batch_axis, dtype=np.int32
+  )
+
+  np.testing.assert_array_equal(np.asarray(global_array), local)
+  assert global_array.sharding.spec == expected_spec
+
+
+def test_make_process_global_array_rejects_values_without_a_batch_axis(
+) -> None:
+  devices = np.asarray(jax.devices()[:1], dtype=object).reshape(1, 1)
+  mesh = jax.sharding.Mesh(devices, ('fsdp', 'tp'))
+
+  with pytest.raises(ValueError, match='rank at least 1'):
+    runtime_lib.make_process_global_array(mesh, np.asarray(1), batch_axis=0)
+
+
+def test_make_local_tensor_parallel_mesh_uses_every_local_device() -> None:
+  mesh = runtime_lib.make_local_tensor_parallel_mesh()
+
+  assert mesh.axis_names == ('fsdp', 'tp')
+  assert mesh.shape == {
+      'fsdp': 1,
+      'tp': jax.local_device_count(),
+  }
+  assert set(mesh.devices.flat) == set(jax.local_devices())
 
 
 @pytest.mark.parametrize(
@@ -155,6 +232,23 @@ def test_tunix_batching_counts_prompts_and_preserves_generation_groups() -> None
   assert plan.logical_splits == 2
   assert plan.local_completions_per_logical_batch == 8
   assert plan.optimizer_updates_per_rollout == 6
+
+
+def test_smaller_completion_microbatch_keeps_two_updates_per_rollout() -> None:
+  plan = config_lib.resolve_batching(
+      local_num_prompts=16,
+      num_generations=8,
+      process_count=16,
+      train_micro_batch_global=128,
+      completion_micro_batch_size=4,
+      num_iterations=1,
+  )
+  assert plan.global_prompt_batch == 256
+  assert plan.train_micro_batch_local == 8
+  assert plan.local_completions_per_logical_batch == 64
+  assert plan.completion_micro_batch_size == 4
+  assert plan.logical_splits == 2
+  assert plan.optimizer_updates_per_rollout == 2
 
 
 def test_align_completion_logps_uses_shifted_model_coordinates() -> None:

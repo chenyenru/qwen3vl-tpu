@@ -18,9 +18,12 @@
 #   QWEN3VL_DISABLE_CHECKPOINTS=0      (smoke wrapper forces this to 1)
 #   QWEN3VL_WANDB_ENTROPY_EVERY_N_ROLLOUTS=10  (0 disables sampled entropy)
 #   QWEN3VL_OVERFIT=0                 QWEN3VL_MAX_NEW_TOKENS=128  QWEN3VL_MAX_IMAGE_SIZE=512
+#   QWEN3VL_FORCED_VISION_LENGTH=<patches> QWEN3VL_FORCED_VISION_WINDOWS=<cu cap>
+#   QWEN3VL_FORCED_VISION_HW=<positional entries>  (vanilla; set all three)
 #   QWEN3VL_TEMPERATURE=1.0           QWEN3VL_TOP_P=0.95          QWEN3VL_TOP_K=-1
 #   QWEN3VL_MESH_SHAPE=<NUM_WORKERS,CHIPS_PER_HOST>
-#   QWEN3VL_VLLM_HBM=0.3              QWEN3VL_VLLM_MAX_BATCHED_TOKENS=16384  (vLLM engine only)
+#   QWEN3VL_VLLM_HBM=0.3              QWEN3VL_VLLM_MAX_BATCHED_TOKENS=16384
+#   QWEN3VL_VLLM_GLOBAL_MESH=1         (vLLM: span all hosts; required for multi-host GRPO)
 #   RUN_NAME=qwen3vl_<size>_chartqa_grpo
 #   QWEN3VL_RESUME_FROM=<ckpt mgr dir>  QWEN3VL_RESUME_FROM_STEP=<int>
 # ============================================================================
@@ -60,24 +63,58 @@ QWEN3VL_FORMAT_REWARD="${QWEN3VL_FORMAT_REWARD:-0.1}"
 QWEN3VL_MAX_STEPS="${QWEN3VL_MAX_STEPS:-4}"
 QWEN3VL_CKPT_EVERY_N_STEPS="${QWEN3VL_CKPT_EVERY_N_STEPS:-2}"
 QWEN3VL_DISABLE_CHECKPOINTS="${QWEN3VL_DISABLE_CHECKPOINTS:-0}"
+QWEN3VL_SSH_BATCH_SIZE="${QWEN3VL_SSH_BATCH_SIZE:-$NUM_WORKERS}"
 RUN_NAME="${RUN_NAME:-qwen3vl_${QWEN3VL_MODEL_SIZE}_chartqa_grpo}"
 QWEN3VL_RUN_ID="${QWEN3VL_RUN_ID:-$RUN_NAME}"
+
+# ChartQA normalizes every sample to one fixed square image. Resolve fixed
+# vision caps for vanilla rollout unless the caller supplied explicit values.
+# Qwen3-VL uses 16x16 spatial patches; cu_seqlens has one frame boundary per
+# image, plus one extra isolated padding window required by pad_vision_inputs.
+if [ "$ENGINE" = "vanilla" ]; then
+  if [ $((QWEN3VL_MAX_IMAGE_SIZE % 16)) -ne 0 ]; then
+    echo "[grpo] QWEN3VL_MAX_IMAGE_SIZE must be divisible by 16 for automatic vision caps" >&2
+    exit 2
+  fi
+  VISION_CAP_COUNT=0
+  for name in QWEN3VL_FORCED_VISION_LENGTH QWEN3VL_FORCED_VISION_WINDOWS QWEN3VL_FORCED_VISION_HW; do
+    [ -n "${!name:-}" ] && VISION_CAP_COUNT=$((VISION_CAP_COUNT + 1))
+  done
+  if [ "$VISION_CAP_COUNT" -ne 0 ] && [ "$VISION_CAP_COUNT" -ne 3 ]; then
+    echo "[grpo] all three QWEN3VL_FORCED_VISION_* caps must be set together" >&2
+    exit 2
+  fi
+  if [ "$VISION_CAP_COUNT" -eq 0 ]; then
+    VISION_ROLLOUT_BATCH="${QWEN3VL_ROLLOUT_BATCH_SIZE:-$((QWEN3VL_NUM_PROMPTS * QWEN3VL_NUM_GENERATIONS))}"
+    VISION_PATCH_SIDE=$((QWEN3VL_MAX_IMAGE_SIZE / 16))
+    QWEN3VL_FORCED_VISION_LENGTH=$((VISION_ROLLOUT_BATCH * VISION_PATCH_SIDE * VISION_PATCH_SIDE))
+    QWEN3VL_FORCED_VISION_WINDOWS=$((VISION_ROLLOUT_BATCH + 1))
+    QWEN3VL_FORCED_VISION_HW="$QWEN3VL_FORCED_VISION_LENGTH"
+  fi
+fi
 
 DATE_TIME_STR="$(date -u +%Y%m%dT%H%M%SZ)"
 RUN_ROOT="$BUCKET_MOUNT/tunix_runs/${RUN_NAME}/${DATE_TIME_STR}"
 QWEN3VL_CKPT_DIR="${QWEN3VL_CKPT_DIR:-${RUN_ROOT}/checkpoints}"
 LOCAL_LOG_DIR="${LOCAL_LOG_DIR:-$(pwd)/logs/${DATE_TIME_STR}_${RUN_NAME}}"
+RUN_SAFE="${RUN_NAME//[^A-Za-z0-9_.-]/_}"
 REMOTE_LOG="/tmp/qwen3vl_grpo_run_$(whoami).log"
+SOURCE_MANIFEST_HASH="${QWEN3VL_SOURCE_MANIFEST_HASH:-$(git -C "$REPO_DIR" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)}"
+if ! git -C "$REPO_DIR" diff --no-ext-diff --quiet -- . 2>/dev/null; then
+  SOURCE_MANIFEST_HASH="${SOURCE_MANIFEST_HASH}-dirty"
+fi
 mkdir -p "$LOCAL_LOG_DIR"
 
 echo "[grpo] TPU=$TPU_NAME zone=$ZONE  engine=$ENGINE  venv=$VENV_PYTHON"
 echo "[grpo] model=$QWEN3VL_MODEL_DIR size=$QWEN3VL_MODEL_SIZE  mesh=$QWEN3VL_MESH_SHAPE"
 echo "[grpo] semantics=tunix-v1  iterations=$QWEN3VL_NUM_ITERATIONS  loss_agg=$QWEN3VL_LOSS_AGG_MODE"
 echo "[grpo] N_prompts=$QWEN3VL_NUM_PROMPTS  G=$QWEN3VL_NUM_GENERATIONS  steps=$QWEN3VL_MAX_STEPS  lr=$QWEN3VL_LR  clip=$QWEN3VL_GRAD_CLIP  overfit=${QWEN3VL_OVERFIT:-0}"
+echo "[grpo] forced_vision_padding length=${QWEN3VL_FORCED_VISION_LENGTH:-off} windows=${QWEN3VL_FORCED_VISION_WINDOWS:-off} hw=${QWEN3VL_FORCED_VISION_HW:-off}"
 echo "[grpo] lr_warmup_steps=${QWEN3VL_LR_WARMUP_STEPS:-0}  kl_coeff=$QWEN3VL_KL_COEFF  clip_eps=[$QWEN3VL_CLIP_EPS_LOW,$QWEN3VL_CLIP_EPS_HIGH]  train_micro_batch_global=${QWEN3VL_TRAIN_MICRO_BATCH_SIZE:-all-prompts}"
 echo "[grpo] format_reward_weight=$QWEN3VL_FORMAT_REWARD  run_id=$QWEN3VL_RUN_ID  wandb_id=${WANDB_RUN_ID:-unset}  wandb_resume=${WANDB_RESUME:-allow}"
 echo "[grpo] ckpt=$QWEN3VL_CKPT_DIR"
 echo "[grpo] checkpointing_disabled=$QWEN3VL_DISABLE_CHECKPOINTS"
+echo "[grpo] ssh_batch_size=$QWEN3VL_SSH_BATCH_SIZE"
 echo "[grpo] wandb=${QWEN3VL_WANDB:-0} entropy_every_n_rollouts=${QWEN3VL_WANDB_ENTROPY_EVERY_N_ROLLOUTS:-10}"
 echo "[grpo] jax_cache=$JAX_COMPILATION_CACHE_DIR  local_log=$LOCAL_LOG_DIR/launcher.log"
 
@@ -87,7 +124,6 @@ echo "[grpo] jax_cache=$JAX_COMPILATION_CACHE_DIR  local_log=$LOCAL_LOG_DIR/laun
 # and pre-kill all-worker py-spy capture. Any guard breach tears down the
 # trainer on every worker.
 if [ "${QWEN3VL_START_GRPOMON:-1}" = "1" ]; then
-  RUN_SAFE="${RUN_NAME//[^A-Za-z0-9_.-]/_}"
   MONITOR_DIR="$LOCAL_LOG_DIR/grpomon"
   REMOTE_MONITOR_DIR="/tmp/qwen3vl_grpomon_${DATE_TIME_STR}_${RUN_SAFE}"
   mkdir -p "$MONITOR_DIR" "$HOME/.grpomon"
@@ -113,6 +149,8 @@ if [ "${QWEN3VL_START_GRPOMON:-1}" = "1" ]; then
   REMOTE_DEVICE_MONITOR_CMD="set -uo pipefail; \
     mkdir -p '${REMOTE_MONITOR_DIR}'; \
     while read -r pid; do [ -n \"\$pid\" ] && kill \"\$pid\" >/dev/null 2>&1 || true; done < <(pgrep -f '^bash .*/grpo_worker_watchdog[.]sh$' 2>/dev/null || true); \
+    if [ -e '${REMOTE_LOG}' ] || [ -L '${REMOTE_LOG}' ]; then mv '${REMOTE_LOG}' '${REMOTE_LOG}.prelaunch.${DATE_TIME_STR}'; fi; \
+    if [ -e /tmp/qwen3vl_watchdog_killed ]; then mv /tmp/qwen3vl_watchdog_killed '/tmp/qwen3vl_watchdog_killed.prelaunch.${DATE_TIME_STR}'; fi; \
     nohup env LOG='${REMOTE_LOG}' WD_LOG='${REMOTE_MONITOR_DIR}/device_watchdog.out' \
       TPU_NAME='${TPU_NAME}' ZONE='${ZONE}' NUM_WORKERS='${NUM_WORKERS}' \
       bash '${REPO_DIR}/scripts/grpo_worker_watchdog.sh' >/dev/null 2>&1 & \
@@ -123,7 +161,7 @@ if [ "${QWEN3VL_START_GRPOMON:-1}" = "1" ]; then
   REMOTE_DEVICE_MONITOR_SHELL=$(printf 'bash -lc %q' "$REMOTE_DEVICE_MONITOR_CMD")
   echo "[grpo] arming per-worker device/OOM guards"
   if ! gcloud alpha compute tpus tpu-vm ssh "$TPU_NAME" --zone="$ZONE" \
-      --worker=all --batch-size="$NUM_WORKERS" \
+      --worker=all --batch-size="$QWEN3VL_SSH_BATCH_SIZE" \
       --command="$REMOTE_DEVICE_MONITOR_SHELL"; then
     echo "[grpo] failed to arm grpomon device guard on every worker; aborting" >&2
     exit 3
@@ -181,12 +219,37 @@ if [ -n "${QWEN3VL_ROLLOUT_BATCH_SIZE:-}" ]; then
   ROLLOUT_BATCH_EXPORT="export QWEN3VL_ROLLOUT_BATCH_SIZE='${QWEN3VL_ROLLOUT_BATCH_SIZE}';"
   echo "[grpo] rollout_batch_size=$QWEN3VL_ROLLOUT_BATCH_SIZE"
 fi
+VISION_PADDING_EXPORTS=""
+for name in \
+  QWEN3VL_FORCED_VISION_LENGTH \
+  QWEN3VL_FORCED_VISION_WINDOWS \
+  QWEN3VL_FORCED_VISION_HW; do
+  if [ -n "${!name:-}" ]; then
+    VISION_PADDING_EXPORTS="${VISION_PADDING_EXPORTS} export ${name}='${!name}';"
+  fi
+done
 DEBUG_EXPORT_LINES=""
 for name in \
+  SKIP_JAX_PRECOMPILE \
+  QWEN3VL_LOGPROB_PARITY_DIR \
+  QWEN3VL_TEXT_LOGPROB_DIAGNOSTIC \
+  QWEN3VL_VISION_BATCH_DIAGNOSTIC_ONLY \
+  QWEN3VL_LONG_DECODE_DIAGNOSTIC_ONLY \
+  QWEN3VL_LONG_DECODE_TOKENS \
+  QWEN3VL_INPUT_OWNERSHIP_DIAGNOSTIC_ONLY \
+  QWEN3VL_INPUT_OWNERSHIP_B4_ONLY \
+  QWEN3VL_VISION_LAYER_DIAGNOSTIC_ONLY \
+  QWEN3VL_DECODER_LAYER_DIAGNOSTIC_ONLY \
+  QWEN3VL_DECODER_LAYER0_SUBDIAGNOSTIC_ONLY \
+  QWEN3VL_DECODER_LOCAL_B8_CONTROL \
+  QWEN3VL_DECODER_LOCAL_TP_CONTROL \
+  QWEN3VL_STABLE_PARITY_MATH \
   QWEN3VL_DUMP_ROLLOUT_INPUTS \
   QWEN3VL_DISABLE_CHUNKED_PREFILL \
   QWEN3VL_PREFILL_CHUNK_SIZE \
   QWEN3VL_POST_ROLLOUT_BARRIER_TIMEOUT_MS \
+  QWEN3VL_VLLM_GLOBAL_MESH \
+  QWEN3VL_VLLM_INIT_WAVE_SIZE \
   QWEN3VL_ROLLOUT_HEARTBEAT_SEC \
   QWEN3VL_SAFETENSORS_LEAF_LOG; do
   if [ -n "${!name:-}" ]; then
@@ -254,23 +317,52 @@ REMOTE_CMD="set -uo pipefail; \
   export WANDB_RESUME='${WANDB_RESUME:-allow}'; \
   export RUN_NAME='${RUN_NAME:-qwen3vl-grpo}'; \
   export QWEN3VL_RUN_ID='${QWEN3VL_RUN_ID}'; \
+  export QWEN3VL_RUN_SAFE='${RUN_SAFE}'; \
+  export QWEN3VL_SOURCE_MANIFEST_HASH='${SOURCE_MANIFEST_HASH}'; \
+  export QWEN3VL_DIAGNOSTICS_INCLUDE_JAX=1; \
   ${SYS_PROMPT_EXPORT} \
   ${RESUME_EXPORT_LINES} \
   ${TUNIX_BATCH_EXPORTS} \
   ${ROLLOUT_BATCH_EXPORT} \
+  ${VISION_PADDING_EXPORTS} \
   ${DEBUG_EXPORT_LINES} \
   if [ -d '${REPO_DIR}' ]; then cd '${REPO_DIR}'; fi; \
+  remote_host=\$(hostname); \
+  launch_pid=\$\$; \
+  remote_unique_log=\"/tmp/qwen3vl_grpo_${RUN_SAFE}_host_\${remote_host}_pid_\${launch_pid}.log\"; \
+  export QWEN3VL_IDENTITY_PATH=\"/tmp/qwen3vl_grpo_${RUN_SAFE}_identity.json\"; \
+  export QWEN3VL_ROLLOUT_SHAPES_PATH=\"/tmp/qwen3vl_grpo_${RUN_SAFE}_rollout_shapes.jsonl\"; \
+  rm -f '${REMOTE_LOG}'; \
+  ln -s \"\${remote_unique_log}\" '${REMOTE_LOG}'; \
+  echo \"[grpo] launch_utc=\$(date -u +%Y-%m-%dT%H:%M:%SZ) host=\${remote_host} pid=\${launch_pid} run=${RUN_NAME} run_safe=${RUN_SAFE} source_manifest_hash=${SOURCE_MANIFEST_HASH} log=\${remote_unique_log}\" > \"\${remote_unique_log}\"; \
   set +e; \
-  '${VENV_PYTHON}' -m qwen3vl.grpo > ${REMOTE_LOG} 2>&1; \
+  '${VENV_PYTHON}' -m qwen3vl.grpo >> \"\${remote_unique_log}\" 2>&1; \
   exit_code=\$?; \
-  echo \"[\$(hostname)] exit=\${exit_code}; log=${REMOTE_LOG}\"; \
-  tail -40 ${REMOTE_LOG} || true; \
+  echo \"[\$(hostname)] exit=\${exit_code}; log=\${remote_unique_log} compat=${REMOTE_LOG}\"; \
+  tail -40 \"\${remote_unique_log}\" || true; \
   exit \${exit_code}"
 
 echo "[grpo] launching on all $NUM_WORKERS workers (batched ssh)"
-REMOTE_SHELL_CMD=$(printf 'bash -lc %q' "$REMOTE_CMD")
+REMOTE_LAUNCH_SCRIPT="/tmp/qwen3vl_grpo_launch_${DATE_TIME_STR}_${RUN_SAFE}.sh"
+LOCAL_LAUNCH_SCRIPT=$(mktemp)
+cleanup_local_launch_script() {
+  rm -f "$LOCAL_LAUNCH_SCRIPT"
+}
+trap cleanup_local_launch_script EXIT
+printf '#!/bin/bash\n%s\n' "$REMOTE_CMD" >"$LOCAL_LAUNCH_SCRIPT"
+chmod 700 "$LOCAL_LAUNCH_SCRIPT"
+
+# Passing the full trainer command inline to 16 concurrent OpenSSH processes
+# can trigger a gcloud TPU-VM fan-out bug where ssh reports random bytes as a
+# nonexistent line 54 of /etc/ssh/ssh_config. Stage the payload once per
+# worker, then keep the concurrent SSH command short. Concurrent startup is
+# still required: a serialized foreground launch deadlocks distributed init.
+gcloud compute tpus tpu-vm scp "$LOCAL_LAUNCH_SCRIPT" \
+  "${REMOTE_USER:-rebecca}@${TPU_NAME}:${REMOTE_LAUNCH_SCRIPT}" \
+  --zone="$ZONE" --worker=all
+REMOTE_SHELL_CMD=$(printf 'bash %q' "$REMOTE_LAUNCH_SCRIPT")
 gcloud alpha compute tpus tpu-vm ssh "$TPU_NAME" --zone="$ZONE" \
-  --worker=all --batch-size="$NUM_WORKERS" \
+  --worker=all --batch-size="$QWEN3VL_SSH_BATCH_SIZE" \
   --command="$REMOTE_SHELL_CMD" \
   2>&1 | tee "$LOCAL_LOG_DIR/launcher.log"
 

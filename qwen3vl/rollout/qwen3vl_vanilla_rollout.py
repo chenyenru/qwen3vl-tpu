@@ -68,6 +68,9 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
       model: nnx.Module,
       processor: Any,
       cache_config_or_size: base_rollout.CacheConfig | int,
+      forced_vision_length: int | None = None,
+      forced_vision_windows: int | None = None,
+      forced_vision_hw: int | None = None,
   ):
     cache_size = (
         cache_config_or_size.cache_size
@@ -79,6 +82,19 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
     )
     self._processor = processor
     self._pending_images: Sequence[Any] | None = None
+    vision_caps = (
+        forced_vision_length, forced_vision_windows, forced_vision_hw
+    )
+    if any(value is not None for value in vision_caps) and not all(
+        value is not None for value in vision_caps
+    ):
+      raise ValueError(
+          'forced_vision_length, forced_vision_windows, and forced_vision_hw '
+          'must be set together.'
+      )
+    self._forced_vision_length = forced_vision_length
+    self._forced_vision_windows = forced_vision_windows
+    self._forced_vision_hw = forced_vision_hw
 
   # ------------------------------------------------------------------
   # Image staging (called by the launcher before rl_cluster.generate)
@@ -172,10 +188,16 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
         eos_tokens=rollout_config.eos_tokens,
         seed=seed_int,
         row_seeds=row_seeds,
+        return_logprobs=rollout_config.return_logprobs,
         # Multi-host SPMD requires every process to compile the same
         # decode graph; passing a forced length pads all prompts to the
         # same multiple-of-128 boundary regardless of local data shard.
         forced_prompt_length=rollout_config.max_prompt_length,
+        # Fix every ragged vision dimension cluster-wide. The sampler requires
+        # all three caps together before it activates pad_vision_inputs().
+        forced_vision_length=self._forced_vision_length,
+        forced_vision_windows=self._forced_vision_windows,
+        forced_vision_hw=self._forced_vision_hw,
     )
     logger.info(
         '[rollout] proc=%d stage=sampler_generate_done elapsed_sec=%.2f',
@@ -214,7 +236,7 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
         logits=None,
         tokens=out['completion_tokens'],
         left_padded_prompt_tokens=prompt_tokens,
-        logprobs=None,
+        logprobs=out['completion_logprobs'],
         prompt_seq_len=int(out['prompt_seq_len']),
         terminated=list(out['completion_terminated']),
     )

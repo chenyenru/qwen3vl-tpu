@@ -73,6 +73,7 @@ class _FakeSampler:
         'prompt_tokens': prompt_tokens,
         'completion_tokens': trimmed,
         'completion_terminated': [True] * bsz,
+        'completion_logprobs': None,
         'token_buffer': None,
         'prompt_seq_len': prompt_tokens.shape[1],
     }
@@ -90,6 +91,19 @@ class RolloutTest(unittest.TestCase):
       )
       return rollout_lib.Qwen3VLVanillaRollout(
           model=types.SimpleNamespace(), processor=proc, cache_config_or_size=cache_cfg
+      )
+
+  def _make_with_vision_caps(self):
+    with mock.patch.object(
+        rollout_lib.qwen3vl_sampler_lib, 'Qwen3VLSampler', _FakeSampler
+    ):
+      return rollout_lib.Qwen3VLVanillaRollout(
+          model=types.SimpleNamespace(),
+          processor=_FakeProcessor(),
+          cache_config_or_size=128,
+          forced_vision_length=4096,
+          forced_vision_windows=5,
+          forced_vision_hw=4096,
       )
 
   def test_generate_returns_rollout_output(self):
@@ -172,6 +186,28 @@ class RolloutTest(unittest.TestCase):
     )
     r.generate(prompts=['p1'], rollout_config=cfg)
     self.assertIsNone(r._sampler.last_kwargs['top_k'])
+
+  def test_forced_vision_caps_are_forwarded_to_sampler(self):
+    r = self._make_with_vision_caps()
+    cfg = base_rollout.RolloutConfig(
+        max_tokens_to_generate=4, max_prompt_length=8, temperature=1.0
+    )
+    r.generate(prompts=['p1'], rollout_config=cfg, images=[object()])
+    self.assertEqual(r._sampler.last_kwargs['forced_vision_length'], 4096)
+    self.assertEqual(r._sampler.last_kwargs['forced_vision_windows'], 5)
+    self.assertEqual(r._sampler.last_kwargs['forced_vision_hw'], 4096)
+
+  def test_partial_forced_vision_caps_are_rejected(self):
+    with mock.patch.object(
+        rollout_lib.qwen3vl_sampler_lib, 'Qwen3VLSampler', _FakeSampler
+    ):
+      with self.assertRaisesRegex(ValueError, 'must be set together'):
+        rollout_lib.Qwen3VLVanillaRollout(
+            model=types.SimpleNamespace(),
+            processor=_FakeProcessor(),
+            cache_config_or_size=128,
+            forced_vision_length=4096,
+        )
 
   def test_get_per_token_logps_raises_until_implemented(self):
     r = self._make()

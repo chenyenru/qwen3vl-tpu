@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import dataclasses
-from typing import Optional
+from typing import Any, Optional
 
 from flax import nnx
 from flax import struct
@@ -63,19 +63,74 @@ class VisionEmbeddings:
         deepstack=tuple(f.astype(dtype) for f in self.deepstack),
     )
 
-  def with_batch_dim(self, batch: int) -> "VisionEmbeddings":
-    """Ensure batch dimension matches expected size"""
-    tokens = self.tokens if self.tokens.ndim == 3 else self.tokens[None, ...]
-    if tokens.shape[0] == 1 and batch > 1:
-      tokens = jnp.tile(tokens, (batch, 1, 1))
-    deepstack = []
-    for feat in self.deepstack:
-      if feat.ndim == 2:
-        feat = feat[None, ...]
-      if feat.shape[0] == 1 and batch > 1:
-        feat = jnp.tile(feat, (batch, 1, 1))
-      deepstack.append(feat)
-    return VisionEmbeddings(tokens=tokens, deepstack=tuple(deepstack))
+  def with_batch_dim(
+      self,
+      batch: int,
+      row_token_counts: jax.Array | None = None,
+  ) -> "VisionEmbeddings":
+    """Pack concatenated vision features into their owning text rows.
+
+    The vision tower emits one flat sequence containing every image in
+    processor order.  ``row_token_counts`` records how many merged vision
+    tokens belong to each process-local text row.  Packing by cumulative
+    offsets prevents the old behavior from copying the entire flat image
+    sequence into every row of a distinct-image batch.
+
+    A distributed actor can have a global text batch larger than the
+    process-local vision-owner batch.  In that case the complete owner block
+    is repeated across the global batch; FSDP materializes only the local row
+    shard from the process-local vision replica.  Crucially, distinct owners
+    within that local block retain separate feature slices.
+    """
+    if self.tokens.ndim == 3:
+      if self.tokens.shape[0] != batch:
+        raise ValueError(
+            'Already-batched vision features have batch '
+            f'{self.tokens.shape[0]}, expected {batch}.'
+        )
+      return self
+    if row_token_counts is None:
+      if batch != 1:
+        raise ValueError(
+            'row_token_counts is required when packing vision features for '
+            f'batch={batch}.'
+        )
+      row_token_counts = jnp.asarray([self.tokens.shape[0]], dtype=jnp.int32)
+
+    counts = jnp.asarray(row_token_counts, dtype=jnp.int32)
+    if counts.ndim != 1:
+      raise ValueError(
+          f'row_token_counts must be rank 1, got shape {counts.shape}.'
+      )
+    owner_batch = counts.shape[0]
+    if owner_batch == 0 or batch % owner_batch:
+      raise ValueError(
+          f'Global batch {batch} must be a positive multiple of the '
+          f'vision-owner batch {owner_batch}.'
+      )
+
+    def _pack(feat: jax.Array) -> jax.Array:
+      if feat.ndim != 2:
+        raise ValueError(
+            f'Unbatched vision features must be rank 2, got {feat.shape}.'
+        )
+      width = feat.shape[0]
+      offsets = jnp.cumsum(counts, dtype=jnp.int32) - counts
+      within_row = jnp.arange(width, dtype=jnp.int32)
+      indices = offsets[:, None] + within_row[None, :]
+      valid = within_row[None, :] < counts[:, None]
+      safe_indices = jnp.clip(indices, 0, max(width - 1, 0))
+      packed = feat[safe_indices]
+      packed = jnp.where(valid[..., None], packed, jnp.zeros_like(packed))
+      repeats = batch // owner_batch
+      if repeats > 1:
+        packed = jnp.tile(packed, (repeats, 1, 1))
+      return packed
+
+    return VisionEmbeddings(
+        tokens=_pack(self.tokens),
+        deepstack=tuple(_pack(feat) for feat in self.deepstack),
+    )
 
 
 @struct.dataclass
@@ -95,9 +150,135 @@ class VisionGridData:
   pos_embed_gather: (
       jax.Array
   )  # [total_patches] int32  temporal-repeat + merge reorder
+  row_token_counts: jax.Array | None = None  # [process-local batch] int32
 
 
-def compute_grid_data(grid_thw, spec: "VisionModelConfig") -> VisionGridData:
+def with_row_owner_axis(
+    pixel_values: "np.ndarray | jax.Array",
+    data: VisionGridData,
+    *,
+    spatial_merge_size: int,
+) -> "tuple[jax.Array, VisionGridData]":
+  """Give flattened process-local vision inputs an explicit text-row owner.
+
+  The model's distributed text batch is sharded over FSDP, so vision inputs
+  must carry the same leading owner axis before entering the vision tower.
+  For ChartQA each row owns one fixed-size image.  A single-row input may also
+  contain the existing structural padding used by the rollout diagnostic.
+
+  Multi-row ragged images must be padded per row before calling this helper;
+  silently flattening them again would lose the ownership this representation
+  is designed to preserve.
+  """
+  pixels = np.asarray(pixel_values)
+  counts = np.asarray(data.row_token_counts, dtype=np.int32)
+  if counts.ndim != 1 or counts.size == 0:
+    raise ValueError(
+        'row_token_counts must be a non-empty rank-1 owner vector; got '
+        f'{counts.shape}.'
+    )
+  owner_count = int(counts.size)
+  unit = int(spatial_merge_size) ** 2
+  real_patch_counts = counts.astype(np.int64) * unit
+  total_patches = int(pixels.shape[0])
+
+  def _owned(value: Any, axis: int = 0) -> np.ndarray:
+    array = np.asarray(value)
+    return np.expand_dims(array, axis=axis)
+
+  if owner_count == 1:
+    return (
+        jnp.asarray(pixels[None, ...]),
+        VisionGridData(
+            cos=jnp.asarray(_owned(data.cos)),
+            sin=jnp.asarray(_owned(data.sin)),
+            cu_seqlens=jnp.asarray(_owned(data.cu_seqlens)),
+            pos_embed_idx=jnp.asarray(_owned(data.pos_embed_idx)),
+            pos_embed_weights=jnp.asarray(
+                _owned(data.pos_embed_weights)
+            ),
+            pos_embed_gather=jnp.asarray(
+                _owned(data.pos_embed_gather)
+            ),
+            row_token_counts=jnp.asarray(counts),
+        ),
+    )
+
+  if total_patches != int(np.sum(real_patch_counts)):
+    raise ValueError(
+        'Multi-row owner packing requires padding to be represented per row: '
+        f'pixels={total_patches}, real={int(np.sum(real_patch_counts))}.'
+    )
+  if not np.all(real_patch_counts == real_patch_counts[0]):
+    raise ValueError(
+        'Multi-row vision owners must have one fixed patch width; got '
+        f'{real_patch_counts.tolist()}.'
+    )
+  patch_width = int(real_patch_counts[0])
+  total_hw = int(np.asarray(data.pos_embed_idx).shape[1])
+  if total_hw not in (0, total_patches):
+    raise ValueError(
+        'Multi-row owner packing currently requires one temporal image per '
+        'row so total_hw equals total_patches.'
+    )
+  hw_width = total_hw // owner_count
+  expected_cu = np.arange(
+      owner_count + 1, dtype=np.asarray(data.cu_seqlens).dtype
+  ) * patch_width
+  if not np.array_equal(np.asarray(data.cu_seqlens), expected_cu):
+    raise ValueError(
+        'Multi-row owner packing requires one attention window per row; got '
+        f'{np.asarray(data.cu_seqlens).tolist()}.'
+    )
+
+  gather = np.asarray(data.pos_embed_gather).reshape(
+      owner_count, patch_width
+  )
+  gather = gather - (
+      np.arange(owner_count, dtype=gather.dtype)[:, None] * hw_width
+  )
+  return (
+      jnp.asarray(
+          pixels.reshape(owner_count, patch_width, pixels.shape[-1])
+      ),
+      VisionGridData(
+          cos=jnp.asarray(
+              np.asarray(data.cos).reshape(
+                  owner_count, patch_width, data.cos.shape[-1]
+              )
+          ),
+          sin=jnp.asarray(
+              np.asarray(data.sin).reshape(
+                  owner_count, patch_width, data.sin.shape[-1]
+              )
+          ),
+          cu_seqlens=jnp.asarray(
+              np.broadcast_to(
+                  np.asarray([0, patch_width], dtype=expected_cu.dtype),
+                  (owner_count, 2),
+              )
+          ),
+          pos_embed_idx=jnp.asarray(
+              np.asarray(data.pos_embed_idx)
+              .reshape(4, owner_count, hw_width)
+              .transpose(1, 0, 2)
+          ),
+          pos_embed_weights=jnp.asarray(
+              np.asarray(data.pos_embed_weights)
+              .reshape(4, owner_count, hw_width)
+              .transpose(1, 0, 2)
+          ),
+          pos_embed_gather=jnp.asarray(gather),
+          row_token_counts=jnp.asarray(counts),
+      ),
+  )
+
+
+def compute_grid_data(
+    grid_thw,
+    spec: "VisionModelConfig",
+    row_image_counts: Sequence[int] | None = None,
+) -> VisionGridData:
   """Compute static positional data from grid_thw.
 
   Call outside the JIT boundary.
@@ -106,6 +287,8 @@ def compute_grid_data(grid_thw, spec: "VisionModelConfig") -> VisionGridData:
     grid_thw: image/video grid sizes, array-like of shape [N, 3] with columns
       (temporal, height, width).
     spec: VisionModelConfig describing the model geometry.
+    row_image_counts: Number of images owned by each text row, in processor
+      order. If omitted, all images are treated as belonging to one row.
 
   Returns:
     VisionGridData with all fields as JAX arrays ready to be passed into JIT.
@@ -214,6 +397,33 @@ def compute_grid_data(grid_thw, spec: "VisionModelConfig") -> VisionGridData:
     pos_embed_weights = np.zeros((4, 0), dtype=np.float32)
     gather_idx = np.zeros(total_patches, dtype=np.int32)
 
+  image_token_counts = (
+      np.prod(grid, axis=1, dtype=np.int64) // (merge * merge)
+  ).astype(np.int32)
+  if row_image_counts is None:
+    row_token_counts = np.asarray(
+        [int(np.sum(image_token_counts))], dtype=np.int32
+    )
+  else:
+    row_image_counts = np.asarray(row_image_counts, dtype=np.int32)
+    if row_image_counts.ndim != 1:
+      raise ValueError(
+          'row_image_counts must be rank 1, got '
+          f'shape {row_image_counts.shape}.'
+      )
+    if int(np.sum(row_image_counts)) != int(grid.shape[0]):
+      raise ValueError(
+          'row_image_counts must account for every image grid: '
+          f'{int(np.sum(row_image_counts))} != {grid.shape[0]}.'
+      )
+    row_token_counts = np.zeros(row_image_counts.shape, dtype=np.int32)
+    image_offset = 0
+    for row, image_count in enumerate(row_image_counts.tolist()):
+      row_token_counts[row] = int(np.sum(
+          image_token_counts[image_offset:image_offset + image_count]
+      ))
+      image_offset += image_count
+
   return VisionGridData(
       cos=jnp.asarray(cos),
       sin=jnp.asarray(sin),
@@ -221,6 +431,7 @@ def compute_grid_data(grid_thw, spec: "VisionModelConfig") -> VisionGridData:
       pos_embed_idx=jnp.asarray(pos_embed_idx),
       pos_embed_weights=jnp.asarray(pos_embed_weights),
       pos_embed_gather=jnp.asarray(gather_idx),
+      row_token_counts=jnp.asarray(row_token_counts),
   )
 
 
@@ -286,6 +497,7 @@ def pad_vision_inputs(
   return pv, VisionGridData(
       cos=cos, sin=sin, cu_seqlens=cu,
       pos_embed_idx=idx, pos_embed_weights=wts, pos_embed_gather=gather,
+      row_token_counts=data.row_token_counts,
   )
 
 

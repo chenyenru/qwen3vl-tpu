@@ -37,9 +37,29 @@ class PrepareChartQA(grain.MapTransform):
     }
 
 
+def _load_hf_dataset(dataset_id: str, split: str) -> datasets.Dataset:
+  """Load either a Hub dataset or a local ``save_to_disk`` artifact."""
+  is_saved_to_disk = os.path.isdir(dataset_id) and any(
+      os.path.isfile(os.path.join(dataset_id, marker))
+      for marker in ('state.json', 'dataset_dict.json')
+  )
+  if not is_saved_to_disk:
+    return datasets.load_dataset(dataset_id, split=split)
+
+  saved = datasets.load_from_disk(dataset_id)
+  if isinstance(saved, datasets.DatasetDict):
+    if split not in saved:
+      raise ValueError(
+          f'Saved dataset {dataset_id!r} does not contain split {split!r}; '
+          f'available splits: {sorted(saved)}'
+      )
+    return saved[split]
+  return saved
+
+
 def create_dataset(config: TrainerConfig) -> grain.DataLoader:
   """Create the process-sharded ChartQA input stream."""
-  hf_ds = datasets.load_dataset(config.dataset_id, split=config.dataset_split)
+  hf_ds = _load_hf_dataset(config.dataset_id, config.dataset_split)
   if config.overfit or config.replicate_prompts or jax.process_count() == 1:
     shard_options = grain.NoSharding()
   else:

@@ -58,12 +58,13 @@ teardown() {
   # Exact trainer cmdline only. The local gcloud launcher embeds
   # "qwen3vl.grpo" in its remote command and must not self-match.
   pkill -9 -f "$TRAINER_RE" 2>/dev/null || true
-  for ((worker = 0; worker < NUM_WORKERS; worker++)); do
-    timeout 40 gcloud alpha compute tpus tpu-vm ssh "$TPU_NAME" \
-      --worker="$worker" --zone="$ZONE" \
-      --command="pkill -9 -f '$TRAINER_RE' >/dev/null 2>&1; echo killed" \
-      >/dev/null 2>&1 || true
-  done
+  # One batched SSH keeps teardown bounded by a single timeout. Sequential
+  # 40-second calls can remain alive for more than five minutes; if a retry
+  # starts during that window, a delayed old call can kill the new trainer.
+  timeout 60 gcloud alpha compute tpus tpu-vm ssh "$TPU_NAME" \
+    --worker=all --batch-size="$NUM_WORKERS" --zone="$ZONE" \
+    --command="pkill -9 -f '$TRAINER_RE' >/dev/null 2>&1; echo killed" \
+    >/dev/null 2>&1 || true
   log "teardown complete"
 }
 

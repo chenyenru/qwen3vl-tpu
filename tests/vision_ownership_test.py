@@ -1,0 +1,299 @@
+"""Tests for explicit text-row ownership of flattened vision features."""
+
+import jax.numpy as jnp
+import numpy as np
+from flax import nnx
+
+from qwen3vl import model
+from qwen3vl import vision
+
+
+def _config() -> vision.VisionModelConfig:
+  return vision.VisionModelConfig(
+      hidden_size=8,
+      out_hidden_size=2,
+      depth=1,
+      num_heads=1,
+      intermediate_size=8,
+      patch_size=2,
+      temporal_patch_size=1,
+      spatial_merge_size=2,
+      window_size=2,
+      in_channels=3,
+      num_position_embeddings=None,
+      deepstack_visual_indexes=(),
+      mrope_section=(1, 1, 0),
+      image_pad_id=99,
+  )
+
+
+def test_vision_embeddings_preserve_distinct_row_ownership() -> None:
+  tokens = jnp.arange(12, dtype=jnp.float32).reshape(6, 2)
+  deepstack = tokens + 100
+  packed = vision.VisionEmbeddings(
+      tokens=tokens,
+      deepstack=(deepstack,),
+  ).with_batch_dim(3, row_token_counts=jnp.asarray([2, 1, 3]))
+
+  np.testing.assert_array_equal(np.asarray(packed.tokens[0, :2]), tokens[:2])
+  np.testing.assert_array_equal(np.asarray(packed.tokens[1, :1]), tokens[2:3])
+  np.testing.assert_array_equal(np.asarray(packed.tokens[2, :3]), tokens[3:6])
+  np.testing.assert_array_equal(np.asarray(packed.tokens[0, 2:]), 0)
+  np.testing.assert_array_equal(np.asarray(packed.tokens[1, 1:]), 0)
+  np.testing.assert_array_equal(np.asarray(packed.tokens[2, 3:]), 0)
+  np.testing.assert_array_equal(
+      np.asarray(packed.deepstack[0][2, :3]), np.asarray(deepstack[3:6])
+  )
+
+
+def test_process_local_owner_block_repeats_without_mixing_rows() -> None:
+  tokens = jnp.arange(8, dtype=jnp.float32).reshape(4, 2)
+  packed = vision.VisionEmbeddings(tokens=tokens).with_batch_dim(
+      4, row_token_counts=jnp.asarray([1, 3])
+  )
+
+  np.testing.assert_array_equal(np.asarray(packed.tokens[0, :1]), tokens[:1])
+  np.testing.assert_array_equal(np.asarray(packed.tokens[1, :3]), tokens[1:4])
+  np.testing.assert_array_equal(packed.tokens[2], packed.tokens[0])
+  np.testing.assert_array_equal(packed.tokens[3], packed.tokens[1])
+
+
+def test_grid_data_records_merged_token_counts_per_text_row() -> None:
+  grid = np.asarray([
+      [1, 4, 4],
+      [1, 2, 4],
+      [2, 2, 2],
+  ], dtype=np.int32)
+  data = vision.compute_grid_data(
+      grid, _config(), row_image_counts=[2, 1]
+  )
+
+  np.testing.assert_array_equal(data.row_token_counts, [6, 2])
+
+
+def test_forced_padding_preserves_real_row_token_counts() -> None:
+  grid = np.asarray([[1, 4, 4]], dtype=np.int32)
+  data = vision.compute_grid_data(grid, _config(), row_image_counts=[1])
+  pixels = jnp.ones((16, 12), dtype=jnp.float32)
+
+  _, padded = vision.pad_vision_inputs(
+      pixels,
+      data,
+      target_patches=20,
+      target_windows=int(data.cu_seqlens.shape[0]),
+      target_hw=int(data.pos_embed_idx.shape[1]),
+  )
+
+  np.testing.assert_array_equal(padded.row_token_counts, [4])
+
+
+def test_row_owner_axis_preserves_process_local_row_order() -> None:
+  grid = np.asarray([
+      [1, 4, 4],
+      [1, 4, 4],
+  ], dtype=np.int32)
+  data = vision.compute_grid_data(
+      grid, _config(), row_image_counts=[1, 1]
+  )
+  pixels = np.arange(32 * 12, dtype=np.float32).reshape(32, 12)
+
+  owned_pixels, owned_grid = vision.with_row_owner_axis(
+      pixels, data, spatial_merge_size=2
+  )
+
+  np.testing.assert_array_equal(owned_pixels[0], pixels[:16])
+  np.testing.assert_array_equal(owned_pixels[1], pixels[16:])
+  np.testing.assert_array_equal(owned_grid.row_token_counts, [4, 4])
+  np.testing.assert_array_equal(
+      owned_grid.cu_seqlens, [[0, 16], [0, 16]]
+  )
+  np.testing.assert_array_equal(
+      owned_grid.pos_embed_gather[0], data.pos_embed_gather[:16]
+  )
+  np.testing.assert_array_equal(
+      owned_grid.pos_embed_gather[1],
+      np.zeros(16, dtype=np.int32),
+  )
+
+
+def test_row_owner_axis_keeps_single_row_structural_padding() -> None:
+  grid = np.asarray([[1, 4, 4]], dtype=np.int32)
+  data = vision.compute_grid_data(grid, _config(), row_image_counts=[1])
+  pixels = jnp.ones((16, 12), dtype=jnp.float32)
+  pixels, data = vision.pad_vision_inputs(
+      pixels,
+      data,
+      target_patches=20,
+      target_windows=int(data.cu_seqlens.shape[0]),
+      target_hw=int(data.pos_embed_idx.shape[1]),
+  )
+
+  owned_pixels, owned_grid = vision.with_row_owner_axis(
+      pixels, data, spatial_merge_size=2
+  )
+
+  assert owned_pixels.shape == (1, 20, 12)
+  assert owned_grid.cos.shape[0] == 1
+  assert owned_grid.cu_seqlens.shape[0] == 1
+  np.testing.assert_array_equal(owned_grid.row_token_counts, [4])
+
+
+def test_batched_vision_owner_matches_independent_rows() -> None:
+  config = model.ModelConfig(
+      num_layers=1,
+      vocab_size=16,
+      embed_dim=4,
+      hidden_dim=8,
+      num_heads=1,
+      head_dim=4,
+      num_kv_heads=1,
+      rope_theta=10_000,
+      norm_eps=1e-6,
+      vision_config=_config(),
+  )
+  qwen = model.Qwen3VL(config, rngs=nnx.Rngs(0))
+  grid = np.asarray([
+      [1, 4, 4],
+      [1, 4, 4],
+  ], dtype=np.int32)
+  flat_grid = vision.compute_grid_data(
+      grid, _config(), row_image_counts=[1, 1]
+  )
+  pixels = (
+      np.arange(32 * 12, dtype=np.float32).reshape(32, 12) / 100
+  )
+  owned_pixels, owned_grid = vision.with_row_owner_axis(
+      pixels, flat_grid, spatial_merge_size=2
+  )
+
+  batched = qwen.encode_vision(owned_pixels, owned_grid)
+  for row in range(2):
+    row_grid = vision.VisionGridData(
+        cos=owned_grid.cos[row],
+        sin=owned_grid.sin[row],
+        cu_seqlens=owned_grid.cu_seqlens[row],
+        pos_embed_idx=owned_grid.pos_embed_idx[row],
+        pos_embed_weights=owned_grid.pos_embed_weights[row],
+        pos_embed_gather=owned_grid.pos_embed_gather[row],
+        row_token_counts=owned_grid.row_token_counts[row:row + 1],
+    )
+    independent = qwen.encode_vision(owned_pixels[row], row_grid)
+    np.testing.assert_array_equal(
+        np.asarray(batched.tokens[row]), np.asarray(independent.tokens)
+    )
+
+
+def test_production_dense_injection_preserves_row_ownership() -> None:
+  hidden = jnp.arange(16, dtype=jnp.float32).reshape(2, 4, 2)
+  visual_mask = jnp.asarray([
+      [False, True, True, False],
+      [True, False, True, False],
+  ])
+  features = jnp.asarray([
+      [[101.0, 102.0], [103.0, 104.0], [999.0, 999.0]],
+      [[201.0, 202.0], [203.0, 204.0], [888.0, 888.0]],
+  ])
+
+  result = model.Qwen3VL._inject_vision(hidden, visual_mask, features)
+
+  np.testing.assert_array_equal(result[0, 1], features[0, 0])
+  np.testing.assert_array_equal(result[0, 2], features[0, 1])
+  np.testing.assert_array_equal(result[1, 0], features[1, 0])
+  np.testing.assert_array_equal(result[1, 2], features[1, 1])
+  np.testing.assert_array_equal(result[0, 0], hidden[0, 0])
+  np.testing.assert_array_equal(result[1, 3], hidden[1, 3])
+
+
+def test_production_dense_deepstack_preserves_row_ownership() -> None:
+  hidden = jnp.ones((2, 4, 2), dtype=jnp.float32)
+  visual_mask = jnp.asarray([
+      [False, True, True, False],
+      [True, False, True, False],
+  ])
+  features = jnp.asarray([
+      [[1.0, 2.0], [3.0, 4.0], [99.0, 99.0]],
+      [[5.0, 6.0], [7.0, 8.0], [88.0, 88.0]],
+  ])
+
+  result = model.Qwen3VL._apply_deepstack(
+      hidden, visual_mask, features
+  )
+
+  np.testing.assert_array_equal(result[0, 1], [2.0, 3.0])
+  np.testing.assert_array_equal(result[0, 2], [4.0, 5.0])
+  np.testing.assert_array_equal(result[1, 0], [6.0, 7.0])
+  np.testing.assert_array_equal(result[1, 2], [8.0, 9.0])
+  np.testing.assert_array_equal(result[:, 3], 1.0)
+
+
+def _text_only_config(*, use_tied_embedding: bool) -> model.ModelConfig:
+  return model.ModelConfig(
+      num_layers=1,
+      vocab_size=16,
+      embed_dim=4,
+      hidden_dim=8,
+      num_heads=1,
+      head_dim=4,
+      num_kv_heads=1,
+      rope_theta=10_000,
+      norm_eps=1e-6,
+      use_tied_embedding=use_tied_embedding,
+      param_dtype=jnp.float32,
+  )
+
+
+def test_untied_logits_decoder_matches_dense_projection_and_rows() -> None:
+  qwen = model.Qwen3VL(
+      _text_only_config(use_tied_embedding=False), rngs=nnx.Rngs(0)
+  )
+  row = jnp.arange(12, dtype=jnp.float32).reshape(1, 3, 4) / 10
+  hidden = jnp.repeat(row, 4, axis=0)
+
+  actual = qwen.decode_logits(hidden)
+  expected = jnp.einsum('BTD,DV->BTV', hidden, qwen.lm_head.w)
+
+  np.testing.assert_allclose(actual, expected, rtol=0, atol=0)
+  np.testing.assert_array_equal(actual, jnp.repeat(actual[:1], 4, axis=0))
+
+
+def test_tied_logits_decoder_matches_embedding_projection_and_rows() -> None:
+  qwen = model.Qwen3VL(
+      _text_only_config(use_tied_embedding=True), rngs=nnx.Rngs(0)
+  )
+  row = jnp.arange(12, dtype=jnp.float32).reshape(1, 3, 4) / 10
+  hidden = jnp.repeat(row, 4, axis=0)
+
+  actual = qwen.decode_logits(hidden)
+  expected = jnp.einsum(
+      'BTD,VD->BTV', hidden, qwen.embedder.input_embedding
+  )
+
+  np.testing.assert_allclose(actual, expected, rtol=0, atol=0)
+  np.testing.assert_array_equal(actual, jnp.repeat(actual[:1], 4, axis=0))
+
+
+def test_stable_parity_math_full_forward_preserves_identical_rows() -> None:
+  config = _text_only_config(use_tied_embedding=False)
+  config.param_dtype = jnp.bfloat16
+  config.stable_parity_math = True
+  config.vision_config = _config()
+  qwen = model.Qwen3VL(config, rngs=nnx.Rngs(0))
+  tokens = jnp.asarray([[1, 2, 3], [1, 2, 3]], dtype=jnp.int32)
+  positions = jnp.broadcast_to(
+      jnp.arange(3, dtype=jnp.int32),
+      (3, 2, 3),
+  )
+
+  logits, cache = qwen(
+      tokens,
+      positions,
+      None,
+      None,
+      None,
+      jnp.ones_like(tokens, dtype=jnp.bool_),
+  )
+
+  assert cache is None
+  assert logits.dtype == jnp.float32
+  assert np.isfinite(np.asarray(logits)).all()
+  np.testing.assert_array_equal(logits[0], logits[1])

@@ -30,8 +30,9 @@ REMOTE_CMD="set -e; \
     echo \"[\$(hostname)] staged \$(ls '${DST}' | wc -l) files to ${DST}\"; \
   fi"
 
+REMOTE_SHELL_CMD=$(printf 'bash -lc %q' "$REMOTE_CMD")
 gcloud alpha compute tpus tpu-vm ssh "$TPU_NAME" --zone="$ZONE" \
   --worker=all --batch-size="$NUM_WORKERS" \
-  --command="bash -lc \"${REMOTE_CMD}\""
+  --command="$REMOTE_SHELL_CMD"
 
 echo "[done] model staged on all $NUM_WORKERS workers at $DST"

@@ -305,7 +305,10 @@ def compare_layerwise(
     )
     vision_embeds = vision_embeds.cast(
         jax_model.config.param_dtype
-    ).with_batch_dim(bsz)
+    ).with_batch_dim(
+        bsz,
+        row_token_counts=vision_precomputed.row_token_counts,
+    )
     visual_mask = input_tokens_jax == jnp.int32(image_pad_id)
 
     # PT vision encoder

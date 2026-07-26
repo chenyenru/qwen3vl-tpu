@@ -1,6 +1,6 @@
 [submodule "vendor/tpu-inference"]
 	path = vendor/tpu-inference
-	url = git@github.com:CLRT19/tpu-inference.git
+	url = git@github.com:chenyenru/tpu-inference.git
 	branch = qwen3-inference
 [submodule "vendor/vllm"]
 	path = vendor/vllm

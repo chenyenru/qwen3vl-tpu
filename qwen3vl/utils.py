@@ -181,7 +181,11 @@ def encode_batch(
   if flat_images:
     pixel_values = np.array(inputs['pixel_values'], dtype=np.float32)
     image_grid_thw = np.array(inputs['image_grid_thw'], dtype=np.int32)
-    vision_grid = compute_grid_data(image_grid_thw, vcfg)
+    vision_grid = compute_grid_data(
+        image_grid_thw,
+        vcfg,
+        row_image_counts=[len(row_images) for row_images in images],
+    )
   else:
     pixel_values = None
     image_grid_thw = None

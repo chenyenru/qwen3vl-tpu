@@ -138,6 +138,9 @@ class TrainerConfig:
   completion_micro_batch_size: int
   data_shuffle_seed: int | None
   rollout_batch_size: int | None
+  forced_vision_length: int | None
+  forced_vision_windows: int | None
+  forced_vision_hw: int | None
   rollout_fsdp: bool
   max_steps: int
   ckpt_every_n_steps: int
@@ -152,6 +155,7 @@ class TrainerConfig:
   ckpt_dir: str
   sample_dump_dir: str | None
   gradient_diagnostics_dir: str | None
+  logprob_parity_dir: str | None
   replicate_prompts: bool
   resume_from: str | None
   resume_from_step: int | None
@@ -163,6 +167,7 @@ class TrainerConfig:
   top_k: int | None
   vllm_hbm: float
   vllm_dp: int
+  vllm_global_mesh: bool
   vllm_max_batched_tokens: int
 
   @property
@@ -178,6 +183,10 @@ class TrainerConfig:
     return self.gradient_diagnostics_dir not in (
         None, '', '0', 'false', 'False'
     )
+
+  @property
+  def logprob_parity_enabled(self) -> bool:
+    return self.logprob_parity_dir not in (None, '', '0', 'false', 'False')
 
   @classmethod
   def from_env(
@@ -245,6 +254,13 @@ class TrainerConfig:
         )),
         data_shuffle_seed=_optional_int(env, 'QWEN3VL_DATA_SHUFFLE_SEED'),
         rollout_batch_size=_optional_int(env, 'QWEN3VL_ROLLOUT_BATCH_SIZE'),
+        forced_vision_length=_optional_int(
+            env, 'QWEN3VL_FORCED_VISION_LENGTH'
+        ),
+        forced_vision_windows=_optional_int(
+            env, 'QWEN3VL_FORCED_VISION_WINDOWS'
+        ),
+        forced_vision_hw=_optional_int(env, 'QWEN3VL_FORCED_VISION_HW'),
         rollout_fsdp=_bool(env, 'QWEN3VL_ROLLOUT_FSDP'),
         max_steps=int(env.get('QWEN3VL_MAX_STEPS', '4')),
         ckpt_every_n_steps=int(
@@ -263,6 +279,7 @@ class TrainerConfig:
         ckpt_dir=ckpt_dir,
         sample_dump_dir=sample_dump_dir,
         gradient_diagnostics_dir=gradient_diagnostics_dir,
+        logprob_parity_dir=env.get('QWEN3VL_LOGPROB_PARITY_DIR'),
         replicate_prompts=_bool(env, 'QWEN3VL_REPLICATE_PROMPTS'),
         resume_from=env.get('QWEN3VL_RESUME_FROM') or None,
         resume_from_step=_optional_int(env, 'QWEN3VL_RESUME_FROM_STEP'),
@@ -277,6 +294,7 @@ class TrainerConfig:
         top_k=top_k,
         vllm_hbm=float(env.get('QWEN3VL_VLLM_HBM', '0.3')),
         vllm_dp=int(env.get('QWEN3VL_VLLM_DP', '1')),
+        vllm_global_mesh=_bool(env, 'QWEN3VL_VLLM_GLOBAL_MESH'),
         vllm_max_batched_tokens=int(
             env.get('QWEN3VL_VLLM_MAX_BATCHED_TOKENS', '16384')
         ),
@@ -322,12 +340,15 @@ class TrainerConfig:
     if self.kl_coeff < 0:
       raise ValueError('QWEN3VL_KL_COEFF must be non-negative.')
     if (
-        self.learning_rate <= 0
+        self.learning_rate < 0
+        or (self.learning_rate == 0 and not self.logprob_parity_enabled)
         or self.grad_clip < 0
         or self.lr_warmup_steps < 0
     ):
       raise ValueError(
-          'Learning rate must be positive; grad clip and warmup non-negative.'
+          'Learning rate must be positive for training (zero is allowed only '
+          'for log-probability parity diagnostics); grad clip and warmup must '
+          'be non-negative.'
       )
     if self.format_reward_weight < 0:
       raise ValueError('QWEN3VL_FORMAT_REWARD must be non-negative.')
@@ -341,6 +362,24 @@ class TrainerConfig:
       )
     if self.data_shuffle_seed is not None and self.data_shuffle_seed < 0:
       raise ValueError('QWEN3VL_DATA_SHUFFLE_SEED must be non-negative.')
+    vision_caps = (
+        self.forced_vision_length,
+        self.forced_vision_windows,
+        self.forced_vision_hw,
+    )
+    if any(value is not None for value in vision_caps):
+      if not all(value is not None for value in vision_caps):
+        raise ValueError(
+            'QWEN3VL_FORCED_VISION_LENGTH, '
+            'QWEN3VL_FORCED_VISION_WINDOWS, and '
+            'QWEN3VL_FORCED_VISION_HW must be set together.'
+        )
+      if any(value < 1 for value in vision_caps if value is not None):
+        raise ValueError('Forced vision padding caps must be positive.')
+      if self.rollout_engine != 'vanilla':
+        raise ValueError(
+            'Forced vision padding caps apply only to the vanilla rollout.'
+        )
     if self.temperature <= 0:
       raise ValueError('QWEN3VL_TEMPERATURE must be positive.')
     if self.top_p is not None and not 0 < self.top_p <= 1:
