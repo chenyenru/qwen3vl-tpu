@@ -188,6 +188,8 @@ def initialize_wandb(
           'checkpoint_every_n_optimizer_steps': config.ckpt_every_n_steps,
           'format_reward_weight': config.format_reward_weight,
           'max_new_tokens': config.max_new_tokens,
+          'max_seq_len': config.max_seq_len,
+          'train_seq_len_buckets': list(config.train_seq_len_buckets),
           'overfit': config.overfit,
           'rollout_fsdp': config.rollout_fsdp,
       },

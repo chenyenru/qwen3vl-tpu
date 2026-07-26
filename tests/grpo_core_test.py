@@ -319,6 +319,38 @@ def test_completion_microbatch_gradients_match_unsplit(mode: str) -> None:
   )
 
 
+def test_sequence_padding_length_does_not_change_masked_objective() -> None:
+  current = jnp.array([[-1.0, -1.2, -1.4], [-0.7, -0.8, 0.0]])
+  old = jnp.array([[-1.1, -1.1, -1.5], [-0.6, -0.9, 0.0]])
+  ref = jnp.array([[-1.2, -1.3, -1.3], [-0.8, -0.7, 0.0]])
+  mask = jnp.array([[1, 1, 1], [1, 1, 0]], dtype=jnp.float32)
+  advantages = jnp.array([1.0, -0.5])
+  config = training.CoreGRPOConfig(num_generations=2)
+
+  compact_loss, compact_aux = training.grpo_objective(
+      current,
+      mask,
+      advantages,
+      old_per_token_logps=old,
+      ref_per_token_logps=ref,
+      config=config,
+  )
+  pad_width = ((0, 0), (0, 5))
+  padded_loss, padded_aux = training.grpo_objective(
+      jnp.pad(current, pad_width),
+      jnp.pad(mask, pad_width),
+      advantages,
+      old_per_token_logps=jnp.pad(old, pad_width),
+      ref_per_token_logps=jnp.pad(ref, pad_width),
+      config=config,
+  )
+  np.testing.assert_allclose(padded_loss, compact_loss, rtol=1e-6, atol=1e-6)
+  for key in compact_aux:
+    np.testing.assert_allclose(
+        padded_aux[key], compact_aux[key], rtol=1e-6, atol=1e-6
+    )
+
+
 @dataclasses.dataclass
 class _FakeTokenizer:
   pad_token_id: int = 0

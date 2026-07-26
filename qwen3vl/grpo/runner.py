@@ -63,6 +63,7 @@ NUM_GENERATIONS = CONFIG.num_generations
 NUM_ITERATIONS = CONFIG.num_iterations
 MAX_NEW_TOKENS = CONFIG.max_new_tokens
 MAX_SEQ_LEN = CONFIG.max_seq_len
+TRAIN_SEQ_LEN_BUCKETS = CONFIG.train_seq_len_buckets
 ROLLOUT_PROMPT_LEN = CONFIG.rollout_prompt_len
 GRAD_CLIP = CONFIG.grad_clip
 CLIP_EPS_LOW = CONFIG.clip_eps_low
@@ -189,6 +190,10 @@ def main():
       '[minibatch] actor_train_completion_micro_batch_size_local=%d',
       completion_micro_batch_size,
   )
+  logger.info(
+      '[minibatch] actor_train_sequence_length_buckets=%s',
+      TRAIN_SEQ_LEN_BUCKETS,
+  )
   tracking.validate_checkpoint_cadence(
       checkpoints_disabled=DISABLE_CHECKPOINTS,
       every_n_steps=CKPT_EVERY_N_STEPS,
@@ -263,6 +268,10 @@ def main():
       global_prompt_train_micro_batch=train_micro_batch_global,
       completion_micro_batch_size=completion_micro_batch_size,
       data_shuffle_seed=DATA_SHUFFLE_SEED,
+      max_new_tokens=MAX_NEW_TOKENS,
+      max_seq_len=MAX_SEQ_LEN,
+      rollout_prompt_len=ROLLOUT_PROMPT_LEN,
+      train_seq_len_buckets=list(TRAIN_SEQ_LEN_BUCKETS),
       max_steps=MAX_STEPS,
       step_interpretation='optimizer-updates',
   )
@@ -532,8 +541,11 @@ def main():
     pad_id = processor.tokenizer.pad_token_id
     if pad_id is None:
       pad_id = processor.tokenizer.eos_token_id
+    rollout_prompt_tokens_np = np.asarray(
+        rollout_out.left_padded_prompt_tokens
+    )
     local_prompt_token_count = int(np.sum(
-        np.asarray(rollout_out.left_padded_prompt_tokens) != pad_id
+        rollout_prompt_tokens_np != pad_id
     ))
 
     data_lib.dump_step_samples(
@@ -581,22 +593,87 @@ def main():
     # split by completion purely for memory; those micro-batch
     # gradients are weighted and summed before one optimizer update.
     mini_bs = local_batch_size // num_splits
-    chunks = []
+    logical_micro_specs = []
     for i in range(num_splits):
       lo, hi = i * mini_bs, (i + 1) * mini_bs
-      micro_chunks = []
+      specs = []
       for micro_lo in range(lo, hi, completion_micro_batch_size):
         micro_hi = min(micro_lo + completion_micro_batch_size, hi)
+        specs.append((micro_lo, micro_hi))
+      logical_micro_specs.append(specs)
+
+    flat_micro_specs = [
+        spec for specs in logical_micro_specs for spec in specs
+    ]
+    prompt_sequence_length = int(rollout_prompt_tokens_np.shape[1])
+    local_required_lengths = tuple(
+        prompt_sequence_length + max(
+            len(tokens)
+            for tokens in rollout_out.tokens[micro_lo:micro_hi]
+        )
+        for micro_lo, micro_hi in flat_micro_specs
+    )
+    (
+        global_required_lengths,
+        selected_sequence_buckets,
+    ) = runtime_lib.resolve_global_sequence_length_buckets(
+        local_required_lengths, TRAIN_SEQ_LEN_BUCKETS
+    )
+    local_sequence_token_counts = tuple(
+        int(np.sum(
+            rollout_prompt_tokens_np[micro_lo:micro_hi] != pad_id
+        )) + sum(
+            len(tokens)
+            for tokens in rollout_out.tokens[micro_lo:micro_hi]
+        )
+        for micro_lo, micro_hi in flat_micro_specs
+    )
+    sequence_micro_batch_sizes = tuple(
+        micro_hi - micro_lo for micro_lo, micro_hi in flat_micro_specs
+    )
+    local_allocated_sequence_tokens = sum(
+        batch_size * bucket
+        for batch_size, bucket in zip(
+            sequence_micro_batch_sizes, selected_sequence_buckets
+        )
+    )
+    local_valid_sequence_tokens = sum(local_sequence_token_counts)
+    bucket_counts = {
+        bucket: selected_sequence_buckets.count(bucket)
+        for bucket in TRAIN_SEQ_LEN_BUCKETS
+        if bucket in selected_sequence_buckets
+    }
+    logger.info(
+        '[step %d] train_seq_buckets counts=%s global_required=[%d,%d] '
+        'local_valid_tokens=%d allocated_tokens=%d efficiency=%.4f '
+        'proc=%d/%d',
+        step,
+        bucket_counts,
+        min(global_required_lengths),
+        max(global_required_lengths),
+        local_valid_sequence_tokens,
+        local_allocated_sequence_tokens,
+        local_valid_sequence_tokens / local_allocated_sequence_tokens,
+        jax.process_index(),
+        jax.process_count(),
+    )
+
+    chunks = []
+    flat_bucket_index = 0
+    for specs in logical_micro_specs:
+      micro_chunks = []
+      for micro_lo, micro_hi in specs:
+        sequence_bucket = selected_sequence_buckets[flat_bucket_index]
+        global_required_length = global_required_lengths[flat_bucket_index]
+        flat_bucket_index += 1
         encoded = data_lib.build_exact_trajectory(
             processor,
             prompt_strs[micro_lo:micro_hi],
             images[micro_lo:micro_hi],
-            np.asarray(
-                rollout_out.left_padded_prompt_tokens[micro_lo:micro_hi]
-            ),
+            rollout_prompt_tokens_np[micro_lo:micro_hi],
             rollout_out.tokens[micro_lo:micro_hi],
             vcfg=config.vision_config,
-            max_seq_len=MAX_SEQ_LEN,
+            max_seq_len=sequence_bucket,
         )
         micro_chunks.append({
             'encoded': encoded,
@@ -604,6 +681,8 @@ def main():
                 advantages_np[micro_lo:micro_hi], dtype=np.float32
             ),
             'prompt_index': micro_lo // NUM_GENERATIONS,
+            'sequence_bucket': sequence_bucket,
+            'global_required_sequence_length': global_required_length,
         })
         if ROLLOUT_ENGINE == 'vllm' and NUM_ITERATIONS > 1:
           if rollout_out.logprobs is None:
@@ -977,6 +1056,15 @@ def main():
           'prompt_token_count': jnp.asarray(
               local_prompt_token_count, dtype=jnp.float32
           ),
+          'sequence_bucket_lengths': jnp.asarray(
+              selected_sequence_buckets, dtype=jnp.float32
+          ),
+          'sequence_micro_batch_sizes': jnp.asarray(
+              sequence_micro_batch_sizes, dtype=jnp.float32
+          ),
+          'sequence_valid_token_counts': jnp.asarray(
+              local_sequence_token_counts, dtype=jnp.float32
+          ),
           'entropy': jnp.asarray([
               local_entropy_stats['sum'], local_entropy_stats['count'],
               local_entropy_stats['min'], local_entropy_stats['max'],
@@ -1051,6 +1139,35 @@ def main():
           },
       )
       entropy_global = np.asarray(gathered_metrics['entropy'])
+      global_bucket_lengths = np.asarray(
+          gathered_metrics['sequence_bucket_lengths'], dtype=np.float64
+      )
+      global_sequence_batch_sizes = np.asarray(
+          gathered_metrics['sequence_micro_batch_sizes'], dtype=np.float64
+      )
+      global_sequence_valid_tokens = float(np.asarray(
+          gathered_metrics['sequence_valid_token_counts'],
+          dtype=np.float64,
+      ).sum())
+      global_sequence_allocated_tokens = float(np.sum(
+          global_bucket_lengths * global_sequence_batch_sizes
+      ))
+      rollout_metrics.update({
+          'training/sequence_bucket_length_mean': float(
+              np.sum(global_bucket_lengths * global_sequence_batch_sizes)
+              / np.sum(global_sequence_batch_sizes)
+          ),
+          'training/sequence_valid_token_count': (
+              global_sequence_valid_tokens
+          ),
+          'training/sequence_allocated_token_count': (
+              global_sequence_allocated_tokens
+          ),
+          'training/sequence_padding_efficiency': (
+              global_sequence_valid_tokens
+              / global_sequence_allocated_tokens
+          ),
+      })
       entropy_count = float(entropy_global[..., 1].sum())
       if entropy_count > 0:
         rollout_metrics.update({

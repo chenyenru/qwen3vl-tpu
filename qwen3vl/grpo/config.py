@@ -47,6 +47,33 @@ def _optional_int(env: Mapping[str, str], name: str) -> int | None:
   return int(value) if value not in (None, '') else None
 
 
+def _sequence_length_buckets(
+    env: Mapping[str, str],
+    *,
+    rollout_prompt_len: int,
+    max_seq_len: int,
+) -> tuple[int, ...]:
+  """Parse fixed or automatic actor-training sequence-length buckets."""
+  text = env.get('QWEN3VL_TRAIN_SEQ_LEN_BUCKETS')
+  if text is None or not text.strip():
+    # Preserve the legacy, single-shape behavior unless bucketing is requested.
+    return (max_seq_len,)
+  if text.strip().lower() == 'auto':
+    candidates = (1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288)
+    return tuple(dict.fromkeys(
+        value
+        for value in (*candidates, max_seq_len)
+        if rollout_prompt_len <= value <= max_seq_len
+    ))
+  try:
+    return tuple(int(value.strip()) for value in text.split(','))
+  except ValueError as error:
+    raise ValueError(
+        'QWEN3VL_TRAIN_SEQ_LEN_BUCKETS must be "auto" or a comma-separated '
+        f'list of integers; received {text!r}.'
+    ) from error
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class BatchingPlan:
   """Resolved local/global prompt batching for one distributed run."""
@@ -123,6 +150,7 @@ class TrainerConfig:
   num_iterations: int
   max_new_tokens: int
   max_seq_len: int
+  train_seq_len_buckets: tuple[int, ...]
   rollout_cache_size: int
   rollout_prompt_len: int
   max_image_size: int
@@ -218,6 +246,11 @@ class TrainerConfig:
     loss_agg_mode = env.get(
         'QWEN3VL_LOSS_AGG_MODE', 'sequence-mean-token-mean'
     )
+    max_new_tokens = int(env.get('QWEN3VL_MAX_NEW_TOKENS', '128'))
+    max_seq_len = int(env.get('QWEN3VL_MAX_SEQ_LEN', '1536'))
+    rollout_prompt_len = int(
+        env.get('QWEN3VL_ROLLOUT_PROMPT_LEN', '768')
+    )
     config = cls(
         model_id=env.get(
             'QWEN3VL_MODEL_DIR', 'Qwen/Qwen3-VL-4B-Instruct'
@@ -229,14 +262,17 @@ class TrainerConfig:
         num_prompts=int(env.get('QWEN3VL_NUM_PROMPTS', '2')),
         num_generations=int(env.get('QWEN3VL_NUM_GENERATIONS', '4')),
         num_iterations=int(env.get('QWEN3VL_NUM_ITERATIONS', '1')),
-        max_new_tokens=int(env.get('QWEN3VL_MAX_NEW_TOKENS', '128')),
-        max_seq_len=int(env.get('QWEN3VL_MAX_SEQ_LEN', '1536')),
+        max_new_tokens=max_new_tokens,
+        max_seq_len=max_seq_len,
+        train_seq_len_buckets=_sequence_length_buckets(
+            env,
+            rollout_prompt_len=rollout_prompt_len,
+            max_seq_len=max_seq_len,
+        ),
         rollout_cache_size=int(
             env.get('QWEN3VL_ROLLOUT_CACHE_SIZE', '1536')
         ),
-        rollout_prompt_len=int(
-            env.get('QWEN3VL_ROLLOUT_PROMPT_LEN', '768')
-        ),
+        rollout_prompt_len=rollout_prompt_len,
         max_image_size=int(env.get('QWEN3VL_MAX_IMAGE_SIZE', '512')),
         learning_rate=float(env.get('QWEN3VL_LR', '1e-6')),
         grad_clip=float(env.get('QWEN3VL_GRAD_CLIP', '0')),
@@ -334,6 +370,29 @@ class TrainerConfig:
       raise ValueError(
           'QWEN3VL_ROLLOUT_CACHE_SIZE must fit ROLLOUT_PROMPT_LEN + '
           'MAX_NEW_TOKENS.'
+      )
+    if (
+        not self.train_seq_len_buckets
+        or tuple(sorted(set(self.train_seq_len_buckets)))
+        != self.train_seq_len_buckets
+    ):
+      raise ValueError(
+          'QWEN3VL_TRAIN_SEQ_LEN_BUCKETS must contain strictly increasing, '
+          'unique lengths.'
+      )
+    if self.train_seq_len_buckets[-1] != self.max_seq_len:
+      raise ValueError(
+          'The final QWEN3VL_TRAIN_SEQ_LEN_BUCKETS value must equal '
+          f'QWEN3VL_MAX_SEQ_LEN={self.max_seq_len}.'
+      )
+    if any(
+        value < self.rollout_prompt_len
+        for value in self.train_seq_len_buckets
+    ) or any(value % 128 for value in self.train_seq_len_buckets[:-1]):
+      raise ValueError(
+          'Every QWEN3VL_TRAIN_SEQ_LEN_BUCKETS value must be at least '
+          'QWEN3VL_ROLLOUT_PROMPT_LEN, and every intermediate bucket must be '
+          'a multiple of 128.'
       )
     if self.clip_eps_low < 0 or self.clip_eps_high < 0:
       raise ValueError('GRPO clip epsilon values must be non-negative.')

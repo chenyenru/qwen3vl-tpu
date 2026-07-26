@@ -27,6 +27,70 @@ def test_defaults_are_fixed_tunix_v1() -> None:
   assert not config.gradient_diagnostics_enabled
   assert not config.replicate_prompts
   assert not config.vllm_global_mesh
+  assert config.train_seq_len_buckets == (1536,)
+
+
+def test_sequence_length_buckets_parse_auto_and_explicit() -> None:
+  common = {
+      'QWEN3VL_MAX_NEW_TOKENS': '16384',
+      'QWEN3VL_MAX_SEQ_LEN': '17152',
+      'QWEN3VL_ROLLOUT_CACHE_SIZE': '17152',
+  }
+  auto = config_lib.TrainerConfig.from_env({
+      **common,
+      'QWEN3VL_TRAIN_SEQ_LEN_BUCKETS': 'auto',
+  })
+  assert auto.train_seq_len_buckets == (
+      1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 17152
+  )
+  explicit = config_lib.TrainerConfig.from_env({
+      **common,
+      'QWEN3VL_TRAIN_SEQ_LEN_BUCKETS': '1024,4096,17152',
+  })
+  assert explicit.train_seq_len_buckets == (1024, 4096, 17152)
+
+
+@pytest.mark.parametrize(
+    ('buckets', 'message'),
+    [
+        ('1536,1024,17152', 'strictly increasing'),
+        ('1024,4096', 'final .* must equal'),
+        ('900,17152', 'multiple of 128'),
+        ('512,17152', 'at least .*ROLLOUT_PROMPT_LEN'),
+    ],
+)
+def test_invalid_sequence_length_buckets_are_rejected(
+    buckets: str, message: str
+) -> None:
+  with pytest.raises(ValueError, match=message):
+    config_lib.TrainerConfig.from_env({
+        'QWEN3VL_MAX_NEW_TOKENS': '16384',
+        'QWEN3VL_MAX_SEQ_LEN': '17152',
+        'QWEN3VL_ROLLOUT_CACHE_SIZE': '17152',
+        'QWEN3VL_TRAIN_SEQ_LEN_BUCKETS': buckets,
+    })
+
+
+def test_sequence_length_bucket_selection_is_globally_coordinated(
+    monkeypatch,
+) -> None:
+  monkeypatch.setattr(runtime.jax, 'process_count', lambda: 2)
+  monkeypatch.setattr(
+      runtime.multihost_utils,
+      'process_allgather',
+      lambda value, tiled: (
+          runtime.np.asarray([
+              [800, 1600, 9000],
+              [1000, 1400, 13000],
+          ])
+      ),
+  )
+  required, selected = runtime.resolve_global_sequence_length_buckets(
+      (800, 1600, 9000),
+      (1024, 2048, 12288, 17152),
+  )
+  assert required == (1000, 1600, 13000)
+  assert selected == (1024, 2048, 17152)
 
 
 def test_global_vllm_mesh_control_is_parsed() -> None:
@@ -173,6 +237,18 @@ def test_post_rollout_barrier_precedes_first_global_collective() -> None:
   assert rollout_drain < barrier < first_collective
 
 
+def test_global_bucket_selection_precedes_actor_training() -> None:
+  source = (_REPO_ROOT / 'qwen3vl' / 'grpo' / 'runner.py').read_text()
+  barrier = source.index('runtime_lib.post_rollout_barrier(CONFIG, step)')
+  bucket_selection = source.index(
+      'runtime_lib.resolve_global_sequence_length_buckets(', barrier
+  )
+  first_actor_execution = source.index(
+      'training.logps_step(model', bucket_selection
+  )
+  assert barrier < bucket_selection < first_actor_execution
+
+
 def test_input_ownership_local_to_global_barrier_precedes_allgather() -> None:
   source = (
       _REPO_ROOT / 'qwen3vl' / 'grpo' / 'text_logprob_diagnostic.py'
@@ -215,6 +291,9 @@ def test_vanilla_rollout_factory(monkeypatch) -> None:
   config = config_lib.TrainerConfig.from_env({})
   rollout_model = object()
   calls = []
+  fake_device = types.SimpleNamespace()
+  monkeypatch.setattr(runtime.jax, 'local_devices', lambda: [fake_device])
+  monkeypatch.setattr(runtime.jax, 'process_index', lambda: 0)
   monkeypatch.setattr(runtime, 'make_local_rollout_mesh', lambda use_fsdp: 'mesh')
   monkeypatch.setattr(runtime.nnx, 'state', lambda *args: object())
   monkeypatch.setattr(
@@ -276,6 +355,7 @@ def test_vllm_rollout_factory_requests_behavior_logps(monkeypatch) -> None:
   monkeypatch.setattr(
       rollout_package, 'vllm_rollout', fake_module, raising=False
   )
+  monkeypatch.setattr(runtime.jax, 'process_count', lambda: 1)
   rollout, rollout_model, generation_config = runtime.build_rollout_engine(
       config,
       model=object(),

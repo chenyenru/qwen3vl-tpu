@@ -73,6 +73,17 @@ throughput optimization opportunity.
 All other knobs are shared with pipeline B — see
 [`03-rl-vanilla.md`](03-rl-vanilla.md) and [`grpo_launch.sh`](../scripts/grpo_launch.sh).
 
+For long generations, set `QWEN3VL_MAX_SEQ_LEN` and
+`QWEN3VL_ROLLOUT_CACHE_SIZE` to at least
+`QWEN3VL_ROLLOUT_PROMPT_LEN + QWEN3VL_MAX_NEW_TOKENS`, and enable actor
+training buckets with `QWEN3VL_TRAIN_SEQ_LEN_BUCKETS=auto`. The rollout cache
+still reserves the configured maximum, but each completion training
+micro-batch uses the smallest bucket that fits its actual generated length.
+The bucket decision is coordinated across hosts before global FSDP execution,
+so all hosts retain identical non-batch shapes. Omitting the variable preserves
+the legacy behavior of padding every actor trajectory to
+`QWEN3VL_MAX_SEQ_LEN`.
+
 ## vanilla vs vLLM — when to use which
 
 | | vanilla (B) | vLLM (C) |

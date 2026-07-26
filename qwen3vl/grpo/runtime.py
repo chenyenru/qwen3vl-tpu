@@ -15,6 +15,7 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 from jax._src import distributed as jax_distributed
+from jax.experimental import multihost_utils
 import numpy as np
 from tunix.rl.rollout import base_rollout
 from tunix.sft.utils import show_hbm_usage
@@ -64,6 +65,63 @@ def block_until_ready(tree: Any) -> None:
     if wait is not None:
       wait()
   jax.effects_barrier()
+
+
+def select_sequence_length_bucket(
+    required_length: int, buckets: tuple[int, ...]
+) -> int:
+  """Return the smallest configured actor-training shape that fits."""
+  if required_length < 1:
+    raise ValueError(
+        f'Required sequence length must be positive; got {required_length}.'
+    )
+  for bucket in buckets:
+    if required_length <= bucket:
+      return bucket
+  raise ValueError(
+      f'Required sequence length {required_length} exceeds the largest '
+      f'training sequence bucket {buckets[-1] if buckets else None}.'
+  )
+
+
+def resolve_global_sequence_length_buckets(
+    local_required_lengths: tuple[int, ...],
+    buckets: tuple[int, ...],
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+  """Coordinate identical per-microbatch sequence shapes across TPU hosts.
+
+  Global FSDP construction requires every process-local input to have the
+  same non-batch dimensions. One all-gather finds the maximum required length
+  for each aligned completion micro-batch before any actor collective runs.
+
+  Returns:
+    ``(global_required_lengths, selected_bucket_lengths)``.
+  """
+  local = np.asarray(local_required_lengths, dtype=np.int32)
+  if local.ndim != 1 or not local.size:
+    raise ValueError('At least one local required sequence length is needed.')
+  if jax.process_count() == 1:
+    global_required = local
+  else:
+    gathered = np.asarray(
+        multihost_utils.process_allgather(local, tiled=False)
+    )
+    expected = jax.process_count() * local.size
+    if gathered.size != expected:
+      raise RuntimeError(
+          'Sequence-bucket all-gather returned an unexpected shape: '
+          f'{gathered.shape}; expected {jax.process_count()} hosts x '
+          f'{local.size} micro-batches.'
+      )
+    global_required = gathered.reshape(jax.process_count(), local.size).max(
+        axis=0
+    )
+  global_tuple = tuple(int(value) for value in global_required)
+  selected = tuple(
+      select_sequence_length_bucket(required, buckets)
+      for required in global_tuple
+  )
+  return global_tuple, selected
 
 
 def make_actor_mesh(mesh_shape: tuple[int, ...]) -> jax.sharding.Mesh:
