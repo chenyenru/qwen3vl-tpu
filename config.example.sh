@@ -31,7 +31,8 @@ export CHIPS_PER_HOST="${CHIPS_PER_HOST:-4}"            # chips per host
 export RAY_HEAD_IP="${RAY_HEAD_IP:-10.128.0.23}"
 
 # --- Storage -----------------------------------------------------------------
-# A GCS bucket you can write to (model weights, checkpoints, shared JAX cache).
+# A region-matched GCS bucket for durable checkpoints and optional staging /
+# shared JAX compilation cache. Training reads models and datasets locally.
 export GCS_BUCKET="${GCS_BUCKET:-gs://linrong-vlm-tpu-us-central1-a}"
 
 # Paths ON EACH WORKER (the remote TPU hosts). $USER is expanded on the worker.
@@ -44,7 +45,11 @@ export LOCAL_MODEL_ROOT="${LOCAL_MODEL_ROOT:-$REMOTE_HOME/models}"   # staged we
 # the native gs:// URL above, NOT this mount (gcsfuse + JAX locking is unsafe).
 export BUCKET_MOUNT="${BUCKET_MOUNT:-$REMOTE_HOME/bucket}"
 # HuggingFace datasets cache (shared across workers via the mount).
-export HF_DATASETS_CACHE="${HF_DATASETS_CACHE:-$BUCKET_MOUNT/hf_datasets_cache}"
+# Keep the Hugging Face cache on each worker's local disk. Dataset loading
+# takes file locks even on cache hits; gcsfuse does not provide reliable
+# concurrent POSIX locking, and local reads are faster. Stage/prime the same
+# cache on every worker before a run.
+export HF_DATASETS_CACHE="${HF_DATASETS_CACHE:-$REMOTE_HOME/hf_datasets_cache}"
 # Persistent, cross-host JAX compile cache. MUST be a native gs:// URL (JAX uses
 # etils.epath for paths containing "://" and locks correctly; a gcsfuse path is
 # treated as local and skips locking — unsafe for multi-host writes).
