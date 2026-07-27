@@ -9,7 +9,13 @@ model_name="Qwen3-VL-8B-Instruct"
 model_source="$east_bucket/models/$model_name"
 dataset_source="$east_bucket/hf_datasets_cache/chartqa_train_full_v5p8_20260721"
 
-local_root="${QWEN3VL_LOCAL_CACHE_ROOT:-/mnt/disks/localssd}"
+if [ -n "${QWEN3VL_LOCAL_CACHE_ROOT:-}" ]; then
+  local_root="$QWEN3VL_LOCAL_CACHE_ROOT"
+elif [ -d /mnt/disks/localssd ] && [ -w /mnt/disks/localssd ]; then
+  local_root=/mnt/disks/localssd
+else
+  local_root=/home/rebecca/local_cache
+fi
 model_root="$local_root/models"
 dataset_root="$local_root/datasets"
 model_destination="$model_root/$model_name"
@@ -19,6 +25,7 @@ if [ "$east_bucket" != "gs://rebecca_east5" ]; then
   echo "[prepare] refusing non-east bucket: $east_bucket" >&2
   exit 2
 fi
+echo "[prepare] worker-local cache root: $local_root"
 
 model_valid() {
   [ -f "$model_destination/config.json" ] &&

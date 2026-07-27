@@ -14,17 +14,14 @@ export GCS_BUCKET=gs://rebecca_east5
 export BUCKET_MOUNT=/home/rebecca/bucket
 export JAX_COMPILATION_CACHE_DIR=gs://rebecca_east5/jax_caches/qwen3vl_grpo
 
-export MODEL_DIR=/mnt/disks/localssd/models/Qwen3-VL-8B-Instruct
-export HF_DATASETS_CACHE=/mnt/disks/localssd/hf_datasets_cache
-export QWEN3VL_DATASET=/mnt/disks/localssd/datasets/chartqa_train_full_v5p8_20260721
+export QWEN3VL_LOCAL_CACHE_ROOT="${QWEN3VL_LOCAL_CACHE_ROOT:-/home/rebecca/local_cache}"
+export MODEL_DIR="$QWEN3VL_LOCAL_CACHE_ROOT/models/Qwen3-VL-8B-Instruct"
+export HF_DATASETS_CACHE="$QWEN3VL_LOCAL_CACHE_ROOT/hf_datasets_cache"
+export QWEN3VL_DATASET="$QWEN3VL_LOCAL_CACHE_ROOT/datasets/chartqa_train_full_v5p8_20260721"
 export QWEN3VL_DATASET_SPLIT=train
 
-test -f "$MODEL_DIR/config.json"
-test "$(find "$MODEL_DIR" -maxdepth 1 -type f \
-  -name 'model-*-of-00004.safetensors' | wc -l)" -eq 4
-test -f "$QWEN3VL_DATASET/_JOBMAN_UPLOAD_SUCCESS.json"
-test -f "$QWEN3VL_DATASET/dataset_info.json"
-test -f "$QWEN3VL_DATASET/state.json"
+# These are paths on every remote TPU worker. The manual all-worker preflight
+# validates them before this controller-side launcher is invoked.
 
 export QWEN3VL_MODEL_SIZE=8b
 export QWEN3VL_MESH_SHAPE=16,4
