@@ -108,6 +108,7 @@ mkdir -p "$LOCAL_LOG_DIR"
 
 echo "[grpo] TPU=$TPU_NAME zone=$ZONE  engine=$ENGINE  venv=$VENV_PYTHON"
 echo "[grpo] model=$QWEN3VL_MODEL_DIR size=$QWEN3VL_MODEL_SIZE  mesh=$QWEN3VL_MESH_SHAPE"
+echo "[grpo] vllm_dp=${QWEN3VL_VLLM_DP:-1} (1=one rank per controller in global-mesh mode)"
 echo "[grpo] semantics=tunix-v1  iterations=$QWEN3VL_NUM_ITERATIONS  loss_agg=$QWEN3VL_LOSS_AGG_MODE"
 echo "[grpo] N_prompts=$QWEN3VL_NUM_PROMPTS  G=$QWEN3VL_NUM_GENERATIONS  steps=$QWEN3VL_MAX_STEPS  lr=$QWEN3VL_LR  clip=$QWEN3VL_GRAD_CLIP  overfit=${QWEN3VL_OVERFIT:-0}"
 echo "[grpo] forced_vision_padding length=${QWEN3VL_FORCED_VISION_LENGTH:-off} windows=${QWEN3VL_FORCED_VISION_WINDOWS:-off} hw=${QWEN3VL_FORCED_VISION_HW:-off}"
@@ -276,6 +277,7 @@ REMOTE_CMD="set -uo pipefail; \
   export QWEN3VL_MODEL_SIZE='${QWEN3VL_MODEL_SIZE}'; \
   export QWEN3VL_ROLLOUT_ENGINE='${ENGINE}'; \
   export QWEN3VL_VLLM_HBM='${QWEN3VL_VLLM_HBM}'; \
+  export QWEN3VL_VLLM_DP='${QWEN3VL_VLLM_DP:-1}'; \
   export QWEN3VL_VLLM_MAX_BATCHED_TOKENS='${QWEN3VL_VLLM_MAX_BATCHED_TOKENS:-16384}'; \
   export QWEN3VL_DATASET='${QWEN3VL_DATASET}'; \
   export QWEN3VL_DATASET_SPLIT='${QWEN3VL_DATASET_SPLIT}'; \

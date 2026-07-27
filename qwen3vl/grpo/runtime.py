@@ -327,17 +327,36 @@ def build_rollout_engine(
     if config.vllm_global_mesh:
       # Independent per-host vLLM programs advance PJRT launch IDs by
       # different amounts and cannot safely alternate with the actor's global
-      # FSDP collectives. Keep vLLM on the same global 8x4 device set instead.
+      # FSDP collectives. Keep vLLM on the same global device set instead.
       os.environ['QWEN3VL_VLLM_GLOBAL_MESH'] = '1'
       os.environ.pop('TUNIX_VLLM_USE_LOCAL_TPU_DEVICE_IDS', None)
-      vllm_data_parallel_size = jax.process_count()
+      if config.vllm_dp == 1:
+        # Preserve the proven default: one vLLM DP rank per JAX controller,
+        # with TP equal to the actor's host-local TP width.
+        vllm_data_parallel_size = jax.process_count()
+        tensor_parallel_size = (
+            config.mesh_shape[1] if len(config.mesh_shape) > 1 else 1
+        )
+      else:
+        # Large pods can use fewer, wider DP ranks while retaining the same
+        # global device set. This keeps every controller in the same global
+        # program but avoids backend limits at very large DP degrees.
+        total_devices = jax.device_count()
+        if total_devices % config.vllm_dp:
+          raise ValueError(
+              'QWEN3VL_VLLM_DP must divide the global TPU device count in '
+              f'global-mesh mode; got dp={config.vllm_dp}, '
+              f'devices={total_devices}.'
+          )
+        vllm_data_parallel_size = config.vllm_dp
+        tensor_parallel_size = total_devices // config.vllm_dp
     else:
       os.environ.pop('QWEN3VL_VLLM_GLOBAL_MESH', None)
       os.environ.setdefault('TUNIX_VLLM_USE_LOCAL_TPU_DEVICE_IDS', '1')
       vllm_data_parallel_size = config.vllm_dp
-    tensor_parallel_size = (
-        config.mesh_shape[1] if len(config.mesh_shape) > 1 else 1
-    )
+      tensor_parallel_size = (
+          config.mesh_shape[1] if len(config.mesh_shape) > 1 else 1
+      )
     engine_config = base_rollout.RolloutConfig(
         max_tokens_to_generate=config.max_new_tokens,
         max_prompt_length=config.rollout_prompt_len,

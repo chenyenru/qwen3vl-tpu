@@ -420,6 +420,47 @@ def test_vllm_rollout_factory_uses_global_process_mesh(monkeypatch) -> None:
   assert runtime.os.environ['QWEN3VL_VLLM_GLOBAL_MESH'] == '1'
 
 
+def test_vllm_rollout_factory_supports_wider_global_tp(monkeypatch) -> None:
+  config = dataclasses.replace(
+      config_lib.TrainerConfig.from_env({}),
+      rollout_engine='vllm',
+      vllm_global_mesh=True,
+      vllm_dp=8,
+      rollout_batch_size=1,
+  )
+  captured = {}
+
+  class FakeVllmRollout:
+    def __init__(self, *args, **kwargs):
+      captured['kwargs'] = kwargs
+
+  import tunix.rl.rollout as rollout_package
+  fake_module = types.SimpleNamespace(VllmRollout=FakeVllmRollout)
+  monkeypatch.setitem(
+      sys.modules, 'tunix.rl.rollout.vllm_rollout', fake_module
+  )
+  monkeypatch.setattr(
+      rollout_package, 'vllm_rollout', fake_module, raising=False
+  )
+  monkeypatch.setattr(runtime.jax, 'process_count', lambda: 16)
+  monkeypatch.setattr(runtime.jax, 'device_count', lambda: 64)
+  monkeypatch.setenv('QWEN3VL_VLLM_GLOBAL_MESH', '')
+
+  runtime.build_rollout_engine(
+      config,
+      model=object(),
+      model_config=object(),
+      model_directory='/tmp/model',
+      actor_mesh=object(),
+      processor=types.SimpleNamespace(tokenizer=object()),
+  )
+
+  engine_config = captured['kwargs']['rollout_config']
+  assert engine_config.data_parallel_size == 8
+  assert engine_config.tensor_parallel_size == 8
+  assert engine_config.rollout_vllm_max_num_seqs == 16
+
+
 def test_vllm_rollout_factory_rejects_multihost_local_engines(
     monkeypatch,
 ) -> None:

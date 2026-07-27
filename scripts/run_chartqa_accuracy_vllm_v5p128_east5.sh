@@ -26,6 +26,10 @@ export QWEN3VL_DATASET_SPLIT=train
 export QWEN3VL_MODEL_SIZE=8b
 export QWEN3VL_MESH_SHAPE=16,4
 export QWEN3VL_VLLM_GLOBAL_MESH=1
+# DP16 jit_run_model aborts at the TPU launch-group boundary on v5p-128 even
+# with one request/rank. Use all 64 chips as DP8 x TP8, matching the verified
+# stable DP degree while leaving the actor mesh at FSDP16 x TP4.
+export QWEN3VL_VLLM_DP=8
 export QWEN3VL_VLLM_HBM=0.15
 export QWEN3VL_VLLM_MAX_BATCHED_TOKENS=16384
 
