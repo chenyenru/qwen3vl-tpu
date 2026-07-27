@@ -143,7 +143,8 @@ echo "[install] vllm tpu reqs + tunix (editable) + qwen3vl (editable) + extras"
 uv pip install --python "$VENV/bin/python" --index-strategy unsafe-best-match \
   --extra-index-url https://download.pytorch.org/whl/cpu -c "$CONSTRAINT" \
   -r "$VLLM_DIR/requirements/tpu_local.txt" \
-  -e "$TUNIX_DIR" -e "$REPO_DIR" tensorboard absl-py gcsfs importlib_resources 'kagglesdk<0.1.24' 2>&1 | tail -3
+  -e "$TUNIX_DIR" -e "$REPO_DIR" tensorboard absl-py gcsfs importlib_resources \
+  'kagglesdk<0.1.24' wandb==0.28.0 2>&1 | tail -3
 
 # 5. Editable vLLM (TPU target, no deps) + tpu-inference WITH deps (pulls
 #    torchax + torch 2.10 + qwix 0.1.2 that vLLM's TPU platform import needs).
@@ -214,6 +215,7 @@ import tpu_inference; print("tpu_inference OK")
 import tunix; print("tunix OK")
 import qwen3vl; print("qwen3vl OK")
 import lmms_eval; print("lmms_eval OK")
+import wandb; print("wandb", wandb.__version__)
 PY
 df -h / | tail -1
 echo "[done] $(hostname): $VENV ready"
