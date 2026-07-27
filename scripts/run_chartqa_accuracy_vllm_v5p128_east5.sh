@@ -36,8 +36,12 @@ export QWEN3VL_NUM_GENERATIONS=8
 export QWEN3VL_NUM_ITERATIONS=1
 export QWEN3VL_TRAIN_MICRO_BATCH_SIZE=128
 export QWEN3VL_ACTOR_TRAIN_COMPLETION_MICRO_BATCH_SIZE=1
-# Two local requests/host = 32 global requests per vLLM chunk.
-export QWEN3VL_ROLLOUT_BATCH_SIZE=2
+# Keep the first full-scale DP16 rollout at one request per DP rank. The
+# two-request/rank shape triggers a TPU launch-ID divergence in jit_run_model
+# on v5p-128 before the first sampled token despite balanced DP assignment.
+# This changes only memory/performance chunking; the outer rollout still
+# contains the same 2,048 completions.
+export QWEN3VL_ROLLOUT_BATCH_SIZE=1
 
 export QWEN3VL_MAX_NEW_TOKENS=16384
 export QWEN3VL_ROLLOUT_PROMPT_LEN=768
@@ -75,6 +79,6 @@ export WANDB_RUN_ID="${WANDB_RUN_ID:-$RUN_NAME}"
 export WANDB_RESUME="${WANDB_RESUME:-allow}"
 
 echo "[chartqa-v5p128] topology=16x4 global_prompts=256 G=8 global_completions=2048"
-echo "[chartqa-v5p128] train_micro_global=128 updates_per_rollout=2 rollout_chunk_global=32"
+echo "[chartqa-v5p128] train_micro_global=128 updates_per_rollout=2 rollout_chunk_global=16"
 echo "[chartqa-v5p128] reward=accuracy-only max_new_tokens=16384 image=512 buckets=auto"
 exec "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/run_rl_vllm.sh"
