@@ -15,6 +15,7 @@
 #   QWEN3VL_TRAIN_MICRO_BATCH_SIZE=<global prompts>
 #   QWEN3VL_ACTOR_TRAIN_COMPLETION_MICRO_BATCH_SIZE=<local completions>
 #   QWEN3VL_TRAIN_SEQ_LEN_BUCKETS=auto|1024,1536,...,<MAX_SEQ_LEN>
+#   QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE=6144,17152  (diagnostic-only)
 #   QWEN3VL_MAX_STEPS=4               QWEN3VL_LR=1e-6             QWEN3VL_GRAD_CLIP=0
 #   QWEN3VL_DISABLE_CHECKPOINTS=0      (smoke wrapper forces this to 1)
 #   QWEN3VL_WANDB_ENTROPY_EVERY_N_ROLLOUTS=10  (0 disables sampled entropy)
@@ -205,6 +206,7 @@ for name in \
   QWEN3VL_TRAIN_MICRO_BATCH_SIZE \
   QWEN3VL_ACTOR_TRAIN_COMPLETION_MICRO_BATCH_SIZE \
   QWEN3VL_TRAIN_SEQ_LEN_BUCKETS \
+  QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE \
   QWEN3VL_DATA_SHUFFLE_SEED; do
   if [ -n "${!name:-}" ]; then
     TUNIX_BATCH_EXPORTS="${TUNIX_BATCH_EXPORTS} export ${name}='${!name}';"
@@ -272,6 +274,7 @@ if [ -n "${WANDB_API_KEY:-}" ]; then
 fi
 
 REMOTE_CMD="set -uo pipefail; \
+  unset QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE; \
   if [ ! -r '${QWEN3VL_MODEL_DIR}/config.json' ]; then echo '[grpo] model config preflight failed: ${QWEN3VL_MODEL_DIR}' >&2; exit 2; fi; \
   if [ ! -r '${QWEN3VL_MODEL_DIR}/model.safetensors.index.json' ] && [ ! -r '${QWEN3VL_MODEL_DIR}/model.safetensors' ]; then echo '[grpo] model weights preflight failed: ${QWEN3VL_MODEL_DIR}' >&2; exit 2; fi; \
   export TUNIX_JAX_DISTRIBUTED_AUTO_INIT=1; \

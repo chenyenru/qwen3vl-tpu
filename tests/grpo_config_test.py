@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 from pathlib import Path
+import subprocess
 import sys
 import types
 
@@ -29,6 +31,7 @@ def test_defaults_are_fixed_tunix_v1() -> None:
   assert not config.replicate_prompts
   assert not config.vllm_global_mesh
   assert config.train_seq_len_buckets == (1536,)
+  assert not config.completion_grad_memory_probe
 
 
 def test_sequence_length_buckets_parse_auto_and_explicit() -> None:
@@ -49,6 +52,64 @@ def test_sequence_length_buckets_parse_auto_and_explicit() -> None:
       'QWEN3VL_TRAIN_SEQ_LEN_BUCKETS': '1024,4096,17152',
   })
   assert explicit.train_seq_len_buckets == (1024, 4096, 17152)
+
+
+def test_completion_grad_memory_probe_parses_configured_buckets() -> None:
+  config = config_lib.TrainerConfig.from_env({
+      'QWEN3VL_MAX_NEW_TOKENS': '16384',
+      'QWEN3VL_MAX_SEQ_LEN': '17152',
+      'QWEN3VL_ROLLOUT_CACHE_SIZE': '17152',
+      'QWEN3VL_TRAIN_SEQ_LEN_BUCKETS': 'auto',
+      'QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE': '6144,17152',
+      'QWEN3VL_KL_COEFF': '0',
+  })
+  assert config.completion_grad_memory_probe == (6144, 17152)
+
+
+def test_completion_grad_memory_probe_rejects_unconfigured_bucket() -> None:
+  with pytest.raises(ValueError, match='must be in .*TRAIN_SEQ_LEN_BUCKETS'):
+    config_lib.TrainerConfig.from_env({
+        'QWEN3VL_MAX_NEW_TOKENS': '16384',
+        'QWEN3VL_MAX_SEQ_LEN': '17152',
+        'QWEN3VL_ROLLOUT_CACHE_SIZE': '17152',
+        'QWEN3VL_TRAIN_SEQ_LEN_BUCKETS': '1024,4096,17152',
+        'QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE': '6144,17152',
+    })
+
+
+@pytest.mark.parametrize(
+    ('probe', 'extra_env', 'message'),
+    [
+        ('17152,6144', {}, 'strictly increasing'),
+        (
+            '768,17152',
+            {'QWEN3VL_TRAIN_SEQ_LEN_BUCKETS': '768,17152'},
+            'must exceed .*ROLLOUT_PROMPT_LEN',
+        ),
+        ('6144,17152', {'QWEN3VL_KL_COEFF': '0.04'}, 'requires vanilla'),
+        (
+            '6144,17152',
+            {
+                'QWEN3VL_KL_COEFF': '0',
+                'QWEN3VL_ROLLOUT_ENGINE': 'vllm',
+            },
+            'requires vanilla',
+        ),
+    ],
+)
+def test_completion_grad_memory_probe_rejects_unsafe_configuration(
+    probe: str, extra_env: dict[str, str], message: str
+) -> None:
+  with pytest.raises(ValueError, match=message):
+    config_lib.TrainerConfig.from_env({
+        'QWEN3VL_MAX_NEW_TOKENS': '16384',
+        'QWEN3VL_MAX_SEQ_LEN': '17152',
+        'QWEN3VL_ROLLOUT_CACHE_SIZE': '17152',
+        'QWEN3VL_TRAIN_SEQ_LEN_BUCKETS': 'auto',
+        'QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE': probe,
+        'QWEN3VL_KL_COEFF': '0',
+        **extra_env,
+    })
 
 
 @pytest.mark.parametrize(
@@ -213,9 +274,31 @@ def test_entrypoint_delegates_only_to_runner_main() -> None:
 
 def test_launchers_and_watchdogs_match_only_new_entrypoint() -> None:
   launcher = (_REPO_ROOT / 'scripts' / 'grpo_launch.sh').read_text()
+  chartqa_launcher = (
+      _REPO_ROOT
+      / 'scripts'
+      / 'run_chartqa_accuracy_vanilla_v5p128_east5.sh'
+  ).read_text()
   watchdog = (_REPO_ROOT / 'scripts' / 'grpo_worker_watchdog.sh').read_text()
   post_eval = (_REPO_ROOT / 'scripts' / 'run_eval_after_grpo.sh').read_text()
   assert "-m qwen3vl.grpo >" in launcher
+  assert 'QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE' in launcher
+  assert (
+      'unset QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE;'
+      in launcher
+  )
+  assert launcher.index(
+      'unset QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE;'
+  ) < launcher.rindex('${TUNIX_BATCH_EXPORTS}')
+  assert '--completion-grad-memory-probe' in chartqa_launcher
+  assert (
+      'QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE=6144,17152'
+      in chartqa_launcher
+  )
+  assert (
+      'QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE \\\n'
+      in chartqa_launcher
+  )
   assert "python -m qwen3vl\\.grpo$" in watchdog
   assert "python -m qwen3vl[.]grpo$" in post_eval
   for name in config_lib.REMOVED_ENV_VARS:
@@ -226,6 +309,59 @@ def test_launchers_and_watchdogs_match_only_new_entrypoint() -> None:
   assert launcher.index("if [ -e '${REMOTE_LOG}' ]") < launcher.index(
       "nohup env LOG='${REMOTE_LOG}'"
   )
+
+
+def test_chartqa_memory_probe_requires_one_shot_flag(tmp_path) -> None:
+  source = (
+      _REPO_ROOT
+      / 'scripts'
+      / 'run_chartqa_accuracy_vanilla_v5p128_east5.sh'
+  )
+  wrapper = tmp_path / source.name
+  wrapper.write_text(source.read_text())
+  fake_launcher = tmp_path / 'run_rl_vanilla.sh'
+  fake_launcher.write_text(
+      '#!/usr/bin/env bash\n'
+      "printf 'PROBE=%s CHECKPOINTS=%s WANDB=%s\\n' "
+      '"${QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE-<unset>}" '
+      '"${QWEN3VL_DISABLE_CHECKPOINTS-<unset>}" '
+      '"${QWEN3VL_WANDB-<unset>}"\n'
+  )
+  fake_launcher.chmod(0o755)
+  env = {
+      **os.environ,
+      'TPU_NAME': 'stub',
+      'QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE': '999',
+  }
+
+  normal = subprocess.run(
+      ['bash', str(wrapper)],
+      check=True,
+      capture_output=True,
+      env=env,
+      text=True,
+  )
+  assert 'PROBE=<unset> CHECKPOINTS=0 WANDB=1' in normal.stdout
+
+  probe = subprocess.run(
+      ['bash', str(wrapper), '--completion-grad-memory-probe'],
+      check=True,
+      capture_output=True,
+      env=env,
+      text=True,
+  )
+  assert 'PROBE=6144,17152 CHECKPOINTS=1 WANDB=0' in probe.stdout
+
+  for arguments in (('--unknown',), ('--completion-grad-memory-probe', 'x')):
+    invalid = subprocess.run(
+        ['bash', str(wrapper), *arguments],
+        check=False,
+        capture_output=True,
+        env=env,
+        text=True,
+    )
+    assert invalid.returncode != 0
+    assert 'PROBE=' not in invalid.stdout
 
 
 def test_post_rollout_barrier_precedes_first_global_collective() -> None:

@@ -47,6 +47,21 @@ def _optional_int(env: Mapping[str, str], name: str) -> int | None:
   return int(value) if value not in (None, '') else None
 
 
+def _optional_int_tuple(
+    env: Mapping[str, str], name: str
+) -> tuple[int, ...]:
+  text = env.get(name)
+  if text is None or not text.strip():
+    return ()
+  try:
+    return tuple(int(value.strip()) for value in text.split(','))
+  except ValueError as error:
+    raise ValueError(
+        f'{name} must be a comma-separated list of integers; '
+        f'received {text!r}.'
+    ) from error
+
+
 def _sequence_length_buckets(
     env: Mapping[str, str],
     *,
@@ -151,6 +166,7 @@ class TrainerConfig:
   max_new_tokens: int
   max_seq_len: int
   train_seq_len_buckets: tuple[int, ...]
+  completion_grad_memory_probe: tuple[int, ...]
   rollout_cache_size: int
   rollout_prompt_len: int
   max_image_size: int
@@ -268,6 +284,9 @@ class TrainerConfig:
             env,
             rollout_prompt_len=rollout_prompt_len,
             max_seq_len=max_seq_len,
+        ),
+        completion_grad_memory_probe=_optional_int_tuple(
+            env, 'QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE'
         ),
         rollout_cache_size=int(
             env.get('QWEN3VL_ROLLOUT_CACHE_SIZE', '1536')
@@ -394,6 +413,42 @@ class TrainerConfig:
           'QWEN3VL_ROLLOUT_PROMPT_LEN, and every intermediate bucket must be '
           'a multiple of 128.'
       )
+    if self.completion_grad_memory_probe:
+      if (
+          tuple(sorted(set(self.completion_grad_memory_probe)))
+          != self.completion_grad_memory_probe
+      ):
+        raise ValueError(
+            'QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE must contain strictly '
+            'increasing, unique lengths.'
+        )
+      missing_probe_buckets = tuple(
+          value
+          for value in self.completion_grad_memory_probe
+          if value not in self.train_seq_len_buckets
+      )
+      if missing_probe_buckets:
+        raise ValueError(
+            'Every QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE length must be in '
+            'QWEN3VL_TRAIN_SEQ_LEN_BUCKETS; missing '
+            f'{missing_probe_buckets}.'
+        )
+      non_completion_probe_buckets = tuple(
+          value
+          for value in self.completion_grad_memory_probe
+          if value <= self.rollout_prompt_len
+      )
+      if non_completion_probe_buckets:
+        raise ValueError(
+            'Every QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE length must exceed '
+            f'QWEN3VL_ROLLOUT_PROMPT_LEN={self.rollout_prompt_len}; invalid '
+            f'{non_completion_probe_buckets}.'
+        )
+      if self.rollout_engine != 'vanilla' or self.kl_coeff != 0:
+        raise ValueError(
+            'QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE requires vanilla rollout '
+            'and QWEN3VL_KL_COEFF=0.'
+        )
     if self.clip_eps_low < 0 or self.clip_eps_high < 0:
       raise ValueError('GRPO clip epsilon values must be non-negative.')
     if self.kl_coeff < 0:

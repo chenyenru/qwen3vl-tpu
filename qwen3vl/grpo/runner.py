@@ -64,6 +64,7 @@ NUM_ITERATIONS = CONFIG.num_iterations
 MAX_NEW_TOKENS = CONFIG.max_new_tokens
 MAX_SEQ_LEN = CONFIG.max_seq_len
 TRAIN_SEQ_LEN_BUCKETS = CONFIG.train_seq_len_buckets
+COMPLETION_GRAD_MEMORY_PROBE = CONFIG.completion_grad_memory_probe
 ROLLOUT_PROMPT_LEN = CONFIG.rollout_prompt_len
 GRAD_CLIP = CONFIG.grad_clip
 CLIP_EPS_LOW = CONFIG.clip_eps_low
@@ -140,6 +141,269 @@ def _global_actor_loss_inputs(
           mesh, advantages, batch_axis=0, dtype=np.float32
       ),
   }
+
+
+def _run_completion_grad_memory_probe(
+    *,
+    model: Any,
+    optimizer: nnx.Optimizer,
+    rollout: Any,
+    rollout_model: Any,
+    rollout_config: Any,
+    processor: Any,
+    mesh: jax.sharding.Mesh,
+    example: dict[str, Any],
+    model_config: model_lib.ModelConfig,
+) -> None:
+  """Faithfully reproduce the production long-sequence backward HBM boundary.
+
+  This diagnostic keeps the actor, AdamW state, vanilla rollout copy, rollout
+  executables, old-logprob executables, and smaller gradient executables
+  resident before trying the requested long buckets. It never clears JAX
+  caches. One warm optimizer call loads the production apply executable; the
+  process exits after the diagnostic and saves no model or optimizer state.
+  """
+  if ROLLOUT_ENGINE != 'vanilla' or rollout_model is None:
+    raise ValueError(
+        'QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE currently requires the '
+        'vanilla rollout engine and its resident rollout-model copy.'
+    )
+  if KL_COEFF != 0:
+    raise ValueError(
+        'QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE requires QWEN3VL_KL_COEFF=0.'
+    )
+  if model.config.remat_config != model_lib.RematConfig.BLOCK:
+    raise RuntimeError(
+        'Completion-gradient memory probe requires actor BLOCK remat.'
+    )
+  if rollout_model.config.remat_config != model_lib.RematConfig.NONE:
+    raise RuntimeError(
+        'Completion-gradient memory probe requires rollout remat NONE.'
+    )
+
+  question = str(example['question'])
+  image = example['image']
+  prompt_text = data_lib.apply_chat_template(
+      processor, question, SYSTEM_PROMPT
+  )
+  rollout_config.seed = 1
+  logger.info(
+      '[grad-memory-probe] loading production vanilla rollout executables '
+      'proc=%d/%d',
+      jax.process_index(),
+      jax.process_count(),
+  )
+  rollout_out = runtime_lib.generate_in_chunks(
+      rollout,
+      [prompt_text],
+      [image],
+      rollout_config,
+      num_splits=1,
+      step=0,
+  )
+  runtime_lib.block_until_ready({
+      'tokens': rollout_out.tokens,
+      'prompt_tokens': rollout_out.left_padded_prompt_tokens,
+  })
+  runtime_lib.post_rollout_barrier(CONFIG, 0)
+  prompt_tokens = np.asarray(rollout_out.left_padded_prompt_tokens)
+  if prompt_tokens.shape != (1, ROLLOUT_PROMPT_LEN):
+    raise RuntimeError(
+        'Completion-gradient memory probe expected one rollout prompt with '
+        f'shape (1, {ROLLOUT_PROMPT_LEN}); got {prompt_tokens.shape}.'
+    )
+
+  stop_ids = set(runtime_lib.qwen_stop_token_ids(processor))
+  candidates = processor.tokenizer.encode('0', add_special_tokens=False)
+  completion_token_id = next(
+      (int(token_id) for token_id in candidates if token_id not in stop_ids),
+      None,
+  )
+  if completion_token_id is None:
+    raise RuntimeError(
+        'Could not find a non-stop tokenizer ID for the memory probe.'
+    )
+
+  probe_buckets = COMPLETION_GRAD_MEMORY_PROBE
+  first_probe = probe_buckets[0]
+  warm_buckets = tuple(
+      bucket for bucket in TRAIN_SEQ_LEN_BUCKETS if bucket < first_probe
+  )
+  logger.info(
+      '[grad-memory-probe] warm_buckets=%s probe_buckets=%s '
+      'actor_remat=%s rollout_remat=%s',
+      warm_buckets,
+      probe_buckets,
+      model.config.remat_config.name,
+      rollout_model.config.remat_config.name,
+  )
+  runtime_lib.block_until_ready(nnx.state(optimizer))
+  show_hbm_usage()
+
+  def build_trajectory(bucket: int):
+    completion_length = bucket - ROLLOUT_PROMPT_LEN
+    if completion_length < 1:
+      raise ValueError(
+          f'Memory-probe bucket {bucket} must exceed prompt length '
+          f'{ROLLOUT_PROMPT_LEN}.'
+      )
+    completion = np.full(
+        (completion_length,), completion_token_id, dtype=np.int32
+    )
+    return data_lib.build_exact_trajectory(
+        processor,
+        [prompt_text],
+        [image],
+        prompt_tokens,
+        [completion],
+        vcfg=model_config.vision_config,
+        max_seq_len=bucket,
+    )
+
+  def prepare_old_logps(buckets: tuple[int, ...]):
+    prepared = []
+    with mesh:
+      for bucket in buckets:
+        encoded = build_trajectory(bucket)
+        model_inputs = _global_actor_model_inputs(mesh, encoded)
+        old_logps = training.logps_step(model, **model_inputs)
+        runtime_lib.block_until_ready(old_logps)
+        expected_input_shape = (jax.process_count(), bucket)
+        expected_logps_shape = (jax.process_count(), bucket - 1)
+        if model_inputs['input_tokens'].shape != expected_input_shape:
+          raise RuntimeError(
+              'Completion-gradient memory probe built the wrong global '
+              f'input shape at bucket={bucket}: '
+              f'{model_inputs["input_tokens"].shape} versus '
+              f'{expected_input_shape}.'
+          )
+        if old_logps.shape != expected_logps_shape:
+          raise RuntimeError(
+              'Completion-gradient memory probe built the wrong global '
+              f'old-logprob shape at bucket={bucket}: '
+              f'{old_logps.shape} versus {expected_logps_shape}.'
+          )
+        prepared.append((bucket, encoded, old_logps))
+        logger.info(
+            '[grad-memory-probe] old_logps ready bucket=%d shape=%s '
+            'proc=%d/%d',
+            bucket,
+            old_logps.shape,
+            jax.process_index(),
+            jax.process_count(),
+        )
+    return prepared
+
+  def run_gradients(prepared, accumulated_grads):
+    with mesh:
+      for bucket, encoded, old_logps in prepared:
+        common_kwargs = {
+            **_global_actor_model_inputs(mesh, encoded),
+            **_global_actor_loss_inputs(
+                mesh, encoded, np.ones((1,), dtype=np.float32)
+            ),
+        }
+        started = time.perf_counter()
+        loss, _, grads = training.completion_grad_step(
+            model,
+            **common_kwargs,
+            old_per_token_logps=old_logps,
+            ref_per_token_logps=None,
+            clip_eps_low=CLIP_EPS_LOW,
+            clip_eps_high=CLIP_EPS_HIGH,
+            kl_coeff=KL_COEFF,
+            loss_agg_mode=LOSS_AGG_MODE,
+            log_metrics=True,
+        )
+        accumulated_grads = (
+            grads
+            if accumulated_grads is None
+            else jax.tree.map(
+                lambda accumulated, current: accumulated + current,
+                accumulated_grads,
+                grads,
+            )
+        )
+        grad_norm = training.gradient_norm(accumulated_grads)
+        runtime_lib.block_until_ready({
+            'loss': loss,
+            'grads': grads,
+            'accumulated_grads': accumulated_grads,
+            'grad_norm': grad_norm,
+        })
+        loss_host = float(loss)
+        grad_norm_host = float(grad_norm)
+        if not np.isfinite(loss_host) or not np.isfinite(grad_norm_host):
+          raise RuntimeError(
+              'Non-finite completion-gradient memory probe result at '
+              f'bucket={bucket}: loss={loss_host}, '
+              f'grad_norm={grad_norm_host}.'
+          )
+        logger.info(
+            '[grad-memory-probe] PASS bucket=%d loss=%.6g grad_norm=%.6g '
+            'elapsed_sec=%.2f proc=%d/%d',
+            bucket,
+            loss_host,
+            grad_norm_host,
+            time.perf_counter() - started,
+            jax.process_index(),
+            jax.process_count(),
+        )
+        del grads
+    return accumulated_grads
+
+  accumulated_grads = None
+  if warm_buckets:
+    warm_prepared = prepare_old_logps(warm_buckets)
+    accumulated_grads = run_gradients(warm_prepared, accumulated_grads)
+    with mesh:
+      apply_grad_norm = training.apply_completion_grads(
+          model, optimizer, accumulated_grads
+      )
+    runtime_lib.block_until_ready(apply_grad_norm)
+    logger.info(
+        '[grad-memory-probe] optimizer apply executable warmed '
+        'grad_norm=%.6g proc=%d/%d',
+        float(apply_grad_norm),
+        jax.process_index(),
+        jax.process_count(),
+    )
+    del warm_prepared
+    del accumulated_grads
+    accumulated_grads = None
+
+    # Match the production outer-step boundary: after AdamW, the updated
+    # global actor is copied into the host-local vanilla rollout mesh before
+    # the next rollout and its training work. This also warms the real
+    # actor-to-rollout reshard/copy path without retaining a second rollout.
+    actor_params = nnx.state(model, nnx.Param)
+    runtime_lib.block_until_ready(actor_params)
+    rollout.sync_from_actor(actor_params)
+    runtime_lib.block_until_ready(nnx.state(rollout_model, nnx.Param))
+    logger.info(
+        '[grad-memory-probe] actor-to-rollout synchronization warmed '
+        'proc=%d/%d',
+        jax.process_index(),
+        jax.process_count(),
+    )
+
+  runtime_lib.host_barrier(CONFIG, 'grad_memory_probe_before_targets')
+  # Recreate the step-2 live state: behavior log-probabilities for every
+  # observed shape remain referenced while small-bucket gradients accumulate
+  # ahead of the first 6,144-token target.
+  step_two_buckets = (*warm_buckets, *probe_buckets)
+  step_two_prepared = prepare_old_logps(step_two_buckets)
+  accumulated_grads = run_gradients(
+      step_two_prepared, accumulated_grads
+  )
+  runtime_lib.block_until_ready(accumulated_grads)
+  runtime_lib.host_barrier(CONFIG, 'grad_memory_probe_complete')
+  logger.info(
+      'GRPO completion-grad memory probe complete buckets=%s proc=%d/%d',
+      probe_buckets,
+      jax.process_index(),
+      jax.process_count(),
+  )
 
 
 def main():
@@ -366,6 +630,19 @@ def main():
 
   # --- Dataset ---
   data_iter = iter(data_lib.create_dataset(CONFIG))
+  if COMPLETION_GRAD_MEMORY_PROBE:
+    _run_completion_grad_memory_probe(
+        model=model,
+        optimizer=optimizer,
+        rollout=rollout,
+        rollout_model=rollout_model,
+        rollout_config=rollout_config,
+        processor=processor,
+        mesh=mesh,
+        example=next(data_iter),
+        model_config=config,
+    )
+    return
   fixed_batch: list[dict[str, Any]] | None = None
   if OVERFIT:
     fixed_batch = [next(data_iter) for _ in range(NUM_PROMPTS)]
