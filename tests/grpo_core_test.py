@@ -16,6 +16,7 @@ from qwen3vl.grpo import data as data_lib
 from qwen3vl.grpo import runtime as runtime_lib
 from qwen3vl.grpo import tracking
 from qwen3vl.grpo import training
+from qwen3vl import utils as utils_lib
 from tunix.rl import common as tunix_common
 from tunix.rl.grpo import grpo_learner
 
@@ -399,8 +400,12 @@ def test_exact_trajectory_uses_raw_completion_tokens(monkeypatch) -> None:
       [[0, 0, 2, 3], [0, 4, 5, 6]],
       [[0, 0, 1, 2], [0, 1, 2, 3]],
   ], dtype=np.int32)
+  captured_images = None
+  input_images = [object(), object()]
 
   def fake_encode_batch(*args, **kwargs):
+    nonlocal captured_images
+    captured_images = args[2]
     del args, kwargs
     from qwen3vl.utils import EncodedBatch
     return EncodedBatch(
@@ -417,7 +422,7 @@ def test_exact_trajectory_uses_raw_completion_tokens(monkeypatch) -> None:
   encoded = data_lib.build_exact_trajectory(
       _FakeProcessor(),
       ['prompt-a', 'prompt-b'],
-      [object(), object()],
+      input_images,
       prompt_tokens,
       completions,
       vcfg=object(),
@@ -430,6 +435,42 @@ def test_exact_trajectory_uses_raw_completion_tokens(monkeypatch) -> None:
   np.testing.assert_array_equal(encoded.completion_mask[1], [0, 0, 0, 0, 1, 1, 1, 0])
   np.testing.assert_array_equal(encoded.positions[:, 0, 4:6], [[6, 7], [6, 7], [6, 7]])
   np.testing.assert_array_equal(encoded.positions[:, 1, 4:7], [[11, 12, 13]] * 3)
+  assert captured_images == [[input_images[0]], [input_images[1]]]
+
+
+def test_normalize_image_rows_supports_text_and_multi_image_batches() -> None:
+  image_a = object()
+  image_b = object()
+
+  assert utils_lib.normalize_image_rows(None, 2) == [[], []]
+  assert utils_lib.normalize_image_rows([None], 1) == [[]]
+  assert utils_lib.normalize_image_rows(
+      [[], [image_a, image_b]], 2
+  ) == [[], [image_a, image_b]]
+
+
+def test_encode_batch_rejects_ragged_processor_output() -> None:
+  class RaggedProcessor:
+
+    tokenizer = dataclasses.replace(_FakeTokenizer())
+    tokenizer.padding_side = 'right'
+
+    def __call__(self, **kwargs):
+      del kwargs
+      return {
+          'input_ids': [[1, 2], [3, 4, 5]],
+          'attention_mask': [[1, 1], [1, 1, 1]],
+      }
+
+  with pytest.raises(ValueError, match='ragged token rows'):
+    utils_lib.encode_batch(
+        RaggedProcessor(),
+        ['a', 'b'],
+        [[], []],
+        vcfg=object(),
+        max_length=2,
+        truncation=False,
+    )
 
 
 def test_exact_trajectory_rejects_prompt_token_drift(monkeypatch) -> None:

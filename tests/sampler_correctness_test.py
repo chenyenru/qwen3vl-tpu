@@ -1,10 +1,14 @@
 """Regression tests for structural decode bookkeeping."""
 
+import types
+
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from qwen3vl import sampler
+from qwen3vl.utils import EncodedBatch
 
 
 def test_trim_preserves_generated_pad_id_before_stop() -> None:
@@ -40,6 +44,82 @@ def test_first_token_stop_check_uses_complete_stop_set() -> None:
   )
 
   np.testing.assert_array_equal(actual, [True, True, False])
+
+
+def test_top_k_without_top_p_enables_sampling() -> None:
+  mode, top_p, top_k = sampler._resolve_sampling_mode(
+      temperature=0.9, top_p=None, top_k=50
+  )
+
+  assert mode == 'top_p'
+  assert top_p == 1.0
+  assert top_k == 50
+
+
+def test_zero_temperature_forces_greedy_sampling() -> None:
+  mode, top_p, top_k = sampler._resolve_sampling_mode(
+      temperature=0.0, top_p=0.95, top_k=50
+  )
+
+  assert (mode, top_p, top_k) == ('greedy', 1.0, None)
+
+
+def test_sampler_public_call_returns_texts() -> None:
+  instance = object.__new__(sampler.Qwen3VLSampler)
+  instance._tokenizer = types.SimpleNamespace(
+      pad_token_id=0, eos_token_id=2
+  )
+  instance.generate_with_tokens = types.MethodType(
+      lambda self, **kwargs: {
+          'texts': ['answer'],
+          'prompt_tokens': np.asarray([[0, 10]], dtype=np.int32),
+          'completion_tokens': [np.asarray([11], dtype=np.int32)],
+      },
+      instance,
+  )
+
+  assert instance(['prompt']) == ['answer']
+
+
+def test_generate_rejects_zero_new_tokens_before_prefill() -> None:
+  instance = object.__new__(sampler.Qwen3VLSampler)
+
+  with pytest.raises(ValueError, match='at least 1'):
+    instance.generate_with_tokens(['prompt'], max_new_tokens=0)
+
+
+def test_forced_prompt_length_rejects_processor_overflow(
+    monkeypatch,
+) -> None:
+  instance = object.__new__(sampler.Qwen3VLSampler)
+  instance._config = types.SimpleNamespace(vision_config=object())
+  instance._processor = object()
+  instance._tokenizer = types.SimpleNamespace(eos_token_id=2)
+  instance._cache_size = 32
+  encoded = EncodedBatch(
+      input_tokens=np.asarray([[1, 2, 3, 4, 5]], dtype=np.int32),
+      input_mask=np.ones((1, 5), dtype=bool),
+      completion_mask=np.zeros((1, 5), dtype=bool),
+      positions=np.zeros((3, 1, 5), dtype=np.int32),
+      pixel_values=None,
+      vision_grid=None,
+  )
+  call_kwargs = {}
+
+  def fake_encode_batch(*args, **kwargs):
+    del args
+    call_kwargs.update(kwargs)
+    return encoded
+
+  monkeypatch.setattr(sampler, 'encode_batch', fake_encode_batch)
+  with pytest.raises(ValueError, match='exceeds forced_prompt_length'):
+    instance.generate_with_tokens(
+        ['prompt'],
+        max_new_tokens=1,
+        forced_prompt_length=4,
+    )
+
+  assert call_kwargs['pad_to_multiple_of'] is None
 
 
 def test_stable_nucleus_membership_matches_top_k_tie_order() -> None:

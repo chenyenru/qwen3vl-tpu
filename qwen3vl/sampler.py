@@ -58,6 +58,7 @@ from qwen3vl import model as model_lib
 from qwen3vl import params as params_lib
 from qwen3vl.utils import encode_batch
 from qwen3vl.utils import load_processor
+from qwen3vl.utils import normalize_image_rows
 from qwen3vl.vision import pad_vision_inputs
 from qwen3vl.vision import VisionGridData
 
@@ -346,6 +347,26 @@ def _stop_token_mask(
 ) -> jax.Array:
   """Return the per-row stop state for the complete configured stop set."""
   return jnp.isin(token_ids, eos_ids)
+
+
+def _resolve_sampling_mode(
+    *,
+    temperature: float,
+    top_p: float | None,
+    top_k: int | None,
+) -> tuple[str, float, int | None]:
+  """Normalize common decoding controls and select greedy or sampling mode."""
+  if temperature < 0:
+    raise ValueError(f'temperature must be non-negative; got {temperature}.')
+  if top_p is not None and not 0.0 <= top_p <= 1.0:
+    raise ValueError(f'top_p must be in [0, 1]; got {top_p}.')
+  if top_k is not None and top_k <= 0:
+    top_k = None
+  if temperature == 0.0:
+    return 'greedy', 1.0, None
+  if top_p is None and top_k is None:
+    return 'greedy', 1.0, None
+  return 'top_p', top_p if top_p is not None else 1.0, top_k
 
 
 # ---------------------------------------------------------------------------
@@ -996,8 +1017,23 @@ class Qwen3VLSampler:
     )
     if isinstance(prompts, str):
       prompts = [prompts]
+    if not prompts:
+      raise ValueError('prompts must contain at least one input.')
+    if max_new_tokens < 1:
+      raise ValueError(
+          f'max_new_tokens must be at least 1; got {max_new_tokens}.'
+      )
+    if forced_prompt_length is not None and forced_prompt_length < 1:
+      raise ValueError(
+          'forced_prompt_length must be at least 1; got '
+          f'{forced_prompt_length}.'
+      )
 
-    sampling_mode = 'top_p' if top_p is not None else 'greedy'
+    sampling_mode, effective_top_p, top_k = _resolve_sampling_mode(
+        temperature=temperature,
+        top_p=top_p,
+        top_k=top_k,
+    )
     forbidden_token_ids = tuple(forbidden_tokens) if forbidden_tokens else None
     if row_seeds is None:
       rng = jax.random.PRNGKey(seed)
@@ -1013,11 +1049,7 @@ class Qwen3VLSampler:
     eos_id = self._tokenizer.eos_token_id
     eos_ids = jnp.array(eos_tokens if eos_tokens else [eos_id])
 
-    image_lists = (
-        [[img] for img in images]
-        if images is not None
-        else [[] for _ in prompts]
-    )
+    image_lists = normalize_image_rows(images, len(prompts))
     _log_rollout_stage(
         'preprocess_start',
         generate_start,
@@ -1027,16 +1059,20 @@ class Qwen3VLSampler:
     encode_kwargs = dict(
         vcfg=self._config.vision_config,
         truncation=False,
-        pad_to_multiple_of=128,
         padding_side='left',
     )
     if forced_prompt_length is not None:
+      # ``padding='max_length'`` plus ``pad_to_multiple_of=128`` rounds a
+      # non-multiple forced length upward. That violates the public contract
+      # and causes the rollout adapter to report one width while returning
+      # another, so an explicitly forced length always wins exactly.
       batch = encode_batch(
           self._processor,
           list(prompts),
           image_lists,
           max_length=forced_prompt_length,
           padding='max_length',
+          pad_to_multiple_of=None,
           **encode_kwargs,
       )
     else:
@@ -1045,7 +1081,22 @@ class Qwen3VLSampler:
           list(prompts),
           image_lists,
           max_length=self._cache_size,
+          pad_to_multiple_of=128,
           **encode_kwargs,
+      )
+    if (
+        forced_prompt_length is not None
+        and batch.input_tokens.shape[1] != forced_prompt_length
+    ):
+      non_padding_lengths = np.asarray(batch.input_mask, dtype=bool).sum(
+          axis=1
+      ).tolist()
+      raise ValueError(
+          'Encoded prompt exceeds forced_prompt_length: processor returned '
+          f'width {batch.input_tokens.shape[1]} for configured width '
+          f'{forced_prompt_length}; non-padding row lengths are '
+          f'{non_padding_lengths}. Increase max_prompt_length instead of '
+          'silently dropping prompt tokens.'
       )
     _log_rollout_stage(
         'preprocess_done',
@@ -1119,7 +1170,7 @@ class Qwen3VLSampler:
         pixel_values=pixel_values_in,
         sampling_mode=sampling_mode,
         temperature=temperature,
-        top_p=top_p if top_p is not None else 1.0,
+        top_p=effective_top_p,
         top_k=top_k,
         eos_ids=eos_ids,
         forbidden_token_ids=forbidden_token_ids,
@@ -1218,7 +1269,7 @@ class Qwen3VLSampler:
       self,
       prompts: str | Sequence[str],
       max_new_tokens: int = 100,
-      images=None,  # PIL Image, list of Images, or None
+      images=None,
       temperature: float = 1.0,
       top_p: Optional[float] = None,
       top_k: Optional[int] = None,
@@ -1227,107 +1278,37 @@ class Qwen3VLSampler:
       seed: int = 0,
       echo: bool = False,
   ) -> list[str]:
-    """Generate completions.
-
-    Args:
-      prompts: A single prompt string or a list of prompt strings.
-      max_new_tokens: Maximum number of tokens to generate per prompt.
-      images: Optional PIL Image(s) for vision-language prompts.
-      temperature: Sampling temperature (used when top_p is set).
-      top_p: Nucleus sampling threshold.  If None, greedy decoding is used.
-      top_k: Limits the top-k candidates for top-p sampling.
-      eos_tokens: Token IDs that signal end-of-sequence.  Defaults to the
-        tokenizer's ``eos_token_id``.
-      forbidden_tokens: Token IDs that may never be sampled.
-      seed: Integer seed for reproducible top-p sampling.
-      echo: If True, include the prompt tokens in the returned strings.
-
-    Returns:
-      A list of generated strings, one per prompt.
-    """
-    if isinstance(prompts, str):
-      prompts = [prompts]
-
-    sampling_mode = 'top_p' if top_p is not None else 'greedy'
-    forbidden_token_ids = tuple(forbidden_tokens) if forbidden_tokens else None
-    rng = jax.random.PRNGKey(seed)
-
-    eos_id = self._tokenizer.eos_token_id
-    eos_ids = jnp.array(eos_tokens if eos_tokens else [eos_id])
-
-    # --- Prepare inputs ---
-    image_lists = (
-        [[img] for img in images]
-        if images is not None
-        else [[] for _ in prompts]
-    )
-    batch = encode_batch(
-        self._processor,
-        list(prompts),
-        image_lists,
-        vcfg=self._config.vision_config,
-        max_length=self._cache_size,
-        truncation=False,
-        pad_to_multiple_of=128,
-        padding_side='left',
-    )
-
-    seq_len = batch.input_tokens.shape[1]
-    total_sampling_steps = seq_len + max_new_tokens
-    if total_sampling_steps > self._cache_size:
-      raise ValueError(
-          f'seq_len ({seq_len}) + max_new_tokens ({max_new_tokens}) = '
-          f'{total_sampling_steps} exceeds cache_size {self._cache_size}.'
-      )
-
-    # --- Prefill ---
-    state = self._prefill(
-        input_ids=batch.input_tokens,
-        attention_mask=batch.input_mask,
-        positions_3d=jnp.array(batch.positions),
-        total_sampling_steps=total_sampling_steps,
-        vision_grid=batch.vision_grid,
-        pixel_values=batch.pixel_values,
-        sampling_mode=sampling_mode,
+    """Generate decoded strings through the token-preserving implementation."""
+    result = self.generate_with_tokens(
+        prompts=prompts,
+        max_new_tokens=max_new_tokens,
+        images=images,
         temperature=temperature,
-        top_p=top_p if top_p is not None else 1.0,
+        top_p=top_p,
         top_k=top_k,
-        forbidden_token_ids=forbidden_token_ids,
-        seed=rng,
-        include_logits=False,
+        eos_tokens=eos_tokens,
+        forbidden_tokens=forbidden_tokens,
+        seed=seed,
     )
+    if not echo:
+      return result['texts']
 
-    # --- Decode ---
-    state = self._compiled_decode_fn(
-        self._flattened_model_state, state, eos_ids
-    )
-
-    # --- Decode tokens to strings ---
     pad_id = (
         self._tokenizer.pad_token_id
         if self._tokenizer.pad_token_id is not None
-        else eos_id
+        else self._tokenizer.eos_token_id
     )
     outputs = []
-    for i, token_buffer in enumerate(np.array(state.token_buffer)):
-      start = 0 if echo else seq_len
-      gen_tokens = token_buffer[seq_len:]
-      end = seq_len
-      for j, tok in enumerate(gen_tokens):
-        if tok in np.array(eos_ids).tolist():
-          end = seq_len + j
-          break
-      else:
-        end = seq_len + len(gen_tokens)
-
-      out_tokens = token_buffer[start:end]
-      out_tokens = out_tokens[out_tokens != pad_id]
+    for prompt_tokens, completion_tokens in zip(
+        result['prompt_tokens'], result['completion_tokens']
+    ):
+      prompt_tokens = np.asarray(prompt_tokens)
+      prompt_tokens = prompt_tokens[prompt_tokens != pad_id]
+      echoed = np.concatenate((prompt_tokens, completion_tokens))
       outputs.append(
-          self._tokenizer.decode(out_tokens.tolist(), skip_special_tokens=True)
+          self._tokenizer.decode(echoed.tolist(), skip_special_tokens=True)
       )
-
     return outputs
-
 
 # ---------------------------------------------------------------------------
 # Convenience loader

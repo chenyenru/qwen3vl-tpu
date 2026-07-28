@@ -1,10 +1,14 @@
 """Tests for Qwen rollout stop-token construction."""
 
+import json
 from types import SimpleNamespace
 
+from PIL import Image
 import pytest
+from tunix.rl.rollout import base_rollout
 
 from qwen3vl.grpo import runtime
+from qwen3vl import replay_rollout_chunk
 
 
 def test_qwen_stop_tokens_include_endoftext_and_im_end() -> None:
@@ -67,3 +71,47 @@ def test_safe_compilation_cache_combinations_are_accepted(
       process_count=process_count,
       compilation_cache_enabled=compilation_cache_enabled,
   )
+
+
+def test_rollout_dump_round_trips_text_and_multi_image_rows(
+    tmp_path, monkeypatch
+) -> None:
+  monkeypatch.setenv('QWEN3VL_DUMP_ROLLOUT_INPUTS', str(tmp_path))
+  monkeypatch.setattr(runtime.jax, 'process_index', lambda: 3)
+  rollout = SimpleNamespace(effective_seed=lambda seed: seed + 100)
+  rollout_config = base_rollout.RolloutConfig(
+      max_tokens_to_generate=8,
+      max_prompt_length=16,
+      temperature=0.9,
+      top_p=0.95,
+      seed=7,
+  )
+  images = [
+      [],
+      [
+          Image.new('RGB', (2, 2), color='red'),
+          Image.new('RGB', (2, 2), color='blue'),
+      ],
+  ]
+
+  dump_path = runtime._dump_rollout_inputs(
+      rollout=rollout,
+      prompts=['text only', 'two images'],
+      images=images,
+      rollout_config=rollout_config,
+      step=4,
+      chunk_index=1,
+      num_splits=3,
+  )
+
+  assert dump_path is not None
+  payload = json.loads(dump_path.read_text())
+  assert payload['schema_version'] == 1
+  assert payload['seed_scope'] == 'effective_process_chunk'
+  assert payload['seed'] == 107
+  assert payload['outer_chunk'] == '2/3'
+  assert payload['image_files'][0] == []
+  assert len(payload['image_files'][1]) == 2
+  loaded_payload, loaded_images = replay_rollout_chunk._load_dump(dump_path)
+  assert loaded_payload == payload
+  assert [len(row) for row in loaded_images] == [0, 2]

@@ -37,19 +37,51 @@ logger = logging.getLogger(__name__)
 def _load_dump(path: Path):
   with path.open(encoding='utf-8') as f:
     payload = json.load(f)
-  images = [
-      Image.open(path.parent / filename).convert('RGB')
-      for filename in payload['image_files']
+  prompts = payload['prompts']
+  raw_image_files = payload.get('image_files', [])
+  if raw_image_files and all(
+      isinstance(filename, str) for filename in raw_image_files
+  ):
+    # Legacy one-image-per-prompt dumps used a flat list. A single prompt may
+    # also own every image in a flat list.
+    if len(prompts) == 1:
+      image_file_rows = [raw_image_files]
+    elif len(raw_image_files) == len(prompts):
+      image_file_rows = [[filename] for filename in raw_image_files]
+    else:
+      raise ValueError(
+          'Flat image_files must contain one file per prompt; use nested '
+          'image_files for multi-image rows.'
+      )
+  else:
+    image_file_rows = raw_image_files or [[] for _ in prompts]
+    if len(image_file_rows) != len(prompts):
+      raise ValueError(
+          'Nested image_files must contain exactly one row per prompt; got '
+          f'{len(image_file_rows)} rows for {len(prompts)} prompts.'
+      )
+
+  image_rows = [
+      [
+          Image.open(path.parent / filename).convert('RGB')
+          for filename in filenames
+      ]
+      for filenames in image_file_rows
   ]
-  return payload, images
+  return payload, image_rows
 
 
 @nnx.jit
 def _per_token_logps(model, encoded):
+  pixel_values = (
+      None
+      if encoded.pixel_values is None
+      else jnp.asarray(encoded.pixel_values, dtype=jnp.bfloat16)
+  )
   logits, _ = model(
       jnp.asarray(encoded.input_tokens),
       jnp.asarray(encoded.positions),
-      jnp.asarray(encoded.pixel_values, dtype=jnp.bfloat16),
+      pixel_values,
       encoded.vision_grid,
       cache=None,
       padding_mask=jnp.asarray(encoded.input_mask, dtype=jnp.bool_),
@@ -66,11 +98,12 @@ def main() -> None:
   parser.add_argument('--model-dir', default=os.environ.get('QWEN3VL_MODEL_DIR', 'Qwen/Qwen3-VL-4B-Instruct'))
   parser.add_argument('--model-size', default=os.environ.get('QWEN3VL_MODEL_SIZE', '4b'))
   parser.add_argument('--cache-size', type=int, default=int(os.environ.get('QWEN3VL_ROLLOUT_CACHE_SIZE', '1536')))
-  parser.add_argument('--max-new-tokens', type=int, default=int(os.environ.get('QWEN3VL_MAX_NEW_TOKENS', '128')))
-  parser.add_argument('--max-prompt-length', type=int, default=int(os.environ.get('QWEN3VL_ROLLOUT_PROMPT_LEN', '768')))
+  parser.add_argument('--max-new-tokens', type=int)
+  parser.add_argument('--max-prompt-length', type=int)
   parser.add_argument('--max-seq-len', type=int, default=int(os.environ.get('QWEN3VL_MAX_SEQ_LEN', '1536')))
-  parser.add_argument('--temperature', type=float, default=float(os.environ.get('QWEN3VL_TEMPERATURE', '1.0')))
-  parser.add_argument('--top-p', type=float, default=float(os.environ.get('QWEN3VL_TOP_P', '0.95')))
+  parser.add_argument('--temperature', type=float)
+  parser.add_argument('--top-p', type=float)
+  parser.add_argument('--top-k', type=int)
   parser.add_argument('--rollout-fsdp', action='store_true', default=os.environ.get('QWEN3VL_ROLLOUT_FSDP', '0') == '1')
   parser.add_argument('--distributed', action='store_true', help='Call jax.distributed.initialize() before loading.')
   parser.add_argument(
@@ -84,6 +117,12 @@ def main() -> None:
 
   dump_path = Path(args.dump)
   payload, images = _load_dump(dump_path)
+  schema_version = int(payload.get('schema_version', 0))
+  if schema_version > grpo_runtime._ROLLOUT_DUMP_SCHEMA_VERSION:
+    raise ValueError(
+        f'Unsupported rollout dump schema {schema_version}; this replay tool '
+        f'supports up to {grpo_runtime._ROLLOUT_DUMP_SCHEMA_VERSION}.'
+    )
   prompts = payload['prompts']
   config = getattr(model_lib.ModelConfig, f'qwen3vl_{args.model_size.lower()}')()
   processor = load_processor(args.model_dir)
@@ -105,19 +144,59 @@ def main() -> None:
       processor=processor,
       cache_config_or_size=args.cache_size,
   )
+  rollout.seed_is_process_local = (
+      payload.get('seed_scope') == 'effective_process_chunk'
+  )
 
+  max_new_tokens = (
+      args.max_new_tokens
+      if args.max_new_tokens is not None
+      else int(payload.get(
+          'max_tokens_to_generate',
+          os.environ.get('QWEN3VL_MAX_NEW_TOKENS', '128'),
+      ))
+  )
+  max_prompt_length = (
+      args.max_prompt_length
+      if args.max_prompt_length is not None
+      else int(payload.get(
+          'max_prompt_length',
+          os.environ.get('QWEN3VL_ROLLOUT_PROMPT_LEN', '768'),
+      ))
+  )
+  temperature = (
+      args.temperature
+      if args.temperature is not None
+      else float(payload.get(
+          'temperature',
+          os.environ.get('QWEN3VL_TEMPERATURE', '1.0'),
+      ))
+  )
+  top_p = (
+      args.top_p
+      if args.top_p is not None
+      else payload.get(
+          'top_p',
+          float(os.environ.get('QWEN3VL_TOP_P', '0.95')),
+      )
+  )
+  top_k = (
+      args.top_k if args.top_k is not None else payload.get('top_k')
+  )
   rollout_config = base_rollout.RolloutConfig(
-      max_tokens_to_generate=args.max_new_tokens,
-      temperature=args.temperature,
-      top_p=args.top_p,
-      max_prompt_length=args.max_prompt_length,
+      max_tokens_to_generate=max_new_tokens,
+      temperature=temperature,
+      top_p=top_p,
+      top_k=top_k,
+      max_prompt_length=max_prompt_length,
       seed=payload.get('seed') or 0,
+      eos_tokens=payload.get('eos_tokens'),
   )
 
   for i in range(args.repeat):
     rollout.debug_step = payload.get('step')
     rollout.debug_outer_chunk = payload.get('outer_chunk')
-    rollout_config.seed = int(payload.get('seed') or 0) + i
+    rollout_config.seed = int(payload.get('seed') or 0)
     logger.info(
         'replay start repeat=%d/%d step=%s outer=%s proc=%d seed=%s',
         i + 1,

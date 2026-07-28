@@ -9,6 +9,12 @@ Enable sample dumps for replay:
 export QWEN3VL_DUMP_ROLLOUT_INPUTS=/tmp/qwen3vl_rollout_debug
 ```
 
+Each process writes one JSON payload per outer chunk plus its PNG inputs. The
+payload records the exact process-local, chunk-transformed seed and sampling
+configuration. `image_files` is nested by prompt, so text-only and multi-image
+rows are both replayable. The JSON file is published atomically after all of
+its images have been written.
+
 The launcher starts the grpomon monitor stack by default:
 
 ```bash

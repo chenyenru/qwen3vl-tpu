@@ -16,6 +16,7 @@ from qwen3vl import model as model_lib
 from qwen3vl.grpo.config import TrainerConfig
 from qwen3vl.reward_fn import chartqa as chartqa_reward
 from qwen3vl.utils import EncodedBatch, encode_batch
+from qwen3vl.utils import normalize_image_rows
 
 
 class PrepareChartQA(grain.MapTransform):
@@ -217,7 +218,7 @@ def align_completion_logps(
 def build_exact_trajectory(
     processor: AutoProcessor,
     prompt_texts: Sequence[str],
-    images: Sequence[Any],
+    images: Sequence[Any] | Any | None,
     rollout_prompt_tokens: np.ndarray,
     completion_tokens: Sequence[np.ndarray | Sequence[int]],
     *,
@@ -226,11 +227,12 @@ def build_exact_trajectory(
 ) -> EncodedBatch:
   """Build multimodal teacher-forcing inputs from exact rollout token IDs."""
   batch_size = len(prompt_texts)
-  if len(images) != batch_size or len(completion_tokens) != batch_size:
+  if len(completion_tokens) != batch_size:
     raise ValueError(
-        'prompt_texts, images, and completion_tokens must have equal lengths. '
-        f'Received {batch_size}, {len(images)}, and {len(completion_tokens)}.'
+        'prompt_texts and completion_tokens must have equal lengths. '
+        f'Received {batch_size} and {len(completion_tokens)}.'
     )
+  image_rows = normalize_image_rows(images, batch_size)
   rollout_prompt_tokens = np.asarray(rollout_prompt_tokens, dtype=np.int32)
   if rollout_prompt_tokens.ndim != 2:
     raise ValueError(
@@ -252,7 +254,7 @@ def build_exact_trajectory(
   prompt_batch = encode_batch(
       processor,
       list(prompt_texts),
-      [[image] for image in images],
+      image_rows,
       vcfg=vcfg,
       max_length=prompt_length,
       padding='max_length',

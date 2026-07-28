@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any
+from typing import Any, Sequence
 
 from flax import struct
 import jax.numpy as jnp
@@ -123,6 +123,49 @@ class EncodedBatch:
   vision_grid: VisionGridData | None
 
 
+def normalize_image_rows(
+    images: Sequence[Any] | Any | None,
+    batch_size: int,
+) -> list[list[Any]]:
+  """Normalize optional single- or multi-image inputs to one list per row."""
+  if batch_size < 1:
+    raise ValueError(f'batch_size must be positive; got {batch_size}.')
+  if images is None:
+    return [[] for _ in range(batch_size)]
+
+  # A single prompt accepts either one image, a flat list of images, or one
+  # explicitly nested image row. For a batch, each outer item owns one row and
+  # may itself be a single image or a list of images.
+  if batch_size == 1:
+    if not isinstance(images, (list, tuple)):
+      return [[images]]
+    if len(images) == 1 and images[0] is None:
+      return [[]]
+    if len(images) == 1 and isinstance(images[0], (list, tuple)):
+      return [list(images[0])]
+    return [list(images)]
+
+  if not isinstance(images, (list, tuple)) or len(images) != batch_size:
+    try:
+      image_count = len(images)
+    except TypeError:
+      image_count = 1
+    raise ValueError(
+        f'Number of image rows ({image_count}) must match batch size '
+        f'({batch_size}).'
+    )
+
+  rows = []
+  for image_or_row in images:
+    if image_or_row is None:
+      rows.append([])
+    elif isinstance(image_or_row, (list, tuple)):
+      rows.append(list(image_or_row))
+    else:
+      rows.append([image_or_row])
+  return rows
+
+
 def encode_batch(
     processor: AutoProcessor,
     texts: list[str],
@@ -175,7 +218,17 @@ def encode_batch(
   finally:
     tok.padding_side = _orig_padding_side
 
-  input_ids = np.array(inputs['input_ids'], dtype=np.int32)  # [B, L]
+  raw_input_ids = inputs['input_ids']
+  row_lengths = [len(row) for row in raw_input_ids]
+  if len(set(row_lengths)) > 1:
+    raise ValueError(
+        'Processor returned ragged token rows with lengths '
+        f'{row_lengths}. max_length={max_length} is not an enforced limit '
+        'when truncation=False; increase the configured prompt length or '
+        'enable truncation explicitly.'
+    )
+
+  input_ids = np.array(raw_input_ids, dtype=np.int32)  # [B, L]
   input_mask = np.array(inputs['attention_mask'], dtype=np.int32)  # [B, L]
 
   if flat_images:

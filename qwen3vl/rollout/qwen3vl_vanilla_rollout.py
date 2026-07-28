@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import functools
 import dataclasses
+import hashlib
 import logging
 import operator
 import time
@@ -82,6 +83,7 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
     )
     self._processor = processor
     self._pending_images: Sequence[Any] | None = None
+    self.seed_is_process_local = False
     vision_caps = (
         forced_vision_length, forced_vision_windows, forced_vision_hw
     )
@@ -159,13 +161,7 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
       top_p = None
       top_k = None
 
-    seed = rollout_config.seed
-    if seed is None:
-      seed_int = 0
-    elif isinstance(seed, int):
-      seed_int = seed
-    else:  # jax.Array — fold into a Python int for the sampler's PRNGKey path.
-      seed_int = int(np.array(jax.random.bits(seed, shape=(), dtype=jax.numpy.uint32)))
+    seed_int = self.effective_seed(rollout_config.seed)
 
     logger.info(
         '[rollout] proc=%d stage=sampler_generate_start images=%s '
@@ -189,9 +185,9 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
         seed=seed_int,
         row_seeds=row_seeds,
         return_logprobs=rollout_config.return_logprobs,
-        # Multi-host SPMD requires every process to compile the same
-        # decode graph; passing a forced length pads all prompts to the
-        # same multiple-of-128 boundary regardless of local data shard.
+        # Multi-host SPMD requires every process to compile the same decode
+        # graph; passing a forced length pads every local prompt batch to the
+        # exact same configured width regardless of its local data shard.
         forced_prompt_length=rollout_config.max_prompt_length,
         # Fix every ragged vision dimension cluster-wide. The sampler requires
         # all three caps together before it activates pad_vision_inputs().
@@ -223,7 +219,11 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
           constant_values=pad_value,
       )
     elif target_prompt_len < prompt_tokens.shape[1]:
-      prompt_tokens = prompt_tokens[:, -target_prompt_len:]
+      raise ValueError(
+          'Sampler returned a prompt wider than max_prompt_length: '
+          f'{prompt_tokens.shape[1]} versus {target_prompt_len}. Refusing to '
+          'drop real prompt tokens after generation.'
+      )
 
     logger.info(
         '[rollout] proc=%d stage=generate_done prompt_shape=%s elapsed_sec=%.2f',
@@ -237,8 +237,29 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
         tokens=out['completion_tokens'],
         left_padded_prompt_tokens=prompt_tokens,
         logprobs=out['completion_logprobs'],
-        prompt_seq_len=int(out['prompt_seq_len']),
+        prompt_seq_len=int(prompt_tokens.shape[1]),
         terminated=list(out['completion_terminated']),
+    )
+
+  def effective_seed(self, seed: Any) -> int:
+    """Return the exact process-local integer seed used by the sampler."""
+    if seed is None:
+      seed_int = 0
+    elif isinstance(seed, int):
+      seed_int = seed
+    else:
+      seed_int = int(np.asarray(
+          jax.random.bits(seed, shape=(), dtype=jax.numpy.uint32)
+      ))
+    if self.seed_is_process_local or jax.process_count() == 1:
+      return seed_int
+    digest = hashlib.sha256(
+        f'qwen3vl-rollout:{seed_int}:{jax.process_index()}'.encode('utf-8')
+    ).digest()
+    return int.from_bytes(
+        digest[:4],
+        byteorder='little',
+        signed=False,
     )
 
   def get_per_token_logps(

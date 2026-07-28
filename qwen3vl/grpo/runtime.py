@@ -6,6 +6,7 @@ import dataclasses
 import json
 import logging
 import os
+from pathlib import Path
 import socket
 import subprocess
 import threading
@@ -29,11 +30,13 @@ from qwen3vl.grpo.config import TrainerConfig
 from qwen3vl.rollout import qwen3vl_vanilla_rollout
 from qwen3vl.train_example import _maybe_initialize_jax_distributed
 from qwen3vl.utils import load_processor
+from qwen3vl.utils import normalize_image_rows
 
 
 logger = logging.getLogger(__name__)
 
 _QWEN_STOP_TOKEN_IDS = (151643, 151645)
+_ROLLOUT_DUMP_SCHEMA_VERSION = 1
 
 
 def qwen_stop_token_ids(processor: Any) -> list[int]:
@@ -43,6 +46,78 @@ def qwen_stop_token_ids(processor: Any) -> list[int]:
   return list(dict.fromkeys(
       int(token_id) for token_id in candidates if token_id is not None
   ))
+
+
+def _effective_rollout_seed(rollout: Any, seed: Any) -> Any:
+  resolver = getattr(rollout, 'effective_seed', None)
+  return resolver(seed) if resolver is not None else seed
+
+
+def _dump_rollout_inputs(
+    *,
+    rollout: Any,
+    prompts: list[str],
+    images: list[Any],
+    rollout_config: base_rollout.RolloutConfig,
+    step: int,
+    chunk_index: int,
+    num_splits: int,
+) -> Path | None:
+  """Persist one exact process-local rollout chunk for deterministic replay."""
+  dump_dir_text = os.environ.get('QWEN3VL_DUMP_ROLLOUT_INPUTS')
+  if dump_dir_text in (None, '', '0', 'false', 'False'):
+    return None
+
+  dump_dir = Path(dump_dir_text)
+  dump_dir.mkdir(parents=True, exist_ok=True)
+  process_index = jax.process_index()
+  stem = f'step{step}_proc{process_index}_chunk{chunk_index}'
+  image_rows = normalize_image_rows(images, len(prompts))
+  image_files: list[list[str]] = []
+  for row_index, row_images in enumerate(image_rows):
+    row_files = []
+    for image_index, image in enumerate(row_images):
+      filename = f'{stem}_row{row_index}_image{image_index}.png'
+      image.save(dump_dir / filename, format='PNG')
+      row_files.append(filename)
+    image_files.append(row_files)
+
+  effective_seed = _effective_rollout_seed(rollout, rollout_config.seed)
+  if not isinstance(effective_seed, (int, float, str, bool, type(None))):
+    effective_seed = np.asarray(effective_seed).tolist()
+  payload = {
+      'schema_version': _ROLLOUT_DUMP_SCHEMA_VERSION,
+      'seed_scope': 'effective_process_chunk',
+      'step': step,
+      'process_index': process_index,
+      'chunk_index': chunk_index,
+      'outer_chunk': f'{chunk_index + 1}/{num_splits}',
+      'seed': effective_seed,
+      'prompts': prompts,
+      'image_files': image_files,
+      'max_tokens_to_generate': rollout_config.max_tokens_to_generate,
+      'max_prompt_length': rollout_config.max_prompt_length,
+      'temperature': rollout_config.temperature,
+      'top_p': rollout_config.top_p,
+      'top_k': rollout_config.top_k,
+      'eos_tokens': rollout_config.eos_tokens,
+  }
+  dump_path = dump_dir / f'{stem}.json'
+  temporary_path = dump_dir / f'.{stem}.json.tmp'
+  with temporary_path.open('w', encoding='utf-8') as file:
+    json.dump(payload, file, indent=2, sort_keys=True)
+    file.write('\n')
+  os.replace(temporary_path, dump_path)
+  logger.info(
+      '[step %d] rollout input dump proc=%d chunk=%d/%d path=%s seed=%s',
+      step,
+      process_index,
+      chunk_index + 1,
+      num_splits,
+      dump_path,
+      effective_seed,
+  )
+  return dump_path
 
 
 def validate_compilation_cache_safety(
@@ -544,6 +619,15 @@ def generate_in_chunks(
     )
     setattr(rollout, 'debug_step', step)
     setattr(rollout, 'debug_outer_chunk', '1/1')
+    _dump_rollout_inputs(
+        rollout=rollout,
+        prompts=prompt_texts,
+        images=images,
+        rollout_config=rollout_config,
+        step=step,
+        chunk_index=0,
+        num_splits=1,
+    )
     output = rollout.generate(
         prompts=prompt_texts, rollout_config=rollout_config, images=images
     )
@@ -580,6 +664,15 @@ def generate_in_chunks(
     )
     setattr(rollout, 'debug_step', step)
     setattr(rollout, 'debug_outer_chunk', f'{index + 1}/{num_splits}')
+    _dump_rollout_inputs(
+        rollout=rollout,
+        prompts=prompt_texts[lo:hi],
+        images=images[lo:hi],
+        rollout_config=rollout_config,
+        step=step,
+        chunk_index=index,
+        num_splits=num_splits,
+    )
     output = rollout.generate(
         prompts=prompt_texts[lo:hi],
         rollout_config=rollout_config,

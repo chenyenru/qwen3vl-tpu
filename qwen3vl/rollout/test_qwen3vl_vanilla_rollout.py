@@ -118,6 +118,7 @@ class RolloutTest(unittest.TestCase):
     self.assertEqual(out.text[0], '10 11')
     self.assertEqual(len(out.tokens), 2)
     self.assertEqual(out.terminated, [True, True])
+    self.assertEqual(out.prompt_seq_len, 8)
     np.testing.assert_array_equal(out.tokens[0], [10, 11])
     # Prompt should be left-padded to 8 (pad_value=0 from fake tokenizer).
     self.assertEqual(out.left_padded_prompt_tokens.shape, (2, 8))
@@ -125,18 +126,49 @@ class RolloutTest(unittest.TestCase):
         out.left_padded_prompt_tokens[0], [0, 0, 0, 0, 0, 1, 2, 3]
     )
 
-  def test_generate_truncates_prompts_longer_than_max(self):
+  def test_generate_rejects_prompts_longer_than_max(self):
     r = self._make()
     cfg = base_rollout.RolloutConfig(
         max_tokens_to_generate=4,
         max_prompt_length=3,
         temperature=0.0,
     )
-    out = r.generate(prompts=['p1'], rollout_config=cfg)
-    self.assertEqual(out.left_padded_prompt_tokens.shape, (1, 3))
-    np.testing.assert_array_equal(
-        out.left_padded_prompt_tokens[0], [1, 2, 3]
+    with self.assertRaisesRegex(ValueError, 'Refusing to drop'):
+      r.generate(prompts=['p1'], rollout_config=cfg)
+
+  def test_multi_host_seed_is_process_local(self):
+    r = self._make()
+    cfg = base_rollout.RolloutConfig(
+        max_tokens_to_generate=4,
+        max_prompt_length=8,
+        temperature=1.0,
+        top_p=0.95,
+        seed=7,
     )
+    with (
+        mock.patch.object(rollout_lib.jax, 'process_count', return_value=2),
+        mock.patch.object(rollout_lib.jax, 'process_index', return_value=0),
+    ):
+      r.generate(prompts=['p1'], rollout_config=cfg)
+      process_zero_seed = r._sampler.last_kwargs['seed']
+    with (
+        mock.patch.object(rollout_lib.jax, 'process_count', return_value=2),
+        mock.patch.object(rollout_lib.jax, 'process_index', return_value=1),
+    ):
+      r.generate(prompts=['p1'], rollout_config=cfg)
+      process_one_seed = r._sampler.last_kwargs['seed']
+
+    self.assertNotEqual(process_zero_seed, process_one_seed)
+
+  def test_replay_can_mark_seed_as_already_process_local(self):
+    r = self._make()
+    r.seed_is_process_local = True
+
+    with (
+        mock.patch.object(rollout_lib.jax, 'process_count', return_value=16),
+        mock.patch.object(rollout_lib.jax, 'process_index', return_value=9),
+    ):
+      self.assertEqual(r.effective_seed(1234), 1234)
 
   def test_pending_images_forwarded_to_sampler(self):
     r = self._make()
