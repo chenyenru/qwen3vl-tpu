@@ -25,6 +25,7 @@
 #   QWEN3VL_MESH_SHAPE=<NUM_WORKERS,CHIPS_PER_HOST>
 #   QWEN3VL_VLLM_HBM=0.3              QWEN3VL_VLLM_MAX_BATCHED_TOKENS=16384
 #   QWEN3VL_VLLM_GLOBAL_MESH=1         (vLLM: span all hosts; required for multi-host GRPO)
+#   JAX_ENABLE_COMPILATION_CACHE=true  (set false for non-zero-base local meshes)
 #   RUN_NAME=qwen3vl_<size>_chartqa_grpo
 #   QWEN3VL_RESUME_FROM=<ckpt mgr dir>  QWEN3VL_RESUME_FROM_STEP=<int>
 # ============================================================================
@@ -67,6 +68,7 @@ QWEN3VL_DISABLE_CHECKPOINTS="${QWEN3VL_DISABLE_CHECKPOINTS:-0}"
 QWEN3VL_SSH_BATCH_SIZE="${QWEN3VL_SSH_BATCH_SIZE:-$NUM_WORKERS}"
 RUN_NAME="${RUN_NAME:-qwen3vl_${QWEN3VL_MODEL_SIZE}_chartqa_grpo}"
 QWEN3VL_RUN_ID="${QWEN3VL_RUN_ID:-$RUN_NAME}"
+JAX_ENABLE_COMPILATION_CACHE="${JAX_ENABLE_COMPILATION_CACHE:-true}"
 
 # ChartQA normalizes every sample to one fixed square image. Resolve fixed
 # vision caps for vanilla rollout unless the caller supplied explicit values.
@@ -118,7 +120,7 @@ echo "[grpo] ckpt=$QWEN3VL_CKPT_DIR"
 echo "[grpo] checkpointing_disabled=$QWEN3VL_DISABLE_CHECKPOINTS"
 echo "[grpo] ssh_batch_size=$QWEN3VL_SSH_BATCH_SIZE"
 echo "[grpo] wandb=${QWEN3VL_WANDB:-0} entropy_every_n_rollouts=${QWEN3VL_WANDB_ENTROPY_EVERY_N_ROLLOUTS:-10}"
-echo "[grpo] jax_cache=$JAX_COMPILATION_CACHE_DIR  local_log=$LOCAL_LOG_DIR/launcher.log"
+echo "[grpo] jax_cache_enabled=$JAX_ENABLE_COMPILATION_CACHE  jax_cache=$JAX_COMPILATION_CACHE_DIR  local_log=$LOCAL_LOG_DIR/launcher.log"
 
 # Keep the TPU monitor stack armed for every launcher-driven run. Each worker
 # gets its own device/OOM/process-death guard against its worker-local log and
@@ -304,6 +306,7 @@ REMOTE_CMD="set -uo pipefail; \
   export QWEN3VL_CKPT_MAX_TO_KEEP='${QWEN3VL_CKPT_MAX_TO_KEEP:-3}'; \
   export QWEN3VL_CKPT_DIR='${QWEN3VL_CKPT_DIR}'; \
   export HF_DATASETS_CACHE='${HF_DATASETS_CACHE}'; \
+  export JAX_ENABLE_COMPILATION_CACHE='${JAX_ENABLE_COMPILATION_CACHE}'; \
   export JAX_COMPILATION_CACHE_DIR='${JAX_COMPILATION_CACHE_DIR}'; \
   export QWEN3VL_OVERFIT='${QWEN3VL_OVERFIT:-0}'; \
   export QWEN3VL_TEMPERATURE='${QWEN3VL_TEMPERATURE:-1.0}'; \

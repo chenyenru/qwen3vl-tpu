@@ -168,6 +168,97 @@ def _local_device_ids() -> list[str]:
   ]
 
 
+def _categorical_per_row(
+    key: jax.Array, logits: jax.Array
+) -> jax.Array:
+  """Sample one categorical value from every row of ``logits``."""
+  if key.ndim == 1:
+    return jax.random.categorical(key, logits, axis=-1)
+  if key.ndim == 2:
+    return jax.vmap(
+        lambda row_key, row_logits: jax.random.categorical(
+            row_key, row_logits, axis=-1
+        )
+    )(key, logits)
+  raise ValueError(f'key must have rank 1 or 2; got shape {key.shape}.')
+
+
+def _fold_in_per_row(key: jax.Array, value: jax.Array) -> jax.Array:
+  """Fold one scalar into a shared key or every key in a row-key batch."""
+  if key.ndim == 1:
+    return jax.random.fold_in(key, value)
+  if key.ndim == 2:
+    return jax.vmap(lambda row_key: jax.random.fold_in(row_key, value))(key)
+  raise ValueError(f'key must have rank 1 or 2; got shape {key.shape}.')
+
+
+def _in_stable_nucleus(
+    probs: jax.Array, sampled_token: jax.Array, top_p: float
+) -> jax.Array:
+  """Return whether each sampled token belongs to the stable top-p set.
+
+  ``jax.lax.top_k`` is stable by default: equal probabilities retain token-ID
+  order.  The probability mass before a candidate in that same ordering is
+  therefore the mass of strictly more-probable tokens plus equal-probability
+  tokens with a lower ID.  Computing that mass directly avoids sorting the
+  entire vocabulary.
+  """
+  sampled_prob = jnp.take_along_axis(
+      probs, sampled_token[:, None], axis=-1
+  )[:, 0]
+  token_ids = jnp.arange(probs.shape[-1], dtype=sampled_token.dtype)[None, :]
+  precedes = (probs > sampled_prob[:, None]) | (
+      (probs == sampled_prob[:, None])
+      & (token_ids < sampled_token[:, None])
+  )
+  mass_before = jnp.sum(jnp.where(precedes, probs, 0.0), axis=-1)
+  return mass_before <= top_p
+
+
+def _sample_unrestricted_top_p(
+    scaled_logits: jax.Array,
+    probs: jax.Array,
+    top_p: float,
+    key: jax.Array,
+) -> jax.Array:
+  """Sample exact top-p without a full-vocabulary ``lax.top_k``.
+
+  A categorical draw from the original distribution, conditioned on lying in
+  the nucleus, has exactly the normalized top-p distribution.  Rejection
+  sampling implements that conditioning with no sort.  The nucleus contains
+  at least ``top_p`` probability mass, so the expected draw count is at most
+  ``1 / top_p`` (about 1.053 for the training value 0.95).
+  """
+
+  def draw(draw_key: jax.Array) -> tuple[jax.Array, jax.Array]:
+    sampled = _categorical_per_row(draw_key, scaled_logits)
+    return sampled, _in_stable_nucleus(probs, sampled, top_p)
+
+  sampled, accepted = draw(key)
+
+  def needs_retry(state) -> jax.Array:
+    _, _, current_accepted = state
+    return jnp.any(~current_accepted)
+
+  def retry(state):
+    attempt, current_sampled, current_accepted = state
+    retry_key = _fold_in_per_row(key, attempt)
+    retry_sampled, retry_accepted = draw(retry_key)
+    replace = ~current_accepted & retry_accepted
+    return (
+        attempt + jnp.int32(1),
+        jnp.where(replace, retry_sampled, current_sampled),
+        current_accepted | retry_accepted,
+    )
+
+  _, sampled, _ = jax.lax.while_loop(
+      needs_retry,
+      retry,
+      (jnp.int32(1), sampled, accepted),
+  )
+  return sampled
+
+
 # ---------------------------------------------------------------------------
 # Sampling state
 # ---------------------------------------------------------------------------
@@ -816,8 +907,25 @@ class Qwen3VLSampler:
       )(seed)
     else:
       raise ValueError(f'seed must have rank 1 or 2; got shape {seed.shape}.')
-    probs = jax.nn.softmax(logits_1d.astype(jnp.float32) / temperature, axis=-1)
-    k = probs.shape[-1] if top_k is None else top_k
+    scaled_logits = logits_1d.astype(jnp.float32) / temperature
+    probs = jax.nn.softmax(scaled_logits, axis=-1)
+    if top_k is None or top_k == probs.shape[-1]:
+      if top_p >= 1.0:
+        return _categorical_per_row(key, scaled_logits), new_seed
+      return (
+          _sample_unrestricted_top_p(
+              scaled_logits,
+              probs,
+              top_p,
+              key,
+          ),
+          new_seed,
+      )
+    if top_k > probs.shape[-1]:
+      raise ValueError(
+          f'top_k ({top_k}) exceeds vocabulary size ({probs.shape[-1]}).'
+      )
+    k = top_k
     probs_sorted, indices = jax.lax.top_k(probs, k=k)
     cumsum = jnp.cumsum(probs_sorted, axis=-1)
     mask = cumsum - probs_sorted > top_p

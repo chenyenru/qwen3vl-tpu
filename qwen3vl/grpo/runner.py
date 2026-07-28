@@ -143,13 +143,11 @@ def _global_actor_loss_inputs(
 
 
 def main():
-  # Persistent compile cache. Prefer a native gs:// path so the cache is
-  # shared across all hosts and survives reboots; JAX uses etils.epath
-  # for paths containing `://`. A gcsfuse mount is treated as local (no
-  # `://`) and would skip locking — unsafe under multi-host writes.
-  # See jax/_src/lru_cache.py:39 + jax/_src/compiler.py:796 (writes only
-  # from process_id == 0, so cross-host write contention is mitigated).
-  runtime_lib.initialize_jax()
+  # A persistent cache is useful for global-mesh vLLM, but it must remain
+  # disabled for multi-host vanilla rollout. Vanilla creates non-zero-base
+  # host-local TPU subsets, which can crash when they load process 0's warm
+  # executable (JAX issue #38004). initialize_jax enforces this fail closed.
+  runtime_lib.initialize_jax(rollout_engine=ROLLOUT_ENGINE)
   is_primary = jax.process_index() == 0
   if is_primary:
     os.makedirs(CKPT_DIR, exist_ok=True)

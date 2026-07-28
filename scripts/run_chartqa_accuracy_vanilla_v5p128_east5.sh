@@ -43,6 +43,12 @@ export CHIPS_PER_HOST=4
 export GCS_BUCKET=gs://rebecca_east5
 export BUCKET_MOUNT=/home/rebecca/bucket
 export JAX_COMPILATION_CACHE_DIR=gs://rebecca_east5/jax_caches/qwen3vl_grpo
+# JAX issue #38004 documents this exact TPU sequencer failure when a warm
+# persistent-cache executable is loaded on a non-zero-base local device mesh:
+# https://github.com/jax-ml/jax/issues/38004. Fifteen of this run's sixteen
+# host-local rollout meshes have a non-zero global device base. Disable warm
+# executable reads until upstream includes device coordinates in the cache key.
+export JAX_ENABLE_COMPILATION_CACHE=false
 
 export QWEN3VL_LOCAL_CACHE_ROOT="${QWEN3VL_LOCAL_CACHE_ROOT:-/home/rebecca/local_cache}"
 export MODEL_DIR="$QWEN3VL_LOCAL_CACHE_ROOT/models/Qwen3-VL-8B-Instruct"

@@ -43,14 +43,59 @@ def qwen_stop_token_ids(processor: Any) -> list[int]:
   ))
 
 
-def initialize_jax() -> None:
-  """Initialize distributed JAX and the persistent compilation cache."""
+def validate_compilation_cache_safety(
+    *,
+    rollout_engine: str,
+    process_count: int,
+    compilation_cache_enabled: bool,
+) -> None:
+  """Reject unsafe persistent-cache reads on host-local TPU rollout meshes.
+
+  A warm persistent executable can carry device coordinates from process 0's
+  local TPU subset and crash when a later process loads it onto a non-zero-base
+  subset.  This is the failure mode tracked by JAX issue #38004.  Vanilla
+  rollout creates one host-local mesh per process, whereas multi-host vLLM
+  uses the global mesh and does not need this restriction.
+  """
+  if rollout_engine not in ('vanilla', 'vllm'):
+    raise ValueError(f'Unknown rollout engine: {rollout_engine!r}.')
+  if process_count < 1:
+    raise ValueError(f'process_count must be positive; got {process_count}.')
+  if (
+      rollout_engine == 'vanilla'
+      and process_count > 1
+      and compilation_cache_enabled
+  ):
+    raise RuntimeError(
+        'Multi-host vanilla rollout cannot safely use the JAX persistent '
+        'compilation cache: warm executables may contain incompatible TPU '
+        'device coordinates on non-zero-base host-local meshes, causing '
+        '"Invalid logical z: enhanced-barrier-parent-phase-1" (JAX issue '
+        '#38004). Set JAX_ENABLE_COMPILATION_CACHE=false before starting '
+        'Python.'
+    )
+
+
+def initialize_jax(*, rollout_engine: str) -> None:
+  """Initialize distributed JAX and configure the compilation-cache path."""
   _maybe_initialize_jax_distributed()
   jax.config.update(
       'jax_compilation_cache_dir',
       os.environ.get('JAX_COMPILATION_CACHE_DIR', '/tmp/jax_cache'),
   )
   jax.config.update('jax_explain_cache_misses', True)
+  logger.info(
+      '[jax-cache] enabled=%s dir=%s',
+      jax.config.jax_enable_compilation_cache,
+      jax.config.jax_compilation_cache_dir,
+  )
+  validate_compilation_cache_safety(
+      rollout_engine=rollout_engine,
+      process_count=jax.process_count(),
+      compilation_cache_enabled=(
+          jax.config.jax_enable_compilation_cache
+      ),
+  )
   diagnostics.write_identity_file(include_jax=True)
   logger.info(
       '[identity] %s',
