@@ -100,6 +100,31 @@ def test_unrestricted_top_p_supports_shared_key_batch() -> None:
   )
 
 
+def test_unrestricted_top_p_supports_eager_first_token_sampling() -> None:
+  logits = jnp.asarray(
+      [[[3.0, 2.0, 1.0, 0.0]], [[0.0, 1.0, 2.0, 3.0]]],
+      dtype=jnp.float32,
+  )
+
+  sampled, _ = sampler.Qwen3VLSampler._sample_token(
+      None,
+      logits,
+      'top_p',
+      1.0,
+      0.8,
+      None,
+      None,
+      jax.random.PRNGKey(17),
+      0,
+  )
+
+  probs = jax.nn.softmax(logits[:, 0, :], axis=-1)
+  np.testing.assert_array_equal(
+      sampler._in_stable_nucleus(probs, sampled, 0.8),
+      np.ones(2, dtype=np.bool_),
+  )
+
+
 def test_unrestricted_top_p_one_uses_direct_categorical_path() -> None:
   logits = jnp.asarray(
       [
@@ -115,7 +140,7 @@ def test_unrestricted_top_p_one_uses_direct_categorical_path() -> None:
   sampled, new_seed = sampler.Qwen3VLSampler._sample_token(
       None,
       logits,
-      'sample',
+      'top_p',
       1.0,
       1.0,
       None,
@@ -141,7 +166,7 @@ def test_explicit_finite_top_k_keeps_top_k_sampling_path() -> None:
   sampled, _ = sampler.Qwen3VLSampler._sample_token(
       None,
       logits,
-      'sample',
+      'top_p',
       1.0,
       1.0,
       2,
@@ -159,7 +184,7 @@ def test_unrestricted_top_p_hlo_has_no_full_vocabulary_top_k_or_sort() -> None:
     sampled, _ = sampler.Qwen3VLSampler._sample_token(
         None,
         logits,
-        'sample',
+        'top_p',
         1.0,
         0.95,
         None,

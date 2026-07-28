@@ -215,6 +215,11 @@ def _in_stable_nucleus(
   return mass_before <= top_p
 
 
+# First-token sampling runs eagerly once per rollout chunk.  Keep this helper
+# jitted at module scope so the rejection loop is traced once per input
+# signature.  ``top_p`` deliberately remains dynamic so this composes with
+# the outer jitted decode loop.
+@jax.jit
 def _sample_unrestricted_top_p(
     scaled_logits: jax.Array,
     probs: jax.Array,
