@@ -221,13 +221,14 @@ def main():
   logger.info(
       '[model] stable_parity_math=%s', config.stable_parity_math
   )
-  # nnx.remat conflicts with the sampler's jax.lax.while_loop (decode loop):
-  # the inner forward pass mutates Param state at a different trace level
-  # inside the while_loop body and raises TraceContextError. The SFT path
-  # disables remat only for sample generation and restores it; GRPO does
-  # rollouts every step, so we disable it for the whole run. 4B params at
-  # bf16 on 32 v5p chips fits comfortably without remat for our smoke.
-  config.remat_config = model_lib.RematConfig.NONE
+  # Training and vanilla rollout use separate model/config instances. Keep
+  # block rematerialization enabled for the actor backward pass; the rollout
+  # factory gives its sampler copy a remat-disabled config because nnx.remat
+  # cannot be nested inside the sampler's jax.lax.while_loop. The old
+  # smoke-era behavior disabled remat for both copies and made a 6,144-token
+  # 8B completion-gradient executable request 73.37 GiB per v5p chip.
+  config.remat_config = model_lib.RematConfig.BLOCK
+  logger.info('[model] actor_remat=%s', config.remat_config.name)
 
   # Keep every process in the same initialization phase. In particular,
   # create_model_from_safe_tensors() internally enters multihost assertions;

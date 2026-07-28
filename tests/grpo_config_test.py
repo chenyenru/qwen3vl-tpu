@@ -9,6 +9,7 @@ import types
 
 import pytest
 
+from qwen3vl import model as model_lib
 from qwen3vl.grpo import config as config_lib
 from qwen3vl.grpo import runtime
 from qwen3vl.grpo import tracking
@@ -287,10 +288,21 @@ def test_multi_update_rollout_caches_behavior_policy_logps() -> None:
   assert source.index('training.logps_step(model', cache_condition) < first_update
 
 
+def test_actor_training_keeps_block_rematerialization_enabled() -> None:
+  source = (_REPO_ROOT / 'qwen3vl' / 'grpo' / 'runner.py').read_text()
+  assert (
+      'config.remat_config = model_lib.RematConfig.BLOCK'
+      in source
+  )
+
+
 def test_vanilla_rollout_factory(monkeypatch) -> None:
   config = config_lib.TrainerConfig.from_env({})
+  actor_model_config = model_lib.ModelConfig.qwen3vl_2b()
+  actor_model_config.remat_config = model_lib.RematConfig.BLOCK
   rollout_model = object()
   calls = []
+  constructed_configs = []
   fake_device = types.SimpleNamespace()
   monkeypatch.setattr(runtime.jax, 'local_devices', lambda: [fake_device])
   monkeypatch.setattr(runtime.jax, 'process_index', lambda: 0)
@@ -299,7 +311,9 @@ def test_vanilla_rollout_factory(monkeypatch) -> None:
   monkeypatch.setattr(
       runtime.params_lib,
       'create_model_from_safe_tensors',
-      lambda *args, **kwargs: rollout_model,
+      lambda _, model_config, **kwargs: (
+          constructed_configs.append(model_config) or rollout_model
+      ),
   )
   monkeypatch.setattr(runtime, 'block_until_ready', lambda tree: calls.append('drain'))
   monkeypatch.setattr(
@@ -314,7 +328,7 @@ def test_vanilla_rollout_factory(monkeypatch) -> None:
   rollout, constructed_model, rollout_config = runtime.build_rollout_engine(
       config,
       model=object(),
-      model_config=object(),
+      model_config=actor_model_config,
       model_directory='/tmp/model',
       actor_mesh=object(),
       processor=types.SimpleNamespace(tokenizer=object()),
@@ -324,6 +338,12 @@ def test_vanilla_rollout_factory(monkeypatch) -> None:
   assert rollout.kwargs['model'] is rollout_model
   assert rollout.kwargs['forced_vision_length'] is None
   assert rollout_config.max_tokens_to_generate == config.max_new_tokens
+  assert constructed_configs[0] is not actor_model_config
+  assert (
+      constructed_configs[0].remat_config
+      == model_lib.RematConfig.NONE
+  )
+  assert actor_model_config.remat_config == model_lib.RematConfig.BLOCK
   assert calls == [
       'model_load_06_before_vanilla_rollout',
       'drain',

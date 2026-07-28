@@ -225,10 +225,7 @@ def grpo_loss_fn(
   )
   logits = logits[:, :-1, :].astype(jnp.float32)
   targets = input_tokens[:, 1:]
-  log_probs = jax.nn.log_softmax(logits, axis=-1)
-  per_token_logps = jnp.take_along_axis(
-      log_probs, targets[..., None], axis=-1
-  )[..., 0]
+  per_token_logps = selected_token_logps(logits, targets)
   loss, core_aux = grpo_objective(
       per_token_logps,
       completion_mask[:, 1:].astype(jnp.float32),
@@ -250,6 +247,22 @@ def grpo_loss_fn(
     zero = jnp.zeros(())
     aux = {'logp_mean': zero, 'clipfrac': zero, 'ppo_kl': zero, 'kl': zero}
   return loss, aux
+
+
+def selected_token_logps(
+    logits: jax.Array, targets: jax.Array
+) -> jax.Array:
+  """Return target-token log-probabilities without a full log-softmax result.
+
+  The identity ``log p(target) = target_logit - logsumexp(logits)`` has the
+  same value and derivative as gathering from ``log_softmax``. Expressing it
+  directly lets XLA avoid retaining a separate full-vocabulary log-probability
+  tensor in long-sequence forward/backward programs.
+  """
+  target_logits = jnp.take_along_axis(
+      logits, targets[..., None], axis=-1
+  )[..., 0]
+  return target_logits - jax.nn.logsumexp(logits, axis=-1)
 
 
 def _train_step_impl(
@@ -409,9 +422,8 @@ def _logps_step_impl(
   )
   logits = logits[:, :-1, :].astype(jnp.float32)
   targets = input_tokens[:, 1:]
-  log_probs = jax.nn.log_softmax(logits, axis=-1)
   return jax.lax.stop_gradient(
-      jnp.take_along_axis(log_probs, targets[..., None], axis=-1)[..., 0]
+      selected_token_logps(logits, targets)
   )
 
 

@@ -788,6 +788,7 @@ class MLP(nnx.Module):
       rngs: nnx.Rngs,
       param_dtype: jnp.dtype = jnp.bfloat16,
   ):
+    self.config = config
     self.shd_config = config.shd_config
     self.stable_parity_math = config.stable_parity_math
     kernel_init_fn = nnx.initializers.zeros_init()
@@ -822,8 +823,7 @@ class MLP(nnx.Module):
         param_dtype=param_dtype,
     )
 
-  @jax.named_scope('feed_forward')
-  def __call__(self, x: jaxtyping.ArrayLike) -> jaxtyping.Array:
+  def block(self, x: jaxtyping.ArrayLike) -> jaxtyping.Array:
     # Column-parallel gate/up projections require the contracted model
     # dimension to be replicated across TP.  Leaving ``x`` on ``act_btd``
     # shards D over TP while the checkpoint weights shard D over FSDP; that
@@ -873,6 +873,16 @@ class MLP(nnx.Module):
       outputs = jnp.einsum('BTF,FD->BTD', activations, down_weight)
     outputs = shard(outputs, (batch_axis, None, None))
     return shard(outputs, self.shd_config.act_btd)
+
+  @jax.named_scope('feed_forward')
+  def __call__(self, x: jaxtyping.ArrayLike) -> jaxtyping.Array:
+    # Match Tunix's Qwen3 memory policy: BLOCK rematerializes both major
+    # decoder sub-blocks. Attention already follows this policy above; without
+    # the corresponding MLP wrapper, long-sequence GRPO backward programs
+    # retain every feed-forward activation across all decoder layers.
+    if self.config.remat_config == RematConfig.BLOCK:
+      return nnx.remat(self.block.__func__)(self, x)
+    return self.block(x)
 
 
 class DecoderLayer(nnx.Module):

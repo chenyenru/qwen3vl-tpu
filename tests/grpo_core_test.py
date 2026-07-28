@@ -184,6 +184,36 @@ def test_single_iteration_stop_gradient_has_value_one_ratio_and_gradient() -> No
   assert np.any(np.asarray(gradient) != 0)
 
 
+def test_selected_token_logps_matches_log_softmax_value_and_gradient() -> None:
+  logits = jnp.asarray(
+      np.random.default_rng(7).normal(size=(2, 3, 11)),
+      dtype=jnp.float32,
+  )
+  targets = jnp.asarray([[0, 5, 10], [7, 2, 9]], dtype=jnp.int32)
+  weights = jnp.asarray(
+      [[0.25, -0.5, 1.0], [0.75, -1.25, 0.125]], dtype=jnp.float32
+  )
+
+  def compact_loss(value):
+    return jnp.sum(training.selected_token_logps(value, targets) * weights)
+
+  def reference_loss(value):
+    logps = jax.nn.log_softmax(value, axis=-1)
+    selected = jnp.take_along_axis(
+        logps, targets[..., None], axis=-1
+    )[..., 0]
+    return jnp.sum(selected * weights)
+
+  compact_value, compact_grad = jax.value_and_grad(compact_loss)(logits)
+  reference_value, reference_grad = jax.value_and_grad(reference_loss)(logits)
+  np.testing.assert_allclose(
+      compact_value, reference_value, rtol=1e-6, atol=1e-6
+  )
+  np.testing.assert_allclose(
+      compact_grad, reference_grad, rtol=1e-6, atol=1e-6
+  )
+
+
 def test_kl_is_applied_without_nondefault_clipping() -> None:
   current = jnp.array([[-1.0, -1.2]])
   reference = jnp.array([[-1.5, -0.9]])

@@ -1,6 +1,9 @@
 """Tests for model projection layouts that do not require a device mesh."""
 
+import dataclasses
+
 from flax import nnx
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -41,6 +44,40 @@ def test_mlp_canonical_projection_matches_dense_reference() -> None:
       'BTF,FD->BTD', nnx.silu(gate) * up, down_weight
   )
   np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+
+
+def test_mlp_block_remat_preserves_output_and_parameter_gradients() -> None:
+  plain_config = _tiny_config()
+  remat_config = dataclasses.replace(
+      plain_config, remat_config=model.RematConfig.BLOCK
+  )
+  plain = model.MLP(
+      plain_config, rngs=nnx.Rngs(11), param_dtype=jnp.float32
+  )
+  rematerialized = model.MLP(
+      remat_config, rngs=nnx.Rngs(11), param_dtype=jnp.float32
+  )
+  hidden = jnp.arange(24, dtype=jnp.float32).reshape(2, 3, 4) / 19
+
+  def loss_fn(module):
+    output = module(hidden)
+    return jnp.sum(jnp.square(output)), output
+
+  (plain_loss, plain_output), plain_grads = nnx.value_and_grad(
+      loss_fn, has_aux=True
+  )(plain)
+  (remat_loss, remat_output), remat_grads = nnx.value_and_grad(
+      loss_fn, has_aux=True
+  )(rematerialized)
+
+  np.testing.assert_allclose(remat_output, plain_output, rtol=1e-6, atol=1e-6)
+  np.testing.assert_allclose(remat_loss, plain_loss, rtol=1e-6, atol=1e-6)
+  for remat_grad, plain_grad in zip(
+      jax.tree.leaves(remat_grads), jax.tree.leaves(plain_grads)
+  ):
+    np.testing.assert_allclose(
+        remat_grad, plain_grad, rtol=1e-6, atol=1e-6
+    )
 
 
 def test_attention_cache_updates_each_rows_own_end_index(monkeypatch) -> None:

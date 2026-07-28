@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import os
@@ -21,6 +22,7 @@ from tunix.rl.rollout import base_rollout
 from tunix.sft.utils import show_hbm_usage
 
 from qwen3vl import diagnostics
+from qwen3vl import model as model_lib
 from qwen3vl import params as params_lib
 from qwen3vl import vision as vision_lib
 from qwen3vl.grpo.config import TrainerConfig
@@ -469,9 +471,21 @@ def build_rollout_engine(
       jax.process_index(),
   )
   host_barrier(config, 'model_load_06_before_vanilla_rollout')
+  # The actor keeps block rematerialization for memory-safe backward passes.
+  # Vanilla decoding uses a separate config because nnx.remat inside the
+  # sampler's lax.while_loop raises TraceContextError. ModelConfig is mutable
+  # and every layer retains it, so never mutate the actor's shared instance.
+  rollout_model_config = dataclasses.replace(
+      model_config, remat_config=model_lib.RematConfig.NONE
+  )
+  logger.info(
+      '[model] vanilla rollout remat=%s actor_remat=%s',
+      rollout_model_config.remat_config.name,
+      model_config.remat_config.name,
+  )
   rollout_model = params_lib.create_model_from_safe_tensors(
       model_directory,
-      model_config,
+      rollout_model_config,
       mesh=rollout_mesh,
       dtype=jnp.bfloat16,
   )
