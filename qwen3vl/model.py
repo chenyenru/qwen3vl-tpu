@@ -45,7 +45,7 @@ Cache = dict[str, LayerCache]
 
 class RematConfig(enum.Enum):
   NONE = enum.auto()  # No remat, all activations will be stored in HBM.
-  BLOCK = enum.auto()  # Remat the entire attn block.
+  BLOCK = enum.auto()  # Remat the attention and feed-forward sub-blocks.
 
 
 @dataclasses.dataclass(slots=True, frozen=True)

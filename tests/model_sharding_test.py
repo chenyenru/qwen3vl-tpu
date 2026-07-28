@@ -57,6 +57,13 @@ def test_mlp_block_remat_preserves_output_and_parameter_gradients() -> None:
   rematerialized = model.MLP(
       remat_config, rngs=nnx.Rngs(11), param_dtype=jnp.float32
   )
+  gate_weight = jnp.arange(24, dtype=jnp.float32).reshape(4, 6) / 17
+  up_weight = (jnp.arange(24, dtype=jnp.float32).reshape(4, 6) + 1) / 23
+  down_weight = (jnp.arange(24, dtype=jnp.float32).reshape(6, 4) - 7) / 29
+  for module in (plain, rematerialized):
+    module.gate_proj.kernel[...] = gate_weight
+    module.up_proj.kernel[...] = up_weight
+    module.down_proj.kernel[...] = down_weight
   hidden = jnp.arange(24, dtype=jnp.float32).reshape(2, 3, 4) / 19
 
   def loss_fn(module):
@@ -72,9 +79,11 @@ def test_mlp_block_remat_preserves_output_and_parameter_gradients() -> None:
 
   np.testing.assert_allclose(remat_output, plain_output, rtol=1e-6, atol=1e-6)
   np.testing.assert_allclose(remat_loss, plain_loss, rtol=1e-6, atol=1e-6)
-  for remat_grad, plain_grad in zip(
-      jax.tree.leaves(remat_grads), jax.tree.leaves(plain_grads)
-  ):
+  plain_grad_leaves = jax.tree.leaves(plain_grads)
+  remat_grad_leaves = jax.tree.leaves(remat_grads)
+  assert len(remat_grad_leaves) == len(plain_grad_leaves)
+  assert any(np.any(np.asarray(grad) != 0) for grad in plain_grad_leaves)
+  for remat_grad, plain_grad in zip(remat_grad_leaves, plain_grad_leaves):
     np.testing.assert_allclose(
         remat_grad, plain_grad, rtol=1e-6, atol=1e-6
     )
