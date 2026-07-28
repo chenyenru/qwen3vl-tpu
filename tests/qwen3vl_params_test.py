@@ -154,14 +154,16 @@ def _extract_state(
   )
 
   # ── text: token embedding ───────────────────────────────────────────────────
-  state['model.embed_tokens.weight'] = np.array(model.embedder.input_embedding)
+  state['model.language_model.embed_tokens.weight'] = np.array(
+      model.embedder.input_embedding
+  )
 
   # ── text: final RMSNorm ─────────────────────────────────────────────────────
-  state['model.norm.weight'] = np.array(model.final_norm.w)
+  state['model.language_model.norm.weight'] = np.array(model.final_norm.w)
 
   # ── text: decoder layers ────────────────────────────────────────────────────
   for i, layer in enumerate(model.layers):
-    pfx = f'model.layers.{i}'
+    pfx = f'model.language_model.layers.{i}'
     state[f'{pfx}.input_layernorm.weight'] = np.array(layer.input_layernorm.w)
     state[f'{pfx}.post_attention_layernorm.weight'] = np.array(
         layer.post_attention_layernorm.w
@@ -197,7 +199,14 @@ def _extract_state(
     # Einsum w (embed_dim, vocab_size) → HF weight (vocab_size, embed_dim)
     state['lm_head.weight'] = np.array(model.lm_head.w).T
 
-  return state
+  # ``safetensors.numpy`` writes the backing buffer of a NumPy view. A
+  # transpose such as ``kernel.T`` can therefore retain the transposed shape
+  # while serializing the original C-order bytes. Normalize every synthetic
+  # checkpoint tensor so the file contents match its logical array order.
+  return {
+      key: np.ascontiguousarray(value)
+      for key, value in state.items()
+  }
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -226,7 +235,7 @@ class Qwen3VLParamsTest(lora_params_test_base.LoraParamsTestBase):
     )
 
   def get_projection_keys(self, layer_idx: int) -> list[str]:
-    pfx = f'model.layers.{layer_idx}'
+    pfx = f'model.language_model.layers.{layer_idx}'
     return [
         f'{pfx}.self_attn.q_proj.weight',
         f'{pfx}.self_attn.k_proj.weight',

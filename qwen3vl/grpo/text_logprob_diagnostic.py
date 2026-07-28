@@ -434,12 +434,14 @@ def _attention_component_trace_impl(
       query_sharded,
       positions,
       head_dim=attention.head_dim,
+      rope_theta=attention.config.rope_theta,
       mrope_section=mrope_section,
   )
   key_rope = model_lib.apply_rope(
       key_sharded,
       positions,
       head_dim=attention.head_dim,
+      rope_theta=attention.config.rope_theta,
       mrope_section=mrope_section,
   )
   mask = jnp.expand_dims(causal_mask, -3)

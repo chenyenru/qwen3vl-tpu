@@ -37,8 +37,6 @@ from tunix.utils import env_utils
 env_utils.setup_sharding_environment()
 
 
-K_MASK = -2.3819763e38
-
 LayerCache = dict[str, jaxtyping.Array]
 Cache = dict[str, LayerCache]
 
@@ -263,8 +261,59 @@ class Einsum(nnx.Module):
     )
 
   @jax.named_scope('einsum')
-  def __call__(self, x: jaxtyping.ArrayLike) -> jaxtyping.Array:
-    return jnp.einsum(self.einsum_str, x, self.w)
+  def __call__(
+      self,
+      x: jaxtyping.ArrayLike,
+      *,
+      weight_sharding: Tuple[str | None, ...] | None = None,
+      precision: jax.lax.PrecisionLike = None,
+      preferred_element_type: jax.typing.DTypeLike | None = None,
+      output_dtype: jnp.dtype | None = None,
+  ) -> jaxtyping.Array:
+    """Apply the projection while keeping the contraction Qwix-visible."""
+    weight = (
+        self.w if weight_sharding is None else shard(self.w, weight_sharding)
+    )
+    output = jnp.einsum(
+        self.einsum_str,
+        x,
+        weight,
+        precision=precision,
+        preferred_element_type=preferred_element_type,
+    )
+    if output_dtype is not None:
+      output = output.astype(output_dtype)
+    return output
+
+
+class CanonicalLinear(nnx.Linear):
+  """NNX linear layer with an explicitly constrained projection path."""
+
+  @jax.named_scope('linear')
+  def project(
+      self,
+      x: jaxtyping.ArrayLike,
+      *,
+      einsum_str: str,
+      weight_sharding: Tuple[str | None, ...],
+      precision: jax.lax.PrecisionLike = None,
+      preferred_element_type: jax.typing.DTypeLike | None = None,
+      output_dtype: jnp.dtype | None = None,
+  ) -> jaxtyping.Array:
+    """Project through ``kernel`` so Qwix can attach LoRA to this module."""
+    weight = shard(self.kernel, weight_sharding)
+    output = jnp.einsum(
+        einsum_str,
+        x,
+        weight,
+        precision=precision,
+        preferred_element_type=preferred_element_type,
+    )
+    if self.bias is not None:
+      output = output + self.bias
+    if output_dtype is not None:
+      output = output.astype(output_dtype)
+    return output
 
 
 class Embedder(nnx.Module):
@@ -295,6 +344,12 @@ class Embedder(nnx.Module):
 
   @jax.named_scope('embedder_decode')
   def decode(self, x: jaxtyping.ArrayLike) -> jaxtyping.Array:
+    """Project with tied embeddings without production resharding.
+
+    Production model calls must use ``Qwen3VL.decode_logits`` so the
+    contracted embedding dimension has the canonical sharding.  This helper
+    remains useful for small, unsharded diagnostics.
+    """
     return jnp.dot(x, self.input_embedding.T)
 
 
@@ -452,9 +507,14 @@ def apply_rope(
     inputs: jaxtyping.Array,  # [B, L, N, H]
     positions: jaxtyping.Array,  # [3, B, L]
     head_dim: int,
-    rope_theta: int = 1_000_000,
-    mrope_section: tuple[int, ...] = (24, 20, 20),
+    rope_theta: int,
+    mrope_section: tuple[int, ...] | None = (24, 20, 20),
 ) -> jaxtyping.Array:
+  # Text-only configs have no spatial M-RoPE sections.
+  # Keep every rotary frequency on the temporal/text position row.
+  if mrope_section is None:
+    mrope_section = (head_dim // 2, 0, 0)
+
   fraction = 2 * jnp.arange(0, head_dim // 2, dtype=jnp.float32) / head_dim
   timescale = rope_theta**fraction  # [H/2]
 
@@ -539,9 +599,15 @@ class RMSNorm(nnx.Module):
         sharding=shd_config.rms_norm_weight,
     )
     self.norm_eps = norm_eps
+    self.shd_config = shd_config
 
   @jax.named_scope('rms_norm')
   def __call__(self, x: jaxtyping.Array) -> jaxtyping.Array:
+    # The actor shards D over TP while the rollout model replicates it.
+    # Canonicalize D before the reduction so both paths use the same local
+    # FP32 summation tree.
+    batch_axis = self.shd_config.act_btd[0]
+    x = shard(x, (batch_axis, None, None))
     dtype = x.dtype
     x_f32 = x.astype(jnp.float32)
     # Use rsqrt (single hardware op) to match PyTorch's
@@ -551,7 +617,8 @@ class RMSNorm(nnx.Module):
     rms_inv = jax.lax.rsqrt(
         jnp.mean(x_f32**2, axis=-1, keepdims=True) + self.norm_eps
     )
-    return self.w * (x_f32 * rms_inv).astype(dtype)
+    weight = shard(self.w, (None,))
+    return weight * (x_f32 * rms_inv).astype(dtype)
 
 
 class Attention(nnx.Module):
@@ -566,6 +633,9 @@ class Attention(nnx.Module):
   ):
     self.config = config
     self.shd_config = config.shd_config
+    # These Einsum modules preserve checkpoint-compatible parameter names and
+    # shapes. Their call paths reshard ``.w`` into the canonical layouts while
+    # keeping each contraction visible to Qwix for LoRA injection.
     self.q_proj = Einsum(
         einsum_str='BTD,DNH->BTNH',
         shape=(config.embed_dim, config.num_heads, config.head_dim),
@@ -627,18 +697,18 @@ class Attention(nnx.Module):
     # for identical FSDP rows and for the actor versus local rollout meshes.
     batch_axis = self.shd_config.act_btd[0]
     x = shard(x, (batch_axis, None, None))
-    q_weight = shard(
-        self.q_proj.w, (None, self.shd_config.q_weight_dnh[1], None)
+    query_proj = self.q_proj(
+        x,
+        weight_sharding=(None, self.shd_config.q_weight_dnh[1], None),
     )
-    k_weight = shard(
-        self.k_proj.w, (None, self.shd_config.kv_weight_dnh[1], None)
+    key_proj = self.k_proj(
+        x,
+        weight_sharding=(None, self.shd_config.kv_weight_dnh[1], None),
     )
-    v_weight = shard(
-        self.v_proj.w, (None, self.shd_config.kv_weight_dnh[1], None)
+    value_proj = self.v_proj(
+        x,
+        weight_sharding=(None, self.shd_config.kv_weight_dnh[1], None),
     )
-    query_proj = jnp.einsum('BTD,DNH->BTNH', x, q_weight)
-    key_proj = jnp.einsum('BSD,DKH->BSKH', x, k_weight)
-    value_proj = jnp.einsum('BSD,DKH->BSKH', x, v_weight)
 
     def _head_norm(
         inputs: jax.Array, norm: RMSNorm
@@ -668,12 +738,14 @@ class Attention(nnx.Module):
         query_proj,
         positions,
         head_dim=self.head_dim,
+        rope_theta=self.config.rope_theta,
         mrope_section=mrope_section,
     )
     key_proj = apply_rope(
         key_proj,
         positions,
         head_dim=self.head_dim,
+        rope_theta=self.config.rope_theta,
         mrope_section=mrope_section,
     )
 
@@ -688,12 +760,13 @@ class Attention(nnx.Module):
         return jax.lax.dynamic_update_slice(
             cache_row,
             update_row,
-            (row_end_index % cache_row.shape[0], 0, 0),
+            (row_end_index, 0, 0),
         )
 
       # Each row owns its cache cursor.  Using end_index[0] silently writes
       # every row at row 0's position when callers decode ragged/chunked
-      # sequences.
+      # sequences. This is a fixed-capacity buffer, not a ring: callers must
+      # provision enough space for prefill plus every generated token.
       value_proj = jax.vmap(_update_cache_row)(
           cache['v'], value_proj, end_index
       )
@@ -721,19 +794,27 @@ class Attention(nnx.Module):
           query_proj, key_proj, value_proj, mask=mask, scale=self.scale
       )
 
-    o_weight = shard(
-        self.o_proj.w, (self.shd_config.o_weight_nhd[0], None, None)
-    )
     if self.config.stable_parity_math:
-      outputs = jnp.einsum(
-          'BTNH,NHD->BTD',
+      outputs = self.o_proj(
           qkv,
-          o_weight,
+          weight_sharding=(
+              self.shd_config.o_weight_nhd[0],
+              None,
+              None,
+          ),
           precision=jax.lax.Precision.HIGHEST,
           preferred_element_type=jnp.float32,
-      ).astype(x.dtype)
+          output_dtype=x.dtype,
+      )
     else:
-      outputs = jnp.einsum('BTNH,NHD->BTD', qkv, o_weight)
+      outputs = self.o_proj(
+          qkv,
+          weight_sharding=(
+              self.shd_config.o_weight_nhd[0],
+              None,
+              None,
+          ),
+      )
     outputs = shard(outputs, (batch_axis, None, None))
     outputs = shard(outputs, self.shd_config.act_btd)
 
@@ -771,7 +852,7 @@ class Attention(nnx.Module):
 
   @property
   def num_heads(self):
-    return self.q_proj.shape[0]
+    return self.q_proj.shape[1]
 
   @property
   def num_kv_heads(self):
@@ -792,7 +873,7 @@ class MLP(nnx.Module):
     self.shd_config = config.shd_config
     self.stable_parity_math = config.stable_parity_math
     kernel_init_fn = nnx.initializers.zeros_init()
-    self.gate_proj = nnx.Linear(
+    self.gate_proj = CanonicalLinear(
         in_features=config.embed_dim,
         out_features=config.hidden_dim,
         use_bias=False,
@@ -802,7 +883,7 @@ class MLP(nnx.Module):
         ),
         param_dtype=param_dtype,
     )
-    self.up_proj = nnx.Linear(
+    self.up_proj = CanonicalLinear(
         in_features=config.embed_dim,
         out_features=config.hidden_dim,
         use_bias=False,
@@ -812,7 +893,7 @@ class MLP(nnx.Module):
         ),
         param_dtype=param_dtype,
     )
-    self.down_proj = nnx.Linear(
+    self.down_proj = CanonicalLinear(
         in_features=config.hidden_dim,
         out_features=config.embed_dim,
         use_bias=False,
@@ -832,45 +913,49 @@ class MLP(nnx.Module):
     # gather their contracted/output dimensions only for the projection.
     batch_axis = self.shd_config.act_btd[0]
     x = shard(x, (batch_axis, None, None))
-    gate_weight = shard(
-        self.gate_proj.kernel, (None, self.shd_config.ffw_weight_df[1])
-    )
-    up_weight = shard(
-        self.up_proj.kernel, (None, self.shd_config.ffw_weight_df[1])
-    )
     if self.stable_parity_math:
-      gate = jnp.einsum(
-          'BTD,DF->BTF',
+      gate = self.gate_proj.project(
           x,
-          gate_weight,
+          einsum_str='BTD,DF->BTF',
+          weight_sharding=(None, self.shd_config.ffw_weight_df[1]),
           precision=jax.lax.Precision.HIGHEST,
           preferred_element_type=jnp.float32,
       )
-      up = jnp.einsum(
-          'BTD,DF->BTF',
+      up = self.up_proj.project(
           x,
-          up_weight,
+          einsum_str='BTD,DF->BTF',
+          weight_sharding=(None, self.shd_config.ffw_weight_df[1]),
           precision=jax.lax.Precision.HIGHEST,
           preferred_element_type=jnp.float32,
       )
     else:
-      gate = jnp.einsum('BTD,DF->BTF', x, gate_weight)
-      up = jnp.einsum('BTD,DF->BTF', x, up_weight)
+      gate = self.gate_proj.project(
+          x,
+          einsum_str='BTD,DF->BTF',
+          weight_sharding=(None, self.shd_config.ffw_weight_df[1]),
+      )
+      up = self.up_proj.project(
+          x,
+          einsum_str='BTD,DF->BTF',
+          weight_sharding=(None, self.shd_config.ffw_weight_df[1]),
+      )
     activations = nnx.silu(gate) * up
     activations = shard(activations, self.shd_config.act_btf)
-    down_weight = shard(
-        self.down_proj.kernel, (self.shd_config.ffw_weight_fd[0], None)
-    )
     if self.stable_parity_math:
-      outputs = jnp.einsum(
-          'BTF,FD->BTD',
+      outputs = self.down_proj.project(
           activations,
-          down_weight,
+          einsum_str='BTF,FD->BTD',
+          weight_sharding=(self.shd_config.ffw_weight_fd[0], None),
           precision=jax.lax.Precision.HIGHEST,
           preferred_element_type=jnp.float32,
-      ).astype(x.dtype)
+          output_dtype=x.dtype,
+      )
     else:
-      outputs = jnp.einsum('BTF,FD->BTD', activations, down_weight)
+      outputs = self.down_proj.project(
+          activations,
+          einsum_str='BTF,FD->BTD',
+          weight_sharding=(self.shd_config.ffw_weight_fd[0], None),
+      )
     outputs = shard(outputs, (batch_axis, None, None))
     return shard(outputs, self.shd_config.act_btd)
 
@@ -1128,6 +1213,7 @@ class Qwen3VL(BackendMappingMixin, nnx.Module):
           causal_mask = jnp.pad(causal_mask, [(0, 0), (0, 0), (0, pad_len)])
 
     vision_embeds = None
+    visual_mask = None
     if self.config.vision_config and pixel_values is not None:
       image_pad_id = self.config.vision_config.image_pad_id
       vision_embeds = self.encode_vision(pixel_values, vision_precomputed)

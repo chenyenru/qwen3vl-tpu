@@ -89,6 +89,107 @@ def test_mlp_block_remat_preserves_output_and_parameter_gradients() -> None:
     )
 
 
+def test_rms_norm_canonicalizes_reduction_axis(monkeypatch) -> None:
+  shardings = []
+
+  def _record_sharding(value, sharding):
+    shardings.append(sharding)
+    return value
+
+  monkeypatch.setattr(model, 'shard', _record_sharding)
+  config = _tiny_config()
+  norm = model.RMSNorm(
+      config.embed_dim,
+      norm_eps=config.norm_eps,
+      rngs=nnx.Rngs(0),
+      shd_config=config.shd_config,
+      param_dtype=jnp.float32,
+  )
+  norm.w[...] = jnp.asarray([1.0, 1.5, 2.0, 2.5], dtype=jnp.float32)
+  inputs = jnp.arange(16, dtype=jnp.float32).reshape(2, 2, 4) / 7
+
+  actual = norm(inputs)
+
+  inputs_f32 = inputs.astype(jnp.float32)
+  expected = norm.w * (
+      inputs_f32
+      * jax.lax.rsqrt(
+          jnp.mean(inputs_f32**2, axis=-1, keepdims=True) + config.norm_eps
+      )
+  )
+  assert shardings == [
+      (config.shd_config.act_btd[0], None, None),
+      (None,),
+  ]
+  np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+
+
+def test_attention_reports_configured_head_count() -> None:
+  config = _tiny_config()
+  config.num_heads = 2
+  attention = model.Attention(
+      config, rngs=nnx.Rngs(0), param_dtype=jnp.float32
+  )
+
+  assert attention.q_proj.shape == (
+      config.embed_dim,
+      config.num_heads,
+      config.head_dim,
+  )
+  assert attention.num_heads == config.num_heads
+
+
+def test_apply_rope_text_only_uses_temporal_positions() -> None:
+  inputs = jnp.arange(16, dtype=jnp.float32).reshape(1, 2, 2, 4) / 7
+  positions = jnp.asarray(
+      [
+          [[0, 3]],
+          [[101, 103]],
+          [[201, 203]],
+      ],
+      dtype=jnp.int32,
+  )
+
+  actual = model.apply_rope(
+      inputs,
+      positions,
+      head_dim=inputs.shape[-1],
+      rope_theta=10_000,
+      mrope_section=None,
+  )
+  expected = model.apply_rope(
+      inputs,
+      positions.at[1:].set(positions[0]),
+      head_dim=inputs.shape[-1],
+      rope_theta=10_000,
+      mrope_section=(inputs.shape[-1] // 2, 0, 0),
+  )
+
+  np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+
+
+def test_attention_passes_configured_rope_theta(monkeypatch) -> None:
+  rope_thetas = []
+
+  def _record_rope_theta(inputs, *args, rope_theta, **kwargs):
+    del args, kwargs
+    rope_thetas.append(rope_theta)
+    return inputs
+
+  monkeypatch.setattr(model, 'apply_rope', _record_rope_theta)
+  config = _tiny_config()
+  attention = model.Attention(
+      config, rngs=nnx.Rngs(0), param_dtype=jnp.float32
+  )
+  hidden = jnp.ones((1, 2, config.embed_dim), dtype=jnp.float32)
+  positions = jnp.zeros((3, 1, 2), dtype=jnp.int32)
+  mask = jnp.ones((1, 2, 2), dtype=jnp.bool_)
+
+  attention.block(hidden, positions, None, mask)
+
+  assert rope_thetas == [config.rope_theta, config.rope_theta]
+
+
 def test_attention_cache_updates_each_rows_own_end_index(monkeypatch) -> None:
   monkeypatch.setattr(model, 'apply_rope', lambda inputs, *args, **kwargs: inputs)
   config = _tiny_config()
@@ -119,3 +220,32 @@ def test_attention_cache_updates_each_rows_own_end_index(monkeypatch) -> None:
   assert np.all(np.asarray(new_cache['k'][0, 4]) == 0)
   assert np.any(np.asarray(new_cache['k'][1, 4]) != 0)
   assert np.all(np.asarray(new_cache['k'][1, 1]) == 0)
+
+
+def test_attention_cache_does_not_wrap_past_capacity(monkeypatch) -> None:
+  monkeypatch.setattr(model, 'apply_rope', lambda inputs, *args, **kwargs: inputs)
+  config = _tiny_config()
+  attention = model.Attention(
+      config, rngs=nnx.Rngs(0), param_dtype=jnp.float32
+  )
+  attention.q_proj.w[...] = jnp.ones_like(attention.q_proj.w)
+  attention.k_proj.w[...] = jnp.ones_like(attention.k_proj.w)
+  attention.v_proj.w[...] = jnp.ones_like(attention.v_proj.w)
+  attention.o_proj.w[...] = jnp.ones_like(attention.o_proj.w)
+  hidden = jnp.ones((1, 1, config.embed_dim), dtype=jnp.float32)
+  positions = jnp.zeros((3, 1, 1), dtype=jnp.int32)
+  cache = {
+      'k': jnp.zeros(
+          (1, 6, config.num_kv_heads, config.head_dim), dtype=jnp.float32
+      ),
+      'v': jnp.zeros(
+          (1, 6, config.num_kv_heads, config.head_dim), dtype=jnp.float32
+      ),
+      'end_index': jnp.asarray([7], dtype=jnp.int32),
+  }
+  mask = jnp.ones((1, 1, 6), dtype=jnp.bool_)
+
+  new_cache, _ = attention.block(hidden, positions, cache, mask)
+
+  assert np.all(np.asarray(new_cache['k'][0, 1]) == 0)
+  assert np.any(np.asarray(new_cache['k'][0, -1]) != 0)

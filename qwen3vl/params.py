@@ -14,12 +14,17 @@
 
 """Utils for loading and converting Qwen3 PT weights."""
 
+import json
+import os
 import re
+import shutil
 
+from flax import nnx
 import jax
 import jax.numpy as jnp
+import numpy as np
+import safetensors.numpy as safe_np
 from tunix.models import safetensors_loader
-from tunix.models import safetensors_saver
 from qwen3vl import model as model_lib
 
 
@@ -298,12 +303,92 @@ def save_lora_merged_model_as_safetensors(
     rank: LoRA rank used during training.
     alpha: LoRA alpha used during training.
   """
-  safetensors_saver.save_lora_merged_model_as_safetensors(
-      local_model_path=local_model_path,
-      output_dir=output_dir,
-      lora_model=lora_model,
-      rank=rank,
-      alpha=alpha,
-      state_key_transform_fn=_qwen3_state_key_to_safetensors_key,
-      transpose_rules=_QWEN3_HUGGINGFACE_TRANSPOSE_RULES,
+  if os.path.exists(output_dir):
+    shutil.rmtree(output_dir)
+  os.makedirs(output_dir)
+
+  lora_layers: dict[str, dict[str, nnx.LoRAParam]] = {}
+  for path, value in nnx.iter_graph(lora_model):
+    if not isinstance(value, nnx.LoRAParam):
+      continue
+    parameter_name = str(path[-1])
+    if parameter_name.endswith('_lora_a'):
+      factor = 'a'
+    elif parameter_name.endswith('_lora_b'):
+      factor = 'b'
+    else:
+      raise ValueError(f'Unexpected LoRA parameter name: {parameter_name}')
+    module_path = '.'.join(str(field) for field in path[:-1])
+    lora_layers.setdefault(module_path, {})[factor] = value
+
+  lora_deltas: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+  for module_path, factors in lora_layers.items():
+    if set(factors) != {'a', 'b'}:
+      raise ValueError(
+          f'Incomplete LoRA factors for {module_path}: {sorted(factors)}'
+      )
+    state_key = _qwen3_state_key_to_safetensors_key(module_path)
+    lora_a = np.asarray(jax.device_get(factors['a'].get_value()))
+    lora_b = np.asarray(jax.device_get(factors['b'].get_value()))
+    if lora_a.ndim == 3:
+      lora_a = lora_a.reshape(lora_a.shape[0] * lora_a.shape[1], -1)
+    if lora_b.ndim == 3:
+      lora_b = lora_b.reshape(lora_b.shape[0], -1)
+    lora_deltas[state_key] = (lora_a, lora_b)
+
+  single_path = os.path.join(local_model_path, 'model.safetensors')
+  index_path = os.path.join(
+      local_model_path, 'model.safetensors.index.json'
   )
+  if os.path.exists(single_path):
+    shard_files = ['model.safetensors']
+  elif os.path.exists(index_path):
+    with open(index_path) as index_file:
+      weight_map = json.load(index_file)['weight_map']
+    shard_files = list(dict.fromkeys(weight_map.values()))
+  else:
+    raise FileNotFoundError(
+        f'No safetensors weights found in {local_model_path}'
+    )
+
+  applied_keys: set[str] = set()
+  for shard_filename in shard_files:
+    shard_path = os.path.join(local_model_path, shard_filename)
+    shard_state = safe_np.load_file(shard_path)
+    for state_key, (lora_a, lora_b) in lora_deltas.items():
+      if state_key not in shard_state:
+        continue
+      delta = (lora_a @ lora_b) * (alpha / rank)
+      for projection_name, transpose in (
+          _QWEN3_HUGGINGFACE_TRANSPOSE_RULES.items()
+      ):
+        if projection_name in state_key:
+          delta = delta.transpose(transpose)
+          break
+      shard_state[state_key] = np.ascontiguousarray(
+          shard_state[state_key]
+          + delta.astype(shard_state[state_key].dtype)
+      )
+      applied_keys.add(state_key)
+
+    safe_np.save_file(
+        {
+            key: np.ascontiguousarray(value)
+            for key, value in shard_state.items()
+        },
+        os.path.join(output_dir, shard_filename),
+    )
+
+  missing = set(lora_deltas) - applied_keys
+  if missing:
+    raise ValueError(
+        'LoRA layers not found in base model shards: '
+        + ', '.join(sorted(missing))
+    )
+
+  for filename in os.listdir(local_model_path):
+    if filename.endswith('.safetensors'):
+      continue
+    source = os.path.join(local_model_path, filename)
+    if os.path.isfile(source):
+      shutil.copy(source, os.path.join(output_dir, filename))
