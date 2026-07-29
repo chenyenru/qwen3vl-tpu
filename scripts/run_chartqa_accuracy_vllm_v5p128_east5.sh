@@ -47,10 +47,10 @@ export QWEN3VL_ACTOR_TRAIN_COMPLETION_MICRO_BATCH_SIZE=1
 # contains the same 2,048 completions.
 export QWEN3VL_ROLLOUT_BATCH_SIZE=1
 
-export QWEN3VL_MAX_NEW_TOKENS=16384
+export QWEN3VL_MAX_NEW_TOKENS=2048
 export QWEN3VL_ROLLOUT_PROMPT_LEN=768
-export QWEN3VL_MAX_SEQ_LEN=17152
-export QWEN3VL_ROLLOUT_CACHE_SIZE=17152
+export QWEN3VL_MAX_SEQ_LEN=2816
+export QWEN3VL_ROLLOUT_CACHE_SIZE=2816
 export QWEN3VL_TRAIN_SEQ_LEN_BUCKETS=auto
 export QWEN3VL_MAX_IMAGE_SIZE=512
 
@@ -74,7 +74,7 @@ export QWEN3VL_CKPT_EVERY_N_STEPS=20
 export QWEN3VL_CKPT_MAX_TO_KEEP=3
 
 run_stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-export RUN_NAME="${RUN_NAME:-qwen3vl8b_chartqa_accuracy_vllm_v5p128_east5_16k_${run_stamp}}"
+export RUN_NAME="${RUN_NAME:-qwen3vl8b_chartqa_accuracy_vllm_v5p128_east5_2048tok_${run_stamp}}"
 export QWEN3VL_RUN_ID="${QWEN3VL_RUN_ID:-$RUN_NAME}"
 export QWEN3VL_WANDB=1
 export QWEN3VL_WANDB_ENTROPY_EVERY_N_ROLLOUTS=10
@@ -84,5 +84,5 @@ export WANDB_RESUME="${WANDB_RESUME:-allow}"
 
 echo "[chartqa-v5p128] topology=16x4 global_prompts=256 G=8 global_completions=2048"
 echo "[chartqa-v5p128] train_micro_global=128 updates_per_rollout=2 rollout_chunk_global=16"
-echo "[chartqa-v5p128] reward=accuracy-only max_new_tokens=16384 image=512 buckets=auto"
+echo "[chartqa-v5p128] reward=accuracy-only max_new_tokens=2048 image=512 buckets=auto"
 exec "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/run_rl_vllm.sh"

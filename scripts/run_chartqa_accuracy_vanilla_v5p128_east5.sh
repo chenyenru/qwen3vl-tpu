@@ -100,14 +100,21 @@ export QWEN3VL_ACTOR_TRAIN_COMPLETION_MICRO_BATCH_SIZE=1
 # resolves fixed vanilla vision padding to 1,024 patches and two windows.
 export QWEN3VL_ROLLOUT_BATCH_SIZE=1
 
-export QWEN3VL_MAX_NEW_TOKENS=16384
 export QWEN3VL_ROLLOUT_PROMPT_LEN=768
-export QWEN3VL_MAX_SEQ_LEN=17152
-export QWEN3VL_ROLLOUT_CACHE_SIZE=17152
-export QWEN3VL_TRAIN_SEQ_LEN_BUCKETS=auto
 export QWEN3VL_MAX_IMAGE_SIZE=512
 if [ "$chartqa_run_mode" = completion-grad-memory-probe ]; then
+  # Preserve the explicit long-sequence diagnostic. Production training below
+  # uses the selected 2,048-token completion cap.
+  export QWEN3VL_MAX_NEW_TOKENS=16384
+  export QWEN3VL_MAX_SEQ_LEN=17152
+  export QWEN3VL_ROLLOUT_CACHE_SIZE=17152
+  export QWEN3VL_TRAIN_SEQ_LEN_BUCKETS=auto
   export QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE=6144,17152
+else
+  export QWEN3VL_MAX_NEW_TOKENS=2048
+  export QWEN3VL_MAX_SEQ_LEN=2816
+  export QWEN3VL_ROLLOUT_CACHE_SIZE=2816
+  export QWEN3VL_TRAIN_SEQ_LEN_BUCKETS=auto
 fi
 
 export QWEN3VL_LR=1e-6
@@ -141,7 +148,7 @@ if [ "$chartqa_run_mode" = completion-grad-memory-probe ]; then
   # Keep it local; the probe never writes a model or optimizer checkpoint.
   export QWEN3VL_CKPT_DIR="/tmp/qwen3vl_completion_grad_memory_probe_${run_stamp}"
 else
-  default_run_name="qwen3vl8b_chartqa_accuracy_vanilla_v5p128_east5_16k_${run_stamp}"
+  default_run_name="qwen3vl8b_chartqa_accuracy_vanilla_v5p128_east5_2048tok_${run_stamp}"
 fi
 export RUN_NAME="${RUN_NAME:-$default_run_name}"
 export QWEN3VL_RUN_ID="${QWEN3VL_RUN_ID:-$RUN_NAME}"
@@ -157,5 +164,5 @@ export WANDB_RESUME="${WANDB_RESUME:-allow}"
 
 echo "[chartqa-v5p128] mode=$chartqa_run_mode engine=vanilla topology=16x4 global_prompts=256 G=8 global_completions=2048"
 echo "[chartqa-v5p128] train_micro_global=128 updates_per_rollout=2 rollout_chunk_local=1"
-echo "[chartqa-v5p128] reward=accuracy-only max_new_tokens=16384 image=512 buckets=auto"
+echo "[chartqa-v5p128] reward=accuracy-only max_new_tokens=$QWEN3VL_MAX_NEW_TOKENS image=512 buckets=auto"
 exec "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/run_rl_vanilla.sh"
