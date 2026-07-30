@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Sequence
 
 from math_verify import parse
 import numpy as np
@@ -22,7 +22,7 @@ from qwen3vl.reward_fn import chartqa as chartqa_reward
 PASS_K_VALUES = (1, 3, 5, 10, 16, 32, 64)
 RELAXED_SCORER = 'chartqa_relaxed_lmms_v1'
 TRAIN_STRICT_SCORER = 'chartqa_strict_reward_v1'
-METRIC_SEMANTICS = 'chartqa_codex_unbiased_lmms_relaxed_v2'
+METRIC_SEMANTICS = 'chartqa_codex_unbiased_lmms_relaxed_v3'
 _RATIO_RE = re.compile(r'^\s*([^:]+?)\s*:\s*([^:]+?)\s*$')
 
 
@@ -92,6 +92,110 @@ def right_pad_completion_tokens(
   return values + [int(pad_id)] * (target_length - len(values))
 
 
+def _extract_last_boxed_content(text: str) -> str | None:
+  r"""Returns the last balanced ``\boxed{...}`` content, if present."""
+  last_content = None
+  start_idx = 0
+  while True:
+    idx = text.find(r'\boxed{', start_idx)
+    if idx == -1:
+      break
+    start = idx + len(r'\boxed{')
+    depth = 1
+    pos = start
+    while pos < len(text) and depth > 0:
+      if text[pos] == '{':
+        depth += 1
+      elif text[pos] == '}':
+        depth -= 1
+      pos += 1
+    if depth == 0:
+      last_content = text[start : pos - 1]
+      start_idx = pos
+    else:
+      break
+  return last_content
+
+
+def _strip_boxed(text: str) -> str:
+  r"""Removes balanced ``\boxed{...}`` wrappers, preserving their content."""
+  result = text
+  while True:
+    idx = result.find(r'\boxed{')
+    if idx == -1:
+      break
+    start = idx + len(r'\boxed{')
+    depth = 1
+    pos = start
+    while pos < len(result) and depth > 0:
+      if result[pos] == '{':
+        depth += 1
+      elif result[pos] == '}':
+        depth -= 1
+      pos += 1
+    if depth == 0:
+      inner = result[start : pos - 1]
+      result = result[:idx] + inner + result[pos:]
+    else:
+      break
+  return result
+
+
+def _strip_tex_text_wrapper(text: str) -> str:
+  r"""Unwraps exact, balanced ``\text{...}`` wrappers."""
+  result = text.strip()
+  while result.startswith(r'\text{') and result.endswith('}'):
+    start = len(r'\text{')
+    depth = 1
+    pos = start
+    while pos < len(result) and depth > 0:
+      if result[pos] == '{':
+        depth += 1
+      elif result[pos] == '}':
+        depth -= 1
+      pos += 1
+    if depth != 0 or pos != len(result):
+      break
+    result = result[start : pos - 1].strip()
+  return result
+
+
+def extract_lmms_final_answer(
+    raw_response: Any,
+    parse_boxed: bool = True,
+    strip_latex_wrappers: bool = False,
+) -> str:
+  """Matches bundled lmms-eval's ChartQA final-answer extraction."""
+  if not isinstance(raw_response, str):
+    return '' if raw_response is None else str(raw_response)
+
+  text = raw_response.strip()
+  if not text:
+    return ''
+
+  if '</think>' in text and '<think>' not in text:
+    text = f'<think>\n{text}'
+  if '<answer>' in text and '</answer>' in text:
+    text = text.split('<answer>', 1)[1].split('</answer>', 1)[0].strip()
+  if '</think>' in text:
+    text = text.split('</think>', 1)[-1].strip()
+
+  if parse_boxed:
+    boxed_content = _extract_last_boxed_content(text)
+    if boxed_content is not None:
+      text = boxed_content.strip()
+    else:
+      stripped = _strip_boxed(text)
+      if stripped != text:
+        text = stripped.strip()
+    text = _strip_tex_text_wrapper(text)
+  elif strip_latex_wrappers:
+    text = _strip_boxed(text)
+    text = _strip_tex_text_wrapper(text)
+
+  return text.strip()
+
+
 def score_completions(
     completions: Sequence[str], labels: Sequence[str]
 ) -> tuple[list[bool], list[bool]]:
@@ -105,8 +209,7 @@ def score_completions(
   )
   relaxed = [
       lmms_relaxed_correctness(
-          # The evaluator's response contract uses these exact answer tags.
-          chartqa_reward._extract_answer(completion),  # pylint: disable=protected-access
+          extract_lmms_final_answer(completion),
           labels,
       )
       for completion in completions

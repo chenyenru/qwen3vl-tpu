@@ -32,7 +32,7 @@ else
   DATASET_ID="${DATASET_ID:-HuggingFaceM4/ChartQA}"
   DATASET_CONFIG="${DATASET_CONFIG:-}"
   DATASET_SPLIT="${DATASET_SPLIT:-test}"
-  DATASET_FILES="${DATASET_FILES:-}"
+  DATASET_FILES="${DATASET_FILES:-$BUCKET_MOUNT/hf_cache/hub/datasets--HuggingFaceM4--ChartQA/snapshots/*/data/test-*.parquet}"
   IMAGE_SIZE="${IMAGE_SIZE:-512}"
   IMAGE_LONG_EDGE="${IMAGE_LONG_EDGE:-0}"
   PROMPT_LENGTH="${PROMPT_LENGTH:-768}"
@@ -54,6 +54,9 @@ MERGE_ON_WORKER_ZERO="${MERGE_ON_WORKER_ZERO:-1}"
 EVAL_MONITOR_ENABLED="${EVAL_MONITOR_ENABLED:-0}"
 EVAL_MONITOR_INTERVAL="${EVAL_MONITOR_INTERVAL:-12}"
 EVAL_COORDINATION_INTERVAL="${EVAL_COORDINATION_INTERVAL:-10}"
+EVAL_HEARTBEAT_TIMEOUT="${EVAL_HEARTBEAT_TIMEOUT:-120}"
+EVAL_STARTUP_TIMEOUT="${EVAL_STARTUP_TIMEOUT:-300}"
+EVAL_COORDINATOR_WORKERS="${EVAL_COORDINATOR_WORKERS:-$NUM_WORKERS}"
 EVAL_HBM_KILL_PCT="${EVAL_HBM_KILL_PCT:-96}"
 EVAL_RAM_KILL_PCT="${EVAL_RAM_KILL_PCT:-93}"
 EVAL_CPU_KILL_PCT="${EVAL_CPU_KILL_PCT:-95}"
@@ -62,6 +65,20 @@ EVAL_LAUNCH_VALIDATE_ONLY="${EVAL_LAUNCH_VALIDATE_ONLY:-0}"
 EVAL_WORKER_TARGET="${EVAL_WORKER_TARGET:-all}"
 EVAL_WORKER_COUNT="${EVAL_WORKER_COUNT:-$NUM_WORKERS}"
 EVAL_WORKER_INDEX_OFFSET="${EVAL_WORKER_INDEX_OFFSET:-0}"
+if [[ ! "$EVAL_WORKER_INDEX_OFFSET" =~ ^-?[0-9]+$ ]]; then
+  echo '[vanilla-eval] EVAL_WORKER_INDEX_OFFSET must be an integer' >&2
+  exit 2
+fi
+if (( EVAL_WORKER_INDEX_OFFSET < 0 )); then
+  default_validation_leader=0
+else
+  default_validation_leader="$EVAL_WORKER_INDEX_OFFSET"
+fi
+EVAL_INPUT_VALIDATION_LEADER_INDEX="${EVAL_INPUT_VALIDATION_LEADER_INDEX:-$default_validation_leader}"
+if [[ ! "$EVAL_INPUT_VALIDATION_LEADER_INDEX" =~ ^[0-9]+$ ]]; then
+  echo '[vanilla-eval] EVAL_INPUT_VALIDATION_LEADER_INDEX must be non-negative' >&2
+  exit 2
+fi
 HF_HOME="${HF_HOME:-$BUCKET_MOUNT/hf_cache}"
 HF_HUB_CACHE="${HF_HUB_CACHE:-$HF_HOME/hub}"
 HF_DATASETS_CACHE="${HF_DATASETS_CACHE:-$REMOTE_HOME/hf_datasets_cache}"
@@ -117,6 +134,9 @@ tar czf "$LOCAL_TARBALL" -C "$REPO_DIR" \
   qwen3vl \
   scripts/eval_chartqa_vanilla_passk.py \
   scripts/eval_resource_watchdog.sh \
+  scripts/run_eval_after_grpo.sh \
+  scripts/run_eval_chartqa_vanilla_passk.sh \
+  scripts/validate_passk_output.py \
   vendor/tunix/tunix
 
 cat >"$LOCAL_REMOTE_SCRIPT" <<EOF
@@ -137,12 +157,74 @@ if [[ "\${QWEN3VL_EVAL_VALIDATE_WORKER_ID_ONLY:-0}" == '1' ]]; then
   echo "[vanilla-eval] worker-id validation host=\$HN worker=\$WID logical_worker=\$LOGICAL_WID"
   exit 0
 fi
-exec 9>/tmp/qwen3vl_vanilla_eval.lock
-if ! flock -n 9; then
-  echo "[vanilla-eval] duplicate invocation on \$HN; existing evaluator wins"
-  exit 0
+read -r MOUNT_FSTYPE MOUNT_SOURCE MOUNT_TARGET < <(
+  findmnt -T '${BUCKET_MOUNT}' -n -o FSTYPE,SOURCE,TARGET
+)
+if [[ "\$MOUNT_FSTYPE" != 'fuse.gcsfuse' ]] || \
+   [[ "\$MOUNT_SOURCE" != '${GCS_BUCKET#gs://}' ]] || \
+   [[ "\$(realpath -m "\$MOUNT_TARGET")" != "\$(realpath -m '${BUCKET_MOUNT}')" ]]; then
+  echo "[vanilla-eval] ${BUCKET_MOUNT} is not ${GCS_BUCKET} gcsfuse on \$HN" >&2
+  exit 8
+fi
+MOUNT_REAL="\$(realpath -m '${BUCKET_MOUNT}')"
+for input_path in '${MODEL_PATH}' '${CHECKPOINT_DIR}'; do
+  input_real="\$(realpath -m "\$input_path")"
+  if [[ ! -e "\$input_path" ]] || [[ "\$input_real" != "\$MOUNT_REAL/"* ]]; then
+    echo "[vanilla-eval] ambiguous input outside declared mount: \$input_path" >&2
+    exit 8
+  fi
+done
+if [[ -n '${DATASET_FILES}' ]]; then
+  dataset_prefix='${DATASET_FILES%%\**}'
+  dataset_real="\$(realpath -m "\$dataset_prefix")"
+  if [[ "\$dataset_real" != "\$MOUNT_REAL/"* ]]; then
+    echo "[vanilla-eval] dataset files are outside declared mount" >&2
+    exit 8
+  fi
+  if ! compgen -G '${DATASET_FILES}' >/dev/null; then
+    echo "[vanilla-eval] dataset glob matched no files: ${DATASET_FILES}" >&2
+    exit 8
+  fi
 fi
 mkdir -p '${EVAL_GUARD_DIR}'
+PROBE='${EVAL_GUARD_DIR}/.mount-probe-'"\$WID"
+printf '%s\n' '${EVAL_ATTEMPT_ID}' >"\$PROBE"
+[[ "\$(cat "\$PROBE")" == '${EVAL_ATTEMPT_ID}' ]]
+rm -f "\$PROBE"
+if [[ "\${QWEN3VL_EVAL_PREFLIGHT_ONLY:-0}" == '1' ]]; then
+  echo "[vanilla-eval] storage preflight passed on \$HN"
+  exit 0
+fi
+FAILURE_MARKER='${EVAL_GUARD_DIR}/FAILURE-'"\$WID"
+report_wrapper_failure() {
+  local status=\$?
+  if [[ "\$status" -ne 0 && ! -f "\$FAILURE_MARKER" ]]; then
+    printf 'worker=%s time=%s reason=wrapper exited status=%s\n' \
+      "\$WID" "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\$status" \
+      >"\$FAILURE_MARKER"
+    printf 'worker=%s time=%s reason=peer failure\n' \
+      "\$WID" "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+      >'${SHARED_STOP_MARKER}'
+  fi
+}
+trap report_wrapper_failure EXIT
+exec 9>/tmp/qwen3vl_vanilla_eval.lock
+if ! flock -n 9; then
+  expected_lock='attempt=${EVAL_ATTEMPT_ID} run=${RUN_NAME} source=${SOURCE_REVISION}'
+  existing_lock="\$(cat /tmp/qwen3vl_vanilla_eval.lock.meta 2>/dev/null || true)"
+  existing_pid="\$(sed -n 's/.* pid=\\([0-9][0-9]*\\).*/\\1/p' \
+    /tmp/qwen3vl_vanilla_eval.lock.meta 2>/dev/null)"
+  if [[ "\$existing_lock" == "\$expected_lock pid=\$existing_pid" ]] && \
+     [[ -n "\$existing_pid" ]] && kill -0 "\$existing_pid" 2>/dev/null; then
+    echo "[vanilla-eval] exact duplicate invocation already running on \$HN"
+    exit 0
+  fi
+  echo "[vanilla-eval] conflicting evaluator lock on \$HN: \$existing_lock" >&2
+  exit 9
+fi
+printf 'attempt=%s run=%s source=%s pid=%s\n' \
+  '${EVAL_ATTEMPT_ID}' '${RUN_NAME}' '${SOURCE_REVISION}' "\$\$" \
+  >/tmp/qwen3vl_vanilla_eval.lock.meta
 # libtpu can leave this sentinel behind after a clean evaluator exit. Remove
 # only a stale, unowned sentinel; never disturb a live TPU process.
 if [[ -e /tmp/libtpu_lockfile ]] && ! sudo fuser /tmp/libtpu_lockfile >/dev/null 2>&1; then
@@ -190,6 +272,7 @@ set +e
   --local-output '/home/rebecca/lmms_eval/${RUN_NAME}/worker-'"\$WID" \
   --worker-index "\$LOGICAL_WID" \
   --worker-count '${EVAL_WORKER_COUNT}' \
+  --input-validation-leader-index '${EVAL_INPUT_VALIDATION_LEADER_INDEX}' \
   --total-shards '${TOTAL_SHARDS}' \
   --shard-stop '${SHARD_STOP}' \
   --num-candidates '${NUM_CANDIDATES}' \
@@ -199,6 +282,7 @@ set +e
   --source-revision '${SOURCE_REVISION}' \
   --tpu-region '${TPU_REGION}' \
   --input-bucket-uri '${GCS_BUCKET}' \
+  --input-mount '${BUCKET_MOUNT}' \
   --jax-cache-uri '${EVAL_JAX_CACHE_URI}' \
   --max-new-tokens '${MAX_NEW_TOKENS}' \
   --prompt-length '${PROMPT_LENGTH}' \
@@ -212,6 +296,8 @@ EVAL_PID=\$!
 # Failure propagation is mandatory even when resource watchdogs are disabled.
 coordination_loop() {
   local heartbeat='${EVAL_GUARD_DIR}/HEARTBEAT-'\$WID
+  local all_seen=0
+  local startup_deadline=\$((\$(date +%s) + ${EVAL_STARTUP_TIMEOUT}))
   while kill -0 "\$EVAL_PID" >/dev/null 2>&1; do
     printf 'worker=%s time=%s\n' "\$WID" "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
       >"\$heartbeat"
@@ -219,6 +305,35 @@ coordination_loop() {
        compgen -G '${EVAL_GUARD_DIR}/FAILURE-*' >/dev/null; then
       kill -TERM "\$EVAL_PID" >/dev/null 2>&1 || true
       return
+    fi
+    heartbeat_count="\$(find '${EVAL_GUARD_DIR}' -maxdepth 1 \
+      -name 'HEARTBEAT-*' -type f | wc -l)"
+    if (( all_seen == 0 && heartbeat_count >= ${EVAL_COORDINATOR_WORKERS} )); then
+      all_seen=1
+    elif (( all_seen == 0 && \$(date +%s) >= startup_deadline )); then
+      printf 'worker=%s time=%s reason=only %s/%s peer heartbeats arrived\n' \
+        "\$WID" "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        "\$heartbeat_count" '${EVAL_COORDINATOR_WORKERS}' >"\$FAILURE_MARKER"
+      cp "\$FAILURE_MARKER" '${SHARED_STOP_MARKER}'
+      kill -TERM "\$EVAL_PID" >/dev/null 2>&1 || true
+      return
+    fi
+    if (( all_seen == 1 )); then
+      now="\$(date +%s)"
+      for peer in '${EVAL_GUARD_DIR}'/HEARTBEAT-*; do
+        [[ -f "\$peer" ]] || continue
+        peer_id="\${peer##*-}"
+        [[ -f '${EVAL_GUARD_DIR}/DONE-'"\$peer_id" ]] && continue
+        mtime="\$(stat -c %Y "\$peer")"
+        if (( now - mtime > ${EVAL_HEARTBEAT_TIMEOUT} )); then
+          printf 'worker=%s time=%s reason=stale peer heartbeat peer=%s age=%s\n' \
+            "\$WID" "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            "\$peer_id" "\$((now - mtime))" >"\$FAILURE_MARKER"
+          cp "\$FAILURE_MARKER" '${SHARED_STOP_MARKER}'
+          kill -TERM "\$EVAL_PID" >/dev/null 2>&1 || true
+          return
+        fi
+      done
     fi
     sleep '${EVAL_COORDINATION_INTERVAL}'
   done
@@ -273,6 +388,7 @@ fi
 if [[ "\$WD_STATUS" -ne 0 ]]; then
   exit "\$WD_STATUS"
 fi
+rm -f /tmp/qwen3vl_vanilla_eval.lock.meta
 EOF
 chmod +x "$LOCAL_REMOTE_SCRIPT"
 bash -n "$LOCAL_REMOTE_SCRIPT"
@@ -314,6 +430,10 @@ echo "[vanilla-eval] verifying source closure on every worker"
 gcloud alpha compute tpus tpu-vm ssh "$TPU_SSH_TARGET" --zone="$ZONE" \
   --worker="$EVAL_WORKER_TARGET" --batch-size="$NUM_WORKERS" \
   --command="printf '%s  %s\n%s  %s\n' '$tarball_sha256' '$REMOTE_TARBALL' '$launcher_sha256' '$REMOTE_SCRIPT' | sha256sum --check --strict"
+echo "[vanilla-eval] verifying same-region gcsfuse inputs and guard writes"
+gcloud alpha compute tpus tpu-vm ssh "$TPU_SSH_TARGET" --zone="$ZONE" \
+  --worker="$EVAL_WORKER_TARGET" --batch-size="$NUM_WORKERS" \
+  --command="QWEN3VL_EVAL_PREFLIGHT_ONLY=1 bash '$REMOTE_SCRIPT'"
 
 set +e
 gcloud alpha compute tpus tpu-vm ssh "$TPU_SSH_TARGET" --zone="$ZONE" \
@@ -335,11 +455,11 @@ fi
 
 if [[ "$MERGE_ON_WORKER_ZERO" == "1" ]]; then
   for step in ${CHECKPOINT_STEPS//,/ }; do
-    marker="$GCS_OUTPUT/step_$(printf '%04d' "$step")/_SUCCESS"
-    if ! gcloud storage ls "$marker" >/dev/null 2>&1; then
-      echo "[vanilla-eval] missing merged marker: $marker" >&2
-      exit 4
-    fi
+    "$VENV_PYTHON" "$REPO_TOP/scripts/validate_passk_output.py" \
+      --gcs-output "$GCS_OUTPUT" \
+      --step "$step" \
+      --task "$EVAL_TASK" \
+      --source-revision "$SOURCE_REVISION"
   done
 fi
 echo "[vanilla-eval] complete: $GCS_OUTPUT"

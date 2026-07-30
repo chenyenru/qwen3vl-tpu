@@ -29,13 +29,12 @@ HF_HOME="${HF_HOME:-$BUCKET_MOUNT/hf_cache}"
 HF_HUB_CACHE="${HF_HUB_CACHE:-$HF_HOME/hub}"
 HF_DATASETS_CACHE="${HF_DATASETS_CACHE:-$REMOTE_HOME/hf_datasets_cache}"
 TPU_SSH_TARGET="${TPU_SSH_USER:-rebecca}@${TPU_NAME}"
+SOURCE_REVISION="${SOURCE_REVISION:-$(git -C "$REPO_TOP" rev-parse HEAD)}"
 
 FINAL_CHECKPOINT_DIR="$CHECKPOINT_DIR/$FINAL_CHECKPOINT_STEP"
 FINAL_CHECKPOINT_MARKER="$FINAL_CHECKPOINT_DIR/_CHECKPOINT_METADATA"
-FINAL_SUCCESS_MARKER="$GCS_OUTPUT/step_$(printf '%04d' "$FINAL_CHECKPOINT_STEP")/_SUCCESS"
 SMOKE_RUN_NAME="${EVAL_RUN_NAME}_smoke"
 SMOKE_GCS_OUTPUT="${GCS_OUTPUT}_smoke"
-SMOKE_SUCCESS_GLOB="$SMOKE_GCS_OUTPUT/step_$(printf '%04d' "$FINAL_CHECKPOINT_STEP")/shard_*/_SUCCESS"
 
 mkdir -p "$LOCAL_OUTPUT"
 WATCH_LOG="$LOCAL_OUTPUT/post_training_watcher.log"
@@ -53,9 +52,21 @@ echo "[post-eval] TPU=$TPU_NAME zone=$ZONE workers=$NUM_WORKERS"
 echo "[post-eval] final checkpoint=$FINAL_CHECKPOINT_DIR"
 echo "[post-eval] output=$GCS_OUTPUT"
 
-if gcloud storage ls "$FINAL_SUCCESS_MARKER" >/dev/null 2>&1; then
-  echo "[post-eval] final evaluation already complete: $FINAL_SUCCESS_MARKER"
+set +e
+"$VENV_PYTHON" "$REPO_TOP/scripts/validate_passk_output.py" \
+  --gcs-output "$GCS_OUTPUT" \
+  --step "$FINAL_CHECKPOINT_STEP" \
+  --task chartqa \
+  --source-revision "$SOURCE_REVISION"
+existing_status=$?
+set -e
+if [[ "$existing_status" -eq 0 ]]; then
+  echo "[post-eval] final evaluation already complete: $GCS_OUTPUT"
   exit 0
+fi
+if [[ "$existing_status" -ne 3 ]]; then
+  echo '[post-eval] existing evaluation output is invalid' >&2
+  exit "$existing_status"
 fi
 
 # Query every worker in one fan-out. Exact one-word status lines make the
@@ -103,41 +114,39 @@ done
 
 echo "[post-eval] training complete and checkpoint finalized; starting evaluation"
 
-# The smoke uses one logical shard per TPU host and deliberately skips merge.
-# Its per-shard _SUCCESS files make this stage retry-safe as well.
-smoke_count="$(gcloud storage ls "$SMOKE_SUCCESS_GLOB" 2>/dev/null | wc -l || true)"
-if [[ "$smoke_count" -ne "$SMOKE_SHARDS" ]]; then
-  echo "[post-eval] running all-worker smoke: shards=$SMOKE_SHARDS candidates=$SMOKE_CANDIDATES"
-  env \
-    TPU_NAME="$TPU_NAME" \
-    ZONE="$ZONE" \
-    TPU_SSH_USER="${TPU_SSH_USER:-rebecca}" \
-    NUM_WORKERS="$NUM_WORKERS" \
-    VENV_PYTHON="$VENV_PYTHON" \
-    HF_HOME="$HF_HOME" \
-    HF_HUB_CACHE="$HF_HUB_CACHE" \
-    HF_DATASETS_CACHE="$HF_DATASETS_CACHE" \
-    CHECKPOINT_DIR="$CHECKPOINT_DIR" \
-    CHECKPOINT_STEPS="$FINAL_CHECKPOINT_STEP" \
-    MODEL_PATH="$MODEL_PATH" \
-    TOTAL_SHARDS="$TOTAL_SHARDS" \
-    SHARD_STOP="$SMOKE_SHARDS" \
-    NUM_CANDIDATES="$SMOKE_CANDIDATES" \
-    ROLLOUT_ENGINE=vanilla \
-    CANDIDATE_SEED_STEP=0 \
-    MERGE_ON_WORKER_ZERO=0 \
-    RUN_NAME="$SMOKE_RUN_NAME" \
-    GCS_OUTPUT="$SMOKE_GCS_OUTPUT" \
-    LOCAL_OUTPUT="${LOCAL_OUTPUT}_smoke" \
-    bash "$REPO_TOP/scripts/run_eval_chartqa_vanilla_passk.sh"
+# The evaluator itself performs exact retry validation, so rerunning a
+# completed smoke is cheap and avoids unsafe marker counting.
+echo "[post-eval] running all-worker smoke: shards=$SMOKE_SHARDS candidates=$SMOKE_CANDIDATES"
+env \
+  TPU_NAME="$TPU_NAME" \
+  ZONE="$ZONE" \
+  TPU_SSH_USER="${TPU_SSH_USER:-rebecca}" \
+  NUM_WORKERS="$NUM_WORKERS" \
+  VENV_PYTHON="$VENV_PYTHON" \
+  HF_HOME="$HF_HOME" \
+  HF_HUB_CACHE="$HF_HUB_CACHE" \
+  HF_DATASETS_CACHE="$HF_DATASETS_CACHE" \
+  CHECKPOINT_DIR="$CHECKPOINT_DIR" \
+  CHECKPOINT_STEPS="$FINAL_CHECKPOINT_STEP" \
+  MODEL_PATH="$MODEL_PATH" \
+  TOTAL_SHARDS="$TOTAL_SHARDS" \
+  SHARD_STOP="$SMOKE_SHARDS" \
+  NUM_CANDIDATES="$SMOKE_CANDIDATES" \
+  ROLLOUT_ENGINE=vanilla \
+  CANDIDATE_SEED_STEP=0 \
+  MERGE_ON_WORKER_ZERO=0 \
+  RUN_NAME="$SMOKE_RUN_NAME" \
+  GCS_OUTPUT="$SMOKE_GCS_OUTPUT" \
+  LOCAL_OUTPUT="${LOCAL_OUTPUT}_smoke" \
+  bash "$REPO_TOP/scripts/run_eval_chartqa_vanilla_passk.sh"
 
-  smoke_count="$(gcloud storage ls "$SMOKE_SUCCESS_GLOB" 2>/dev/null | wc -l || true)"
-  if [[ "$smoke_count" -ne "$SMOKE_SHARDS" ]]; then
-    echo "[post-eval] smoke failed: found $smoke_count/$SMOKE_SHARDS shard markers" >&2
-    exit 7
-  fi
-fi
-echo "[post-eval] smoke passed: $smoke_count/$SMOKE_SHARDS shards"
+"$VENV_PYTHON" "$REPO_TOP/scripts/validate_passk_output.py" \
+  --gcs-output "$SMOKE_GCS_OUTPUT" \
+  --step "$FINAL_CHECKPOINT_STEP" \
+  --task chartqa \
+  --source-revision "$SOURCE_REVISION" \
+  --expected-shards "$SMOKE_SHARDS"
+echo "[post-eval] smoke passed: $SMOKE_SHARDS/$SMOKE_SHARDS shards"
 
 echo "[post-eval] running full ChartQA pass@${NUM_CANDIDATES}: shards=$TOTAL_SHARDS"
 env \
@@ -163,5 +172,9 @@ env \
   LOCAL_OUTPUT="$LOCAL_OUTPUT" \
   bash "$REPO_TOP/scripts/run_eval_chartqa_vanilla_passk.sh"
 
-gcloud storage ls "$FINAL_SUCCESS_MARKER" >/dev/null
-echo "[post-eval] complete at $(date -u +%Y-%m-%dT%H:%M:%SZ): $FINAL_SUCCESS_MARKER"
+"$VENV_PYTHON" "$REPO_TOP/scripts/validate_passk_output.py" \
+  --gcs-output "$GCS_OUTPUT" \
+  --step "$FINAL_CHECKPOINT_STEP" \
+  --task chartqa \
+  --source-revision "$SOURCE_REVISION"
+echo "[post-eval] complete at $(date -u +%Y-%m-%dT%H:%M:%SZ): $GCS_OUTPUT"

@@ -317,7 +317,7 @@ class VanillaEvaluatorContractTest(unittest.TestCase):
         ),
     ):
       with self.assertRaisesRegex(RuntimeError, 'different evaluation'):
-        evaluator._success_matches('gs://bucket/_SUCCESS', 'expected')
+        evaluator._read_success('gs://bucket/_SUCCESS', 'expected')
 
   def test_full_state_checkpoint_metadata_detection(self):
     self.assertTrue(evaluator._is_full_state_metadata({'model': {}, 'optimizer': {}}))
@@ -540,12 +540,16 @@ class VanillaEvaluatorContractTest(unittest.TestCase):
     with tempfile.TemporaryDirectory() as directory:
       with (
           mock.patch.object(evaluator, '_ensure_remote_manifest'),
-          mock.patch.object(evaluator, '_success_matches', return_value=True),
           mock.patch.object(
               evaluator,
-              '_download_text',
-              side_effect=[json.dumps(summary), '\n'.join(rows)],
+              '_read_success',
+              return_value={
+                  'evaluation_fingerprint': 'abc',
+                  'status': 'complete',
+                  'artifacts_sha256': {'summary.json': '0' * 64},
+              },
           ),
+          mock.patch.object(evaluator, '_load_validated_shard'),
       ):
         evaluator._evaluate_shard(
             args=args,
