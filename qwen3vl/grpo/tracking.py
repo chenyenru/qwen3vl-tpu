@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import dataclasses
 import json
 import logging
 import os
@@ -21,10 +22,47 @@ logger = logging.getLogger(__name__)
 
 RUN_MANIFEST_FILENAME = 'grpo_run_config.json'
 WANDB_RUN_ID_FILENAME = 'wandb_run_id.txt'
+WANDB_RUN_METADATA_FILENAME = 'wandb_run_metadata.json'
 WANDB_LOGGED_UNTIL_FILENAME = 'wandb_logged_until.txt'
+WANDB_RUN_METADATA_VERSION = 1
 FULL_STATE_ITEMS = frozenset({
     'model', 'optimizer', 'total_updates', 'rollout_step'
 })
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class WandbRunMetadata:
+  """Durable W&B identity stored beside the full-state checkpoints."""
+
+  run_id: str
+  project: str
+  entity: str | None
+  original_name: str | None
+  mode: str
+  url: str | None
+  schema_version: int = WANDB_RUN_METADATA_VERSION
+
+  def as_dict(self) -> dict[str, Any]:
+    return dataclasses.asdict(self)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class WandbRunSpec:
+  """Validated arguments for one fresh or resumed W&B initialization."""
+
+  run_id: str | None
+  project: str
+  entity: str | None
+  name: str | None
+  original_name: str | None
+  expected_url: str | None
+  mode: str
+  resume: str | None
+  resume_from: str | None
+  restored_step: int
+  known_logged_until: int | None
+  require_entity_match: bool
+  is_resume: bool
 
 
 def append_gradient_diagnostics(
@@ -71,6 +109,22 @@ def read_int_file(
     return None
 
 
+def _read_tracking_text_strict(
+    directory: str | os.PathLike[str] | None, filename: str
+) -> str | None:
+  """Read critical tracking metadata, distinguishing absent from unreadable."""
+  if not directory:
+    return None
+  path = os.path.join(os.fspath(directory), filename)
+  try:
+    with open(path, encoding='utf-8') as file:
+      return file.read().strip() or None
+  except FileNotFoundError:
+    return None
+  except OSError as error:
+    raise RuntimeError(f'Could not read tracking file {path}: {error}') from error
+
+
 def write_text_file(
     directory: str | os.PathLike[str], filename: str, value: str
 ) -> None:
@@ -88,75 +142,381 @@ def write_int_file(
   write_text_file(directory, filename, str(int(value)))
 
 
-def validate_wandb_append_only_resume(
-    *, enabled: bool, checkpoint_directory: str,
-    resume_directory: str | None, start_step: int,
-) -> int | None:
-  """Reject a W&B resume that could overwrite already logged history."""
-  if not enabled:
+def _read_json_object(
+    directory: str | os.PathLike[str] | None, filename: str
+) -> dict[str, Any] | None:
+  if not directory:
     return None
-  logged_until = read_int_file(
-      checkpoint_directory, WANDB_LOGGED_UNTIL_FILENAME
+  path = os.path.join(os.fspath(directory), filename)
+  try:
+    with open(path, encoding='utf-8') as file:
+      value = json.load(file)
+  except FileNotFoundError:
+    return None
+  except (OSError, json.JSONDecodeError) as error:
+    raise RuntimeError(f'Could not read metadata file {path}: {error}') from error
+  if not isinstance(value, dict):
+    raise RuntimeError(f'Metadata file {path} must contain a JSON object.')
+  return value
+
+
+def read_wandb_run_metadata(
+    directory: str | os.PathLike[str] | None,
+) -> WandbRunMetadata | None:
+  """Read and strictly validate structured W&B identity metadata."""
+  raw = _read_json_object(directory, WANDB_RUN_METADATA_FILENAME)
+  if raw is None:
+    return None
+  path = os.path.join(os.fspath(directory), WANDB_RUN_METADATA_FILENAME)
+  required = {
+      'schema_version', 'run_id', 'project', 'entity', 'original_name',
+      'mode', 'url',
+  }
+  if set(raw) != required:
+    raise RuntimeError(
+        f'W&B metadata {path} must contain exactly {sorted(required)}; '
+        f'found {sorted(raw)}.'
+    )
+  if raw['schema_version'] != WANDB_RUN_METADATA_VERSION:
+    raise RuntimeError(
+        f'W&B metadata {path} has unsupported schema_version='
+        f'{raw["schema_version"]!r}; expected {WANDB_RUN_METADATA_VERSION}.'
+    )
+  for field in ('run_id', 'project', 'mode'):
+    if not isinstance(raw[field], str) or not raw[field]:
+      raise RuntimeError(
+          f'W&B metadata {path} field {field!r} must be a non-empty string.'
+      )
+  for field in ('entity', 'original_name', 'url'):
+    if raw[field] is not None and not isinstance(raw[field], str):
+      raise RuntimeError(
+          f'W&B metadata {path} field {field!r} must be a string or null.'
+      )
+  metadata = WandbRunMetadata(**raw)
+  legacy_id = _read_tracking_text_strict(directory, WANDB_RUN_ID_FILENAME)
+  if legacy_id is not None and legacy_id != metadata.run_id:
+    raise RuntimeError(
+        f'W&B identity mismatch in {directory}: '
+        f'{WANDB_RUN_METADATA_FILENAME} has id {metadata.run_id!r}, while '
+        f'{WANDB_RUN_ID_FILENAME} has {legacy_id!r}.'
+    )
+  return metadata
+
+
+def _write_json_file(
+    directory: str | os.PathLike[str], filename: str, value: Any
+) -> None:
+  directory = os.fspath(directory)
+  os.makedirs(directory, exist_ok=True)
+  path = os.path.join(directory, filename)
+  temporary = f'{path}.tmp.{os.getpid()}'
+  try:
+    with open(temporary, 'w', encoding='utf-8') as file:
+      json.dump(value, file, indent=2, sort_keys=True, allow_nan=False)
+      file.write('\n')
+      file.flush()
+      os.fsync(file.fileno())
+    os.replace(temporary, path)
+  finally:
+    try:
+      os.unlink(temporary)
+    except FileNotFoundError:
+      pass
+
+
+def persist_wandb_run_metadata(
+    directory: str | os.PathLike[str], metadata: WandbRunMetadata
+) -> None:
+  """Persist structured identity plus the legacy text id, fail closed."""
+  existing = read_wandb_run_metadata(directory)
+  if existing is not None:
+    old_identity = (
+        existing.run_id, existing.project, existing.entity, existing.mode
+    )
+    new_identity = (
+        metadata.run_id, metadata.project, metadata.entity, metadata.mode
+    )
+    if old_identity != new_identity:
+      raise RuntimeError(
+          f'Refusing to change W&B identity in {directory}: '
+          f'{old_identity!r} != {new_identity!r}.'
+      )
+    if (
+        existing.original_name is not None
+        and metadata.original_name != existing.original_name
+    ):
+      raise RuntimeError(
+          f'Refusing to rename resumed W&B run {existing.run_id!r}: '
+          f'{existing.original_name!r} != {metadata.original_name!r}.'
+      )
+    if existing.url is not None and metadata.url != existing.url:
+      raise RuntimeError(
+          f'Refusing to change W&B URL for run {existing.run_id!r}: '
+          f'{existing.url!r} != {metadata.url!r}.'
+      )
+  # Write the compatibility id first. The structured file is authoritative
+  # once present and verifies the text id on every subsequent read.
+  write_text_file(directory, WANDB_RUN_ID_FILENAME, metadata.run_id)
+  _write_json_file(
+      directory, WANDB_RUN_METADATA_FILENAME, metadata.as_dict()
   )
+
+
+def _read_wandb_watermark(
+    directory: str | os.PathLike[str] | None,
+) -> int | None:
+  text = _read_tracking_text_strict(
+      directory, WANDB_LOGGED_UNTIL_FILENAME
+  )
+  if text is None:
+    return None
+  try:
+    step = int(text)
+  except ValueError as error:
+    raise RuntimeError(
+        f'Invalid {WANDB_LOGGED_UNTIL_FILENAME} in {directory}: {text!r}.'
+    ) from error
+  if step < 0:
+    raise RuntimeError(
+        f'Invalid negative W&B logged-step watermark in {directory}: {step}.'
+    )
+  return step
+
+
+def _identity_tuple(
+    metadata: WandbRunMetadata,
+) -> tuple[str, str, str | None, str]:
+  return metadata.run_id, metadata.project, metadata.entity, metadata.mode
+
+
+def resolve_wandb_run_spec(
+    config: TrainerConfig, *, restored_step: int
+) -> WandbRunSpec | None:
+  """Resolve W&B identity after full-state restoration, without network I/O."""
+  if not config.wandb_enabled:
+    return None
+  if restored_step < 0:
+    raise ValueError('restored_step must be non-negative.')
+
+  if not config.resume_from:
+    if restored_step:
+      raise RuntimeError(
+          'A nonzero restored_step requires QWEN3VL_RESUME_FROM.'
+      )
+    if config.wandb_rewind:
+      raise RuntimeError(
+          'QWEN3VL_WANDB_REWIND=1 applies only to checkpoint resumes.'
+      )
+    if config.wandb_resume not in (None, 'never'):
+      raise RuntimeError(
+          'Fresh training may not use WANDB_RESUME='
+          f'{config.wandb_resume!r}; leave it unset. Explicit WANDB_RUN_ID '
+          'values start with resume="never".'
+      )
+    existing = read_wandb_run_metadata(config.ckpt_dir)
+    legacy_id = _read_tracking_text_strict(
+        config.ckpt_dir, WANDB_RUN_ID_FILENAME
+    )
+    if existing is not None or legacy_id is not None:
+      raise RuntimeError(
+          f'Checkpoint destination {config.ckpt_dir} already has W&B '
+          'identity metadata. Set QWEN3VL_RESUME_FROM and resume a full-state '
+          'checkpoint instead of starting a second run.'
+      )
+    return WandbRunSpec(
+        run_id=config.wandb_run_id,
+        project=config.wandb_project,
+        entity=config.wandb_entity,
+        name=config.wandb_run_name,
+        original_name=config.wandb_run_name,
+        expected_url=None,
+        mode=config.wandb_mode,
+        resume='never' if config.wandb_run_id else None,
+        resume_from=None,
+        restored_step=0,
+        known_logged_until=None,
+        require_entity_match=config.wandb_entity is not None,
+        is_resume=False,
+    )
+
+  if restored_step != config.resume_from_step:
+    raise RuntimeError(
+        'Restored checkpoint counter does not match '
+        f'QWEN3VL_RESUME_FROM_STEP: {restored_step} != '
+        f'{config.resume_from_step}.'
+    )
+  if config.wandb_resume not in (None, 'must'):
+    raise RuntimeError(
+        'Checkpoint resume requires WANDB_RESUME to be unset or "must"; '
+        f'received {config.wandb_resume!r}. "allow" can silently create a '
+        'new W&B run.'
+    )
+
+  source = read_wandb_run_metadata(config.resume_from)
+  legacy_source = source is None
+  if source is None:
+    legacy_id = _read_tracking_text_strict(
+        config.resume_from, WANDB_RUN_ID_FILENAME
+    )
+    if legacy_id is None:
+      raise RuntimeError(
+          f'Checkpoint resume source {config.resume_from} has neither '
+          f'{WANDB_RUN_METADATA_FILENAME} nor {WANDB_RUN_ID_FILENAME}. '
+          'Set QWEN3VL_WANDB=0 or restore the original W&B identity metadata.'
+      )
+    # Old checkpoints recorded only the id. Use the launcher's explicit
+    # project/entity for the one-time migration; the resumed W&B run returns
+    # and persists the resolved entity and original display name.
+    source = WandbRunMetadata(
+        run_id=legacy_id,
+        project=config.wandb_project,
+        entity=config.wandb_entity,
+        original_name=None,
+        mode=config.wandb_mode,
+        url=None,
+    )
+
+  if config.wandb_run_id and config.wandb_run_id != source.run_id:
+    raise RuntimeError(
+        f'WANDB_RUN_ID={config.wandb_run_id!r} does not match resume source '
+        f'id {source.run_id!r}. The checkpoint source is authoritative.'
+    )
   if (
-      resume_directory
-      and logged_until is not None
-      and start_step < logged_until
+      config.wandb_project_explicit
+      and config.wandb_project != source.project
   ):
     raise RuntimeError(
-        'Refusing W&B resume that could overwrite old history: '
-        f'{WANDB_LOGGED_UNTIL_FILENAME} says step {logged_until} was already '
-        f'logged, but resume starts from checkpoint step {start_step}. Resume '
-        'from a checkpoint at or after the logged step, set QWEN3VL_WANDB=0, '
-        'or use a new WANDB_RUN_ID for a separate run.'
+        f'WANDB_PROJECT={config.wandb_project!r} does not match resume '
+        f'source project {source.project!r}.'
     )
-  return logged_until
-
-
-def resolve_wandb_identity(config: TrainerConfig) -> tuple[str | None, str]:
-  """Resolve stable W&B run identity without initializing the client."""
-  run_id = config.wandb_run_id
-  if config.wandb_enabled and run_id is None and config.resume_from:
-    same_directory = os.path.abspath(config.resume_from) == os.path.abspath(
-        config.ckpt_dir
+  if (
+      config.wandb_entity_explicit
+      and config.wandb_entity != source.entity
+  ):
+    raise RuntimeError(
+        f'WANDB_ENTITY={config.wandb_entity!r} does not match resume source '
+        f'entity {source.entity!r}.'
     )
-    if same_directory:
-      run_id = read_text_file(config.ckpt_dir, WANDB_RUN_ID_FILENAME)
-      if run_id is None:
+  if config.wandb_mode_explicit and config.wandb_mode != source.mode:
+    raise RuntimeError(
+        f'WANDB_MODE={config.wandb_mode!r} does not match resume source '
+        f'mode {source.mode!r}.'
+    )
+
+  destination = read_wandb_run_metadata(config.ckpt_dir)
+  destination_legacy_id = _read_tracking_text_strict(
+      config.ckpt_dir, WANDB_RUN_ID_FILENAME
+  )
+  if destination is not None:
+    if legacy_source:
+      if (
+          destination.run_id != source.run_id
+          or destination.project != source.project
+          or destination.mode != source.mode
+      ):
         raise RuntimeError(
-            'W&B resume requested from the same checkpoint directory, but no '
-            f'{WANDB_RUN_ID_FILENAME} exists in {config.ckpt_dir}. Set '
-            'WANDB_RUN_ID to the original W&B run id, or resume with '
-            'QWEN3VL_WANDB=0.'
+            f'W&B identity in destination {config.ckpt_dir} does not match '
+            f'legacy resume source {config.resume_from}: '
+            f'{_identity_tuple(destination)!r} != '
+            f'{_identity_tuple(source)!r}.'
         )
-    else:
-      run_id = config.wandb_run_name or config.run_id
-  resume = config.wandb_resume
-  if resume is None:
-    resume = 'must' if config.resume_from and run_id else 'allow'
-  return run_id, resume
+      # A prior retry may already have upgraded the destination from the
+      # legacy id-only source. Its server-verified entity and name are then
+      # more complete than the source's unknown values.
+      source = destination
+      legacy_source = False
+    elif _identity_tuple(destination) != _identity_tuple(source):
+      raise RuntimeError(
+          f'W&B identity in destination {config.ckpt_dir} does not match '
+          f'resume source {config.resume_from}: '
+          f'{_identity_tuple(destination)!r} != '
+          f'{_identity_tuple(source)!r}.'
+      )
+    elif (
+        source.url is not None
+        and destination.url is not None
+        and destination.url != source.url
+    ):
+      raise RuntimeError(
+          f'W&B URL in destination {config.ckpt_dir} does not match resume '
+          f'source {config.resume_from}: {destination.url!r} != '
+          f'{source.url!r}.'
+      )
+  if (
+      destination is None
+      and destination_legacy_id is not None
+      and destination_legacy_id != source.run_id
+  ):
+    raise RuntimeError(
+        f'{WANDB_RUN_ID_FILENAME} in destination {config.ckpt_dir} has '
+        f'{destination_legacy_id!r}, expected {source.run_id!r}.'
+    )
+
+  directories = {
+      os.path.abspath(os.fspath(config.resume_from)),
+      os.path.abspath(os.fspath(config.ckpt_dir)),
+  }
+  watermarks = [
+      value
+      for value in (
+          _read_wandb_watermark(directory) for directory in directories
+      )
+      if value is not None
+  ]
+  known_logged_until = max(watermarks, default=None)
+  if (
+      known_logged_until is not None
+      and known_logged_until > restored_step
+      and not config.wandb_rewind
+  ):
+    raise RuntimeError(
+        'Refusing W&B resume that would overlap append-only history: '
+        f'source/destination {WANDB_LOGGED_UNTIL_FILENAME} reaches step '
+        f'{known_logged_until}, but the restored checkpoint is step '
+        f'{restored_step}. Resume a checkpoint at or after that step, or '
+        'explicitly set QWEN3VL_WANDB_REWIND=1 to truncate the same run.'
+    )
+
+  return WandbRunSpec(
+      run_id=source.run_id,
+      project=source.project,
+      entity=source.entity,
+      name=None,
+      original_name=source.original_name,
+      expected_url=source.url,
+      mode=source.mode,
+      resume=None if config.wandb_rewind else 'must',
+      resume_from=(
+          f'{source.run_id}?_step={restored_step}'
+          if config.wandb_rewind else None
+      ),
+      restored_step=restored_step,
+      known_logged_until=known_logged_until,
+      require_entity_match=not legacy_source,
+      is_resume=True,
+  )
 
 
 def initialize_wandb(
     config: TrainerConfig,
     *,
     is_primary: bool,
-    run_id: str | None,
-    resume: str | None,
+    run_spec: WandbRunSpec | None,
     optimizer_updates_per_rollout: int,
 ) -> Any | None:
   """Initialize process-zero W&B logging with the stable metric schema."""
   if not config.wandb_enabled or not is_primary:
     return None
+  if run_spec is None:
+    raise RuntimeError('W&B is enabled but no validated run spec was supplied.')
   import wandb
 
-  wandb.init(
-      project=os.environ.get('WANDB_PROJECT', 'qwen3vl-grpo-verify'),
-      entity=os.environ.get('WANDB_ENTITY') or None,
-      name=config.wandb_run_name,
-      id=run_id,
-      resume=resume if run_id else None,
-      config={
+  init_kwargs = {
+      'project': run_spec.project,
+      'entity': run_spec.entity,
+      'name': run_spec.name,
+      'mode': run_spec.mode,
+      'config': {
           'model_size': config.model_size,
           'grpo_semantics': SEMANTICS_VERSION,
           'lr': config.learning_rate,
@@ -193,15 +553,82 @@ def initialize_wandb(
           'overfit': config.overfit,
           'rollout_fsdp': config.rollout_fsdp,
       },
-  )
-  wandb.define_metric('trainer_step')
-  wandb.define_metric('*', step_metric='trainer_step')
+  }
+  # W&B 0.28 requires resume and resume_from to be mutually exclusive.
+  if run_spec.resume is not None:
+    init_kwargs['resume'] = run_spec.resume
+  if run_spec.resume_from is not None:
+    init_kwargs['resume_from'] = run_spec.resume_from
+  else:
+    init_kwargs['id'] = run_spec.run_id
+  run = wandb.init(**init_kwargs)
   try:
-    write_text_file(config.ckpt_dir, WANDB_RUN_ID_FILENAME, wandb.run.id)
-  except OSError as error:
-    logger.warning(
-        '[wandb] failed to save run id in %s: %s', config.ckpt_dir, error
+    actual_id = str(run.id)
+    actual_project = str(run.project)
+    actual_entity = getattr(run, 'entity', None) or None
+    actual_name = getattr(run, 'name', None) or None
+    actual_url = getattr(run, 'url', None) or None
+    if actual_id != run_spec.run_id and run_spec.run_id is not None:
+      raise RuntimeError(
+          f'W&B initialized id {actual_id!r}, expected {run_spec.run_id!r}.'
+      )
+    if actual_project != run_spec.project:
+      raise RuntimeError(
+          f'W&B initialized project {actual_project!r}, expected '
+          f'{run_spec.project!r}.'
+      )
+    if run_spec.require_entity_match and actual_entity != run_spec.entity:
+      raise RuntimeError(
+          f'W&B initialized entity {actual_entity!r}, expected '
+          f'{run_spec.entity!r}.'
+      )
+    if (
+        run_spec.original_name is not None
+        and actual_name != run_spec.original_name
+    ):
+      raise RuntimeError(
+          f'W&B resumed run name {actual_name!r}, expected original name '
+          f'{run_spec.original_name!r}.'
+      )
+    if (
+        run_spec.expected_url is not None
+        and actual_url != run_spec.expected_url
+    ):
+      raise RuntimeError(
+          f'W&B resumed run URL {actual_url!r}, expected source URL '
+          f'{run_spec.expected_url!r}.'
+      )
+    if run_spec.is_resume:
+      # In wandb 0.28, Run.step is the step of the *next* log() call. A
+      # checkpoint at N therefore permits N+1; anything larger proves the
+      # remote history is ahead of the restored optimizer state.
+      next_wandb_step = int(run.step)
+      if next_wandb_step > run_spec.restored_step + 1:
+        raise RuntimeError(
+            f'W&B run {actual_id!r} is already at step '
+            f'{next_wandb_step - 1}, ahead of restored checkpoint step '
+            f'{run_spec.restored_step}. Set QWEN3VL_WANDB_REWIND=1 '
+            'explicitly to resume_from the checkpoint and truncate the '
+            'same run.'
+        )
+
+    metadata = WandbRunMetadata(
+        run_id=actual_id,
+        project=actual_project,
+        entity=actual_entity,
+        original_name=run_spec.original_name or actual_name,
+        mode=run_spec.mode,
+        url=actual_url,
     )
+    wandb.define_metric('trainer_step')
+    wandb.define_metric('*', step_metric='trainer_step')
+    persist_wandb_run_metadata(config.ckpt_dir, metadata)
+  except Exception:
+    try:
+      run.finish(exit_code=1)
+    except Exception:
+      logger.exception('[wandb] failed to finish after initialization error')
+    raise
   return wandb
 
 

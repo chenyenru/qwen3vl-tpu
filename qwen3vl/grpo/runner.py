@@ -81,7 +81,6 @@ CKPT_EVERY_N_STEPS = CONFIG.ckpt_every_n_steps
 DISABLE_CHECKPOINTS = CONFIG.disable_checkpoints
 WANDB_ENABLED = CONFIG.wandb_enabled
 WANDB_ENTROPY_EVERY_N_ROLLOUTS = CONFIG.wandb_entropy_every_n_rollouts
-WANDB_RUN_NAME = CONFIG.wandb_run_name
 WANDB_LOGGED_UNTIL_FILENAME = tracking.WANDB_LOGGED_UNTIL_FILENAME
 CKPT_DIR = CONFIG.ckpt_dir
 RESUME_FROM = CONFIG.resume_from
@@ -91,8 +90,6 @@ MESH_SHAPE = CONFIG.mesh_shape
 SYSTEM_PROMPT = CONFIG.system_prompt
 GRADIENT_DIAGNOSTICS_DIR = CONFIG.gradient_diagnostics_dir
 GRADIENT_DIAGNOSTICS_ENABLED = CONFIG.gradient_diagnostics_enabled
-
-WANDB_RUN_ID, WANDB_RESUME = tracking.resolve_wandb_identity(CONFIG)
 
 
 # ---------------------------------------------------------------------------
@@ -667,27 +664,36 @@ def main():
   if ckpt_mgr is None:
     logger.info('[checkpoint] disabled for this run')
 
-  tracking.validate_wandb_append_only_resume(
-      enabled=WANDB_ENABLED,
-      checkpoint_directory=CKPT_DIR,
-      resume_directory=RESUME_FROM,
-      start_step=start_step,
-  )
-
-  # Process zero owns the W&B client; every host still computes metrics.
-  wandb = tracking.initialize_wandb(
-      CONFIG,
-      is_primary=is_primary,
-      run_id=WANDB_RUN_ID,
-      resume=WANDB_RESUME,
-      optimizer_updates_per_rollout=optimizer_updates_per_outer_step,
-  )
+  # Resolve identity only after the full checkpoint has restored and its
+  # counter has been validated. Process zero owns the W&B client; every host
+  # waits on a host-only status gate so an init failure cannot strand peers in
+  # rollout or in the next TPU collective.
+  wandb = None
+  wandb_spec = None
+  wandb_init_error = None
+  if WANDB_ENABLED and is_primary:
+    try:
+      wandb_spec = tracking.resolve_wandb_run_spec(
+          CONFIG, restored_step=total_updates
+      )
+      wandb = tracking.initialize_wandb(
+          CONFIG,
+          is_primary=True,
+          run_spec=wandb_spec,
+          optimizer_updates_per_rollout=optimizer_updates_per_outer_step,
+      )
+    except Exception as error:  # Propagate through the coordination service.
+      wandb_init_error = error
+  if WANDB_ENABLED:
+    runtime_lib.coordinate_primary_initialization(
+        CONFIG, f'wandb_init_step_{total_updates}', wandb_init_error
+    )
   if wandb is not None:
     logger.info('[wandb] logging to project=%s name=%s id=%s resume=%s',
-                os.environ.get('WANDB_PROJECT', 'qwen3vl-grpo-verify'),
-                WANDB_RUN_NAME,
-                wandb.run.id if wandb.run is not None else WANDB_RUN_ID,
-                WANDB_RESUME if WANDB_RUN_ID else None)
+                wandb_spec.project,
+                wandb.run.name,
+                wandb.run.id,
+                wandb_spec.resume or wandb_spec.resume_from)
   # Continue the optimizer and rollout counters from the full checkpoint.
   if start_step:
     logger.info(

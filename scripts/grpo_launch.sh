@@ -29,6 +29,9 @@
 #   JAX_ENABLE_COMPILATION_CACHE=true  (set false for non-zero-base local meshes)
 #   RUN_NAME=qwen3vl_<size>_chartqa_grpo
 #   QWEN3VL_RESUME_FROM=<ckpt mgr dir>  QWEN3VL_RESUME_FROM_STEP=<int>
+#   QWEN3VL_WANDB_REWIND=1  (explicitly truncate same-run history to resume step)
+# W&B identity is stored in the checkpoint directory. RUN_NAME is never used
+# as a resume id; leave WANDB_RUN_ID and WANDB_RESUME unset for normal use.
 # ============================================================================
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/config.sh"
@@ -116,7 +119,7 @@ echo "[grpo] semantics=tunix-v1  iterations=$QWEN3VL_NUM_ITERATIONS  loss_agg=$Q
 echo "[grpo] N_prompts=$QWEN3VL_NUM_PROMPTS  G=$QWEN3VL_NUM_GENERATIONS  steps=$QWEN3VL_MAX_STEPS  lr=$QWEN3VL_LR  clip=$QWEN3VL_GRAD_CLIP  overfit=${QWEN3VL_OVERFIT:-0}"
 echo "[grpo] forced_vision_padding length=${QWEN3VL_FORCED_VISION_LENGTH:-off} windows=${QWEN3VL_FORCED_VISION_WINDOWS:-off} hw=${QWEN3VL_FORCED_VISION_HW:-off}"
 echo "[grpo] lr_warmup_steps=${QWEN3VL_LR_WARMUP_STEPS:-0}  kl_coeff=$QWEN3VL_KL_COEFF  clip_eps=[$QWEN3VL_CLIP_EPS_LOW,$QWEN3VL_CLIP_EPS_HIGH]  train_micro_batch_global=${QWEN3VL_TRAIN_MICRO_BATCH_SIZE:-all-prompts}"
-echo "[grpo] format_reward_weight=$QWEN3VL_FORMAT_REWARD  run_id=$QWEN3VL_RUN_ID  wandb_id=${WANDB_RUN_ID:-unset}  wandb_resume=${WANDB_RESUME:-allow}"
+echo "[grpo] format_reward_weight=$QWEN3VL_FORMAT_REWARD  run_id=$QWEN3VL_RUN_ID  wandb_id=${WANDB_RUN_ID:-auto}  wandb_resume=${WANDB_RESUME:-auto-safe}"
 echo "[grpo] ckpt=$QWEN3VL_CKPT_DIR"
 echo "[grpo] checkpointing_disabled=$QWEN3VL_DISABLE_CHECKPOINTS"
 echo "[grpo] ssh_batch_size=$QWEN3VL_SSH_BATCH_SIZE"
@@ -268,17 +271,16 @@ for name in \
     echo "[grpo] ${name}=${!name}"
   fi
 done
-# Only forward WANDB_API_KEY when it's set in the launch env; otherwise leave it
-# unset on the workers so wandb falls back to ~/.netrc (from `wandb login` on
-# worker 0). Forcing an empty value would clobber that netrc lookup.
-WANDB_KEY_EXPORT=""
+# Never embed credentials in the generated all-worker command. W&B runs only
+# on process 0 and reads that worker's ~/.netrc, provisioned by `wandb login`.
 if [ -n "${WANDB_API_KEY:-}" ]; then
-  WANDB_KEY_EXPORT="export WANDB_API_KEY='${WANDB_API_KEY}';"
-  echo "[grpo] WANDB_API_KEY forwarded from launch env"
+  echo "[grpo] WANDB_API_KEY is not forwarded; using worker-0 ~/.netrc"
+  unset WANDB_API_KEY
 fi
 
 REMOTE_CMD="set -uo pipefail; \
   unset QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE; \
+  unset WANDB_API_KEY; \
   if [ ! -r '${QWEN3VL_MODEL_DIR}/config.json' ]; then echo '[grpo] model config preflight failed: ${QWEN3VL_MODEL_DIR}' >&2; exit 2; fi; \
   if [ ! -r '${QWEN3VL_MODEL_DIR}/model.safetensors.index.json' ] && [ ! -r '${QWEN3VL_MODEL_DIR}/model.safetensors' ]; then echo '[grpo] model weights preflight failed: ${QWEN3VL_MODEL_DIR}' >&2; exit 2; fi; \
   export TUNIX_JAX_DISTRIBUTED_AUTO_INIT=1; \
@@ -323,12 +325,12 @@ REMOTE_CMD="set -uo pipefail; \
   export XLA_FLAGS='${XLA_FLAGS:-}'; \
   export QWEN3VL_WANDB='${QWEN3VL_WANDB:-0}'; \
   export QWEN3VL_WANDB_ENTROPY_EVERY_N_ROLLOUTS='${QWEN3VL_WANDB_ENTROPY_EVERY_N_ROLLOUTS:-10}'; \
-  ${WANDB_KEY_EXPORT} \
-  export WANDB_PROJECT='${WANDB_PROJECT:-qwen3vl-grpo-verify}'; \
+  export QWEN3VL_WANDB_REWIND='${QWEN3VL_WANDB_REWIND:-0}'; \
+  export WANDB_PROJECT='${WANDB_PROJECT:-}'; \
   export WANDB_ENTITY='${WANDB_ENTITY:-}'; \
-  export WANDB_MODE='${WANDB_MODE:-online}'; \
+  export WANDB_MODE='${WANDB_MODE:-}'; \
   export WANDB_RUN_ID='${WANDB_RUN_ID:-}'; \
-  export WANDB_RESUME='${WANDB_RESUME:-allow}'; \
+  export WANDB_RESUME='${WANDB_RESUME:-}'; \
   export RUN_NAME='${RUN_NAME:-qwen3vl-grpo}'; \
   export QWEN3VL_RUN_ID='${QWEN3VL_RUN_ID}'; \
   export QWEN3VL_RUN_SAFE='${RUN_SAFE}'; \

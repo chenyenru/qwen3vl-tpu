@@ -158,9 +158,6 @@ else
   export QWEN3VL_WANDB=1
 fi
 export QWEN3VL_WANDB_ENTROPY_EVERY_N_ROLLOUTS=10
-export WANDB_PROJECT="${WANDB_PROJECT:-qwen3vl-grpo-verify}"
-export WANDB_RUN_ID="${WANDB_RUN_ID:-$RUN_NAME}"
-export WANDB_RESUME="${WANDB_RESUME:-allow}"
 
 echo "[chartqa-v5p128] mode=$chartqa_run_mode engine=vanilla topology=16x4 global_prompts=256 G=8 global_completions=2048"
 echo "[chartqa-v5p128] train_micro_global=128 updates_per_rollout=2 rollout_chunk_local=1"

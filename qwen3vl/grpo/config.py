@@ -193,6 +193,13 @@ class TrainerConfig:
   wandb_enabled: bool
   wandb_entropy_every_n_rollouts: int
   wandb_resume: str | None
+  wandb_rewind: bool
+  wandb_project: str
+  wandb_project_explicit: bool
+  wandb_entity: str | None
+  wandb_entity_explicit: bool
+  wandb_mode: str
+  wandb_mode_explicit: bool
   wandb_run_name: str
   wandb_run_id: str | None
   run_id: str
@@ -327,7 +334,14 @@ class TrainerConfig:
         wandb_entropy_every_n_rollouts=int(
             env.get('QWEN3VL_WANDB_ENTROPY_EVERY_N_ROLLOUTS', '10')
         ),
-        wandb_resume=env.get('WANDB_RESUME'),
+        wandb_resume=env.get('WANDB_RESUME') or None,
+        wandb_rewind=_bool(env, 'QWEN3VL_WANDB_REWIND'),
+        wandb_project=env.get('WANDB_PROJECT') or 'qwen3vl-grpo-verify',
+        wandb_project_explicit=bool(env.get('WANDB_PROJECT')),
+        wandb_entity=env.get('WANDB_ENTITY') or None,
+        wandb_entity_explicit=bool(env.get('WANDB_ENTITY')),
+        wandb_mode=env.get('WANDB_MODE') or 'online',
+        wandb_mode_explicit=bool(env.get('WANDB_MODE')),
         wandb_run_name=env.get('RUN_NAME', 'qwen3vl-grpo'),
         wandb_run_id=env.get('WANDB_RUN_ID') or None,
         run_id=env.get('QWEN3VL_RUN_ID', 'default'),
@@ -473,6 +487,20 @@ class TrainerConfig:
     if self.wandb_entropy_every_n_rollouts < 0:
       raise ValueError(
           'QWEN3VL_WANDB_ENTROPY_EVERY_N_ROLLOUTS must be non-negative.'
+      )
+    if self.wandb_resume not in (None, 'allow', 'never', 'must'):
+      raise ValueError(
+          'WANDB_RESUME must be unset, "allow", "never", or "must".'
+      )
+    if not self.wandb_project:
+      raise ValueError('WANDB_PROJECT must be non-empty.')
+    if self.wandb_mode not in ('online', 'offline', 'disabled', 'shared'):
+      raise ValueError(
+          'WANDB_MODE must be online, offline, disabled, or shared.'
+      )
+    if self.wandb_rewind and not self.resume_from:
+      raise ValueError(
+          'QWEN3VL_WANDB_REWIND=1 requires QWEN3VL_RESUME_FROM.'
       )
     if self.data_shuffle_seed is not None and self.data_shuffle_seed < 0:
       raise ValueError('QWEN3VL_DATA_SHUFFLE_SEED must be non-negative.')

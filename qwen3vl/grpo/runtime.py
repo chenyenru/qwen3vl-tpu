@@ -765,6 +765,52 @@ def host_barrier(
   )
 
 
+def coordinate_primary_initialization(
+    config: TrainerConfig,
+    phase: str,
+    primary_error: BaseException | None,
+) -> None:
+  """Publish a process-0 initialization outcome before any host proceeds."""
+  process_index = jax.process_index()
+  if process_index != 0 and primary_error is not None:
+    raise ValueError('Only process 0 may publish an initialization error.')
+  if jax.process_count() == 1:
+    if primary_error is not None:
+      raise RuntimeError(
+          f'Primary initialization phase {phase!r} failed: '
+          f'{type(primary_error).__name__}: {primary_error}'
+      ) from primary_error
+    return
+
+  client = jax_distributed.global_state.client
+  if client is None:
+    raise RuntimeError(
+        f'Multi-host run has no distributed client during {phase!r}.'
+    )
+  timeout_ms = int(
+      os.environ.get('QWEN3VL_MODEL_LOAD_BARRIER_TIMEOUT_MS', '180000')
+  )
+  prefix = f'{config.run_id}_{phase}'
+  status_key = f'{prefix}_primary_status'
+  if process_index == 0:
+    payload = {
+        'ok': primary_error is None,
+        'error': (
+            None if primary_error is None
+            else f'{type(primary_error).__name__}: {primary_error}'
+        ),
+    }
+    client.key_value_set(status_key, json.dumps(payload))
+  client.wait_at_barrier(f'{prefix}_status_ready', timeout_ms)
+  raw_status = client.blocking_key_value_get(status_key, timeout_ms)
+  status = json.loads(raw_status)
+  if not status.get('ok'):
+    raise RuntimeError(
+        f'Primary initialization phase {phase!r} failed: '
+        f'{status.get("error") or "unknown error"}.'
+    ) from primary_error
+
+
 def post_rollout_barrier(config: TrainerConfig, step: int) -> float:
   """Mandatory host barrier between eager rollout and global collectives."""
   if jax.process_count() == 1:

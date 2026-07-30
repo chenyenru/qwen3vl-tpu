@@ -1,0 +1,430 @@
+"""Tests for append-only, same-run W&B checkpoint continuation."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import sys
+import types
+
+import pytest
+
+from qwen3vl.grpo import config as config_lib
+from qwen3vl.grpo import runtime
+from qwen3vl.grpo import tracking
+
+
+def _config(tmp_path, **changes):
+  config = config_lib.TrainerConfig.from_env({})
+  return dataclasses.replace(
+      config,
+      wandb_enabled=True,
+      ckpt_dir=str(tmp_path / 'destination'),
+      **changes,
+  )
+
+
+def _metadata(
+    *,
+    run_id='original-id',
+    project='project',
+    entity='entity',
+    original_name='original-name',
+):
+  return tracking.WandbRunMetadata(
+      run_id=run_id,
+      project=project,
+      entity=entity,
+      original_name=original_name,
+      mode='online',
+      url=f'https://wandb.example/{entity}/{project}/{run_id}',
+  )
+
+
+def _resume_config(tmp_path, **changes):
+  source = tmp_path / 'source'
+  tracking.persist_wandb_run_metadata(source, _metadata())
+  defaults = dict(
+      resume_from=str(source),
+      resume_from_step=4,
+      wandb_project='project',
+      wandb_project_explicit=True,
+      wandb_entity='entity',
+      wandb_entity_explicit=True,
+      wandb_run_name='new-launch-name',
+  )
+  defaults.update(changes)
+  return _config(tmp_path, **defaults)
+
+
+def test_metadata_round_trip_retains_legacy_id(tmp_path) -> None:
+  metadata = _metadata()
+  tracking.persist_wandb_run_metadata(tmp_path, metadata)
+  assert tracking.read_wandb_run_metadata(tmp_path) == metadata
+  assert (
+      tmp_path / tracking.WANDB_RUN_ID_FILENAME
+  ).read_text().strip() == metadata.run_id
+  raw = json.loads(
+      (tmp_path / tracking.WANDB_RUN_METADATA_FILENAME).read_text()
+  )
+  assert raw['schema_version'] == 1
+  assert raw['original_name'] == 'original-name'
+
+
+def test_metadata_rejects_legacy_id_disagreement(tmp_path) -> None:
+  tracking.persist_wandb_run_metadata(tmp_path, _metadata())
+  tracking.write_text_file(
+      tmp_path, tracking.WANDB_RUN_ID_FILENAME, 'different-id'
+  )
+  with pytest.raises(RuntimeError, match='identity mismatch'):
+    tracking.read_wandb_run_metadata(tmp_path)
+
+
+def test_fresh_explicit_id_uses_never_and_not_run_name(tmp_path) -> None:
+  config = _config(
+      tmp_path, wandb_run_id='explicit-id', wandb_run_name='display-name'
+  )
+  spec = tracking.resolve_wandb_run_spec(config, restored_step=0)
+  assert spec is not None
+  assert spec.run_id == 'explicit-id'
+  assert spec.name == 'display-name'
+  assert spec.resume == 'never'
+
+  automatic = dataclasses.replace(config, wandb_run_id=None)
+  automatic_spec = tracking.resolve_wandb_run_spec(
+      automatic, restored_step=0
+  )
+  assert automatic_spec is not None
+  assert automatic_spec.run_id is None
+  assert automatic_spec.resume is None
+
+
+def test_cross_directory_resume_uses_source_identity_and_name(tmp_path) -> None:
+  config = _resume_config(tmp_path)
+  spec = tracking.resolve_wandb_run_spec(config, restored_step=4)
+  assert spec is not None
+  assert spec.run_id == 'original-id'
+  assert spec.project == 'project'
+  assert spec.entity == 'entity'
+  assert spec.original_name == 'original-name'
+  assert spec.name is None
+  assert spec.resume == 'must'
+  assert spec.resume_from is None
+
+
+def test_chained_resume_keeps_one_identity_across_destinations(tmp_path) -> None:
+  first_config = _resume_config(tmp_path)
+  first_spec = tracking.resolve_wandb_run_spec(
+      first_config, restored_step=4
+  )
+  assert first_spec is not None
+  tracking.persist_wandb_run_metadata(
+      first_config.ckpt_dir, _metadata()
+  )
+  tracking.write_int_file(
+      first_config.ckpt_dir, tracking.WANDB_LOGGED_UNTIL_FILENAME, 8
+  )
+
+  second_destination = tmp_path / 'second-destination'
+  second_config = dataclasses.replace(
+      first_config,
+      resume_from=first_config.ckpt_dir,
+      resume_from_step=8,
+      ckpt_dir=str(second_destination),
+      wandb_run_name='another-new-name',
+  )
+  second_spec = tracking.resolve_wandb_run_spec(
+      second_config, restored_step=8
+  )
+  assert second_spec is not None
+  assert second_spec.run_id == first_spec.run_id == 'original-id'
+  assert second_spec.original_name == 'original-name'
+  assert second_spec.name is None
+  assert second_spec.resume == 'must'
+
+
+@pytest.mark.parametrize(
+    ('change', 'message'),
+    [
+        ({'wandb_run_id': 'wrong'}, 'WANDB_RUN_ID'),
+        ({'wandb_project': 'wrong'}, 'WANDB_PROJECT'),
+        ({'wandb_entity': 'wrong'}, 'WANDB_ENTITY'),
+        (
+            {'wandb_mode': 'offline', 'wandb_mode_explicit': True},
+            'WANDB_MODE',
+        ),
+    ],
+)
+def test_resume_rejects_explicit_identity_mismatch(
+    tmp_path, change, message
+) -> None:
+  config = _resume_config(tmp_path, **change)
+  with pytest.raises(RuntimeError, match=message):
+    tracking.resolve_wandb_run_spec(config, restored_step=4)
+
+
+def test_resume_rejects_destination_identity_mismatch(tmp_path) -> None:
+  config = _resume_config(tmp_path)
+  tracking.persist_wandb_run_metadata(
+      config.ckpt_dir, _metadata(run_id='other-id')
+  )
+  with pytest.raises(RuntimeError, match='destination'):
+    tracking.resolve_wandb_run_spec(config, restored_step=4)
+
+
+def test_legacy_source_accepts_server_verified_destination_on_retry(
+    tmp_path,
+) -> None:
+  source = tmp_path / 'source'
+  tracking.write_text_file(
+      source, tracking.WANDB_RUN_ID_FILENAME, 'original-id'
+  )
+  config = _config(
+      tmp_path,
+      resume_from=str(source),
+      resume_from_step=4,
+      wandb_project='project',
+      wandb_project_explicit=True,
+      wandb_run_name='retry-name',
+  )
+  tracking.persist_wandb_run_metadata(config.ckpt_dir, _metadata())
+  spec = tracking.resolve_wandb_run_spec(config, restored_step=4)
+  assert spec is not None
+  assert spec.entity == 'entity'
+  assert spec.original_name == 'original-name'
+  assert spec.require_entity_match
+
+
+def test_resume_checks_source_and_destination_watermarks(tmp_path) -> None:
+  config = _resume_config(tmp_path)
+  tracking.write_int_file(
+      config.resume_from, tracking.WANDB_LOGGED_UNTIL_FILENAME, 5
+  )
+  tracking.write_int_file(
+      config.ckpt_dir, tracking.WANDB_LOGGED_UNTIL_FILENAME, 7
+  )
+  with pytest.raises(RuntimeError, match='step 7'):
+    tracking.resolve_wandb_run_spec(config, restored_step=4)
+
+  rewind_config = dataclasses.replace(config, wandb_rewind=True)
+  spec = tracking.resolve_wandb_run_spec(rewind_config, restored_step=4)
+  assert spec is not None
+  assert spec.known_logged_until == 7
+  assert spec.resume is None
+  assert spec.resume_from == 'original-id?_step=4'
+
+
+def test_resume_rejects_malformed_watermark(tmp_path) -> None:
+  config = _resume_config(tmp_path)
+  tracking.write_text_file(
+      config.resume_from, tracking.WANDB_LOGGED_UNTIL_FILENAME, 'not-an-int'
+  )
+  with pytest.raises(RuntimeError, match='Invalid wandb_logged_until'):
+    tracking.resolve_wandb_run_spec(config, restored_step=4)
+
+
+@pytest.mark.parametrize('resume', ['allow', 'never'])
+def test_checkpoint_resume_rejects_non_must_policy(tmp_path, resume) -> None:
+  config = _resume_config(tmp_path, wandb_resume=resume)
+  with pytest.raises(RuntimeError, match='unset or "must"'):
+    tracking.resolve_wandb_run_spec(config, restored_step=4)
+
+
+class _FakeRun:
+  def __init__(
+      self,
+      *,
+      run_id,
+      project,
+      entity,
+      name,
+      step,
+      url='https://wandb.example/entity/project/original-id',
+  ):
+    self.id = run_id
+    self.project = project
+    self.entity = entity
+    self.name = name
+    self.step = step
+    self.url = url
+    self.finished = []
+
+  def finish(self, exit_code=None):
+    self.finished.append(exit_code)
+
+
+class _FakeWandb(types.SimpleNamespace):
+  def __init__(self, run):
+    super().__init__()
+    self.run = run
+    self.init_kwargs = None
+    self.metrics = []
+
+  def init(self, **kwargs):
+    self.init_kwargs = kwargs
+    return self.run
+
+  def define_metric(self, *args, **kwargs):
+    self.metrics.append((args, kwargs))
+
+
+def test_initialize_allows_next_step_n_plus_one_and_persists_metadata(
+    tmp_path, monkeypatch
+) -> None:
+  config = _resume_config(tmp_path)
+  spec = tracking.resolve_wandb_run_spec(config, restored_step=4)
+  fake_run = _FakeRun(
+      run_id='original-id',
+      project='project',
+      entity='entity',
+      name='original-name',
+      step=5,
+  )
+  fake_wandb = _FakeWandb(fake_run)
+  monkeypatch.setitem(sys.modules, 'wandb', fake_wandb)
+
+  result = tracking.initialize_wandb(
+      config,
+      is_primary=True,
+      run_spec=spec,
+      optimizer_updates_per_rollout=2,
+  )
+
+  assert result is fake_wandb
+  assert fake_wandb.init_kwargs['id'] == 'original-id'
+  assert fake_wandb.init_kwargs['name'] is None
+  assert fake_wandb.init_kwargs['resume'] == 'must'
+  assert 'resume_from' not in fake_wandb.init_kwargs
+  persisted = tracking.read_wandb_run_metadata(config.ckpt_dir)
+  assert persisted is not None
+  assert persisted.run_id == 'original-id'
+  assert persisted.original_name == 'original-name'
+  assert persisted.url == _metadata().url
+
+
+def test_initialize_rejects_remote_history_ahead_of_checkpoint(
+    tmp_path, monkeypatch
+) -> None:
+  config = _resume_config(tmp_path)
+  spec = tracking.resolve_wandb_run_spec(config, restored_step=4)
+  fake_run = _FakeRun(
+      run_id='original-id',
+      project='project',
+      entity='entity',
+      name='original-name',
+      step=8,
+  )
+  monkeypatch.setitem(sys.modules, 'wandb', _FakeWandb(fake_run))
+  with pytest.raises(RuntimeError, match='already at step 7'):
+    tracking.initialize_wandb(
+        config,
+        is_primary=True,
+        run_spec=spec,
+        optimizer_updates_per_rollout=2,
+    )
+  assert fake_run.finished == [1]
+  assert not (
+      tmp_path / 'destination' / tracking.WANDB_RUN_METADATA_FILENAME
+  ).exists()
+
+
+def test_initialize_explicit_rewind_uses_resume_from(
+    tmp_path, monkeypatch
+) -> None:
+  config = _resume_config(tmp_path, wandb_rewind=True)
+  spec = tracking.resolve_wandb_run_spec(config, restored_step=4)
+  fake_run = _FakeRun(
+      run_id='original-id',
+      project='project',
+      entity='entity',
+      name='original-name',
+      step=5,
+  )
+  fake_wandb = _FakeWandb(fake_run)
+  monkeypatch.setitem(sys.modules, 'wandb', fake_wandb)
+  tracking.initialize_wandb(
+      config,
+      is_primary=True,
+      run_spec=spec,
+      optimizer_updates_per_rollout=2,
+  )
+  assert 'resume' not in fake_wandb.init_kwargs
+  assert 'id' not in fake_wandb.init_kwargs
+  assert fake_wandb.init_kwargs['resume_from'] == 'original-id?_step=4'
+
+
+@pytest.mark.parametrize(
+    ('attribute', 'value', 'message'),
+    [
+        ('id', 'different-id', 'initialized id'),
+        ('project', 'different-project', 'initialized project'),
+        ('entity', 'different-entity', 'initialized entity'),
+        ('url', 'https://different-url', 'resumed run URL'),
+    ],
+)
+def test_rewind_rejects_returned_identity_drift(
+    tmp_path, monkeypatch, attribute, value, message
+) -> None:
+  config = _resume_config(tmp_path, wandb_rewind=True)
+  spec = tracking.resolve_wandb_run_spec(config, restored_step=4)
+  fake_run = _FakeRun(
+      run_id='original-id',
+      project='project',
+      entity='entity',
+      name='original-name',
+      step=5,
+  )
+  setattr(fake_run, attribute, value)
+  monkeypatch.setitem(sys.modules, 'wandb', _FakeWandb(fake_run))
+  with pytest.raises(RuntimeError, match=message):
+    tracking.initialize_wandb(
+        config,
+        is_primary=True,
+        run_spec=spec,
+        optimizer_updates_per_rollout=2,
+    )
+  assert fake_run.finished == [1]
+
+
+class _FakeCoordinationClient:
+  def __init__(self, status=None):
+    self.values = {}
+    if status is not None:
+      self.values['run_wandb_init_primary_status'] = json.dumps(status)
+    self.barriers = []
+
+  def key_value_set(self, key, value):
+    self.values[key] = value
+
+  def wait_at_barrier(self, name, timeout_ms):
+    self.barriers.append((name, timeout_ms))
+
+  def blocking_key_value_get(self, key, timeout_ms):
+    return self.values[key]
+
+
+def test_primary_wandb_failure_is_published_to_all_hosts(monkeypatch) -> None:
+  config = config_lib.TrainerConfig.from_env({'QWEN3VL_RUN_ID': 'run'})
+  client = _FakeCoordinationClient()
+  monkeypatch.setattr(runtime.jax, 'process_count', lambda: 2)
+  monkeypatch.setattr(runtime.jax, 'process_index', lambda: 0)
+  monkeypatch.setattr(runtime.jax_distributed.global_state, 'client', client)
+  with pytest.raises(RuntimeError, match='login failed'):
+    runtime.coordinate_primary_initialization(
+        config, 'wandb_init', ValueError('login failed')
+    )
+  assert json.loads(
+      client.values['run_wandb_init_primary_status']
+  ) == {'ok': False, 'error': 'ValueError: login failed'}
+
+  peer_client = _FakeCoordinationClient(
+      {'ok': False, 'error': 'ValueError: login failed'}
+  )
+  monkeypatch.setattr(runtime.jax, 'process_index', lambda: 1)
+  monkeypatch.setattr(
+      runtime.jax_distributed.global_state, 'client', peer_client
+  )
+  with pytest.raises(RuntimeError, match='login failed'):
+    runtime.coordinate_primary_initialization(
+        config, 'wandb_init', None
+    )

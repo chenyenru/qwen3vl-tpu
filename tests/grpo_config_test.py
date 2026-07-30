@@ -32,6 +32,12 @@ def test_defaults_are_fixed_tunix_v1() -> None:
   assert not config.vllm_global_mesh
   assert config.train_seq_len_buckets == (1536,)
   assert not config.completion_grad_memory_probe
+  assert config.wandb_project == 'qwen3vl-grpo-verify'
+  assert not config.wandb_project_explicit
+  assert config.wandb_entity is None
+  assert not config.wandb_entity_explicit
+  assert config.wandb_mode == 'online'
+  assert not config.wandb_mode_explicit
 
 
 def test_sequence_length_buckets_parse_auto_and_explicit() -> None:
@@ -52,6 +58,17 @@ def test_sequence_length_buckets_parse_auto_and_explicit() -> None:
       'QWEN3VL_TRAIN_SEQ_LEN_BUCKETS': '1024,4096,17152',
   })
   assert explicit.train_seq_len_buckets == (1024, 4096, 17152)
+
+
+def test_wandb_identity_overrides_track_explicit_values() -> None:
+  config = config_lib.TrainerConfig.from_env({
+      'WANDB_PROJECT': 'project',
+      'WANDB_ENTITY': 'entity',
+      'WANDB_MODE': 'offline',
+  })
+  assert config.wandb_project_explicit
+  assert config.wandb_entity_explicit
+  assert config.wandb_mode_explicit
 
 
 def test_completion_grad_memory_probe_parses_configured_buckets() -> None:
@@ -237,11 +254,15 @@ def test_same_directory_wandb_resume_requires_persisted_id(tmp_path) -> None:
       resume_from_step=4,
   )
   with pytest.raises(RuntimeError, match='wandb_run_id.txt'):
-    tracking.resolve_wandb_identity(config)
+    tracking.resolve_wandb_run_spec(config, restored_step=4)
   tracking.write_text_file(
       tmp_path, tracking.WANDB_RUN_ID_FILENAME, 'stable-run-id'
   )
-  assert tracking.resolve_wandb_identity(config) == ('stable-run-id', 'must')
+  spec = tracking.resolve_wandb_run_spec(config, restored_step=4)
+  assert spec is not None
+  assert spec.run_id == 'stable-run-id'
+  assert spec.resume == 'must'
+  assert spec.name is None
 
 
 def test_prompt_count_batching_counts_logical_updates() -> None:
@@ -304,6 +325,11 @@ def test_launchers_and_watchdogs_match_only_new_entrypoint() -> None:
   for name in config_lib.REMOVED_ENV_VARS:
     assert name not in launcher
   assert 'grpo_example' not in launcher + watchdog + post_eval
+  assert "export WANDB_RESUME='${WANDB_RESUME:-}';" in launcher
+  assert "export QWEN3VL_WANDB_REWIND=" in launcher
+  assert 'WANDB_KEY_EXPORT' not in launcher
+  assert 'WANDB_RUN_ID="${WANDB_RUN_ID:-$RUN_NAME}"' not in chartqa_launcher
+  assert 'WANDB_RESUME="${WANDB_RESUME:-allow}"' not in chartqa_launcher
   assert "--worker=all --batch-size=\"$NUM_WORKERS\"" in watchdog
   assert 'for ((worker = 0; worker < NUM_WORKERS; worker++))' not in watchdog
   assert launcher.index("if [ -e '${REMOTE_LOG}' ]") < launcher.index(
@@ -362,6 +388,72 @@ def test_chartqa_memory_probe_requires_one_shot_flag(tmp_path) -> None:
     )
     assert invalid.returncode != 0
     assert 'PROBE=' not in invalid.stdout
+
+
+def test_launcher_never_embeds_wandb_api_key_in_remote_payload(
+    tmp_path,
+) -> None:
+  scripts_dir = tmp_path / 'scripts'
+  scripts_dir.mkdir()
+  launcher = scripts_dir / 'grpo_launch.sh'
+  launcher.write_text(
+      (_REPO_ROOT / 'scripts' / 'grpo_launch.sh').read_text()
+  )
+  launcher.chmod(0o755)
+  (tmp_path / 'config.sh').write_text(
+      'TPU_NAME=stub\n'
+      'ZONE=us-central1-a\n'
+      'NUM_WORKERS=1\n'
+      'CHIPS_PER_HOST=4\n'
+      'MODEL_SIZE=8b\n'
+      'MODEL_DIR=/tmp/model\n'
+      'BUCKET_MOUNT=/tmp\n'
+      'VENV_PYTHON=/usr/bin/python3\n'
+      'HF_DATASETS_CACHE=/tmp/hf\n'
+      f'REPO_ROOT={_REPO_ROOT.parent}\n'
+  )
+  fake_bin = tmp_path / 'bin'
+  fake_bin.mkdir()
+  fake_gcloud = fake_bin / 'gcloud'
+  fake_gcloud.write_text(
+      '#!/bin/bash\n'
+      'printf "%s\\n" "$*" >>"$GCLOUD_CAPTURE"\n'
+      'printf "WANDB_API_KEY=%s\\n" "${WANDB_API_KEY-<unset>}" '
+      '>>"$GCLOUD_CAPTURE"\n'
+      'for arg in "$@"; do\n'
+      '  if [ -f "$arg" ]; then cp "$arg" "$GCLOUD_PAYLOAD"; break; fi\n'
+      'done\n'
+  )
+  fake_gcloud.chmod(0o755)
+  capture = tmp_path / 'gcloud.txt'
+  payload = tmp_path / 'payload.sh'
+  secret = 'sentinel-wandb-secret-never-log'
+  result = subprocess.run(
+      ['bash', str(launcher)],
+      check=True,
+      capture_output=True,
+      text=True,
+      cwd=_REPO_ROOT,
+      env={
+          **os.environ,
+          'PATH': f'{fake_bin}:{os.environ["PATH"]}',
+          'GCLOUD_CAPTURE': str(capture),
+          'GCLOUD_PAYLOAD': str(payload),
+          'WANDB_API_KEY': secret,
+          'QWEN3VL_ROLLOUT_ENGINE': 'vanilla',
+          'QWEN3VL_START_GRPOMON': '0',
+          'QWEN3VL_CKPT_DIR': str(tmp_path / 'checkpoints'),
+          'JAX_COMPILATION_CACHE_DIR': str(tmp_path / 'jax-cache'),
+          'LOCAL_LOG_DIR': str(tmp_path / 'logs'),
+          'REPO_DIR': str(_REPO_ROOT),
+      },
+  )
+  generated = (
+      result.stdout + result.stderr + capture.read_text() + payload.read_text()
+  )
+  assert secret not in generated
+  assert 'WANDB_API_KEY=<unset>' in capture.read_text()
+  assert 'unset WANDB_API_KEY' in payload.read_text()
 
 
 def test_post_rollout_barrier_precedes_first_global_collective() -> None:
