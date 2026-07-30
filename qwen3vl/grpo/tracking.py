@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import dataclasses
+import errno
 import json
 import logging
 import os
@@ -128,11 +129,50 @@ def _read_tracking_text_strict(
 def write_text_file(
     directory: str | os.PathLike[str], filename: str, value: str
 ) -> None:
-  """Persist one small tracking metadata value."""
+  """Atomically persist one small tracking metadata value."""
+  _atomic_write_text(directory, filename, f'{value}\n')
+
+
+def _fsync_directory(directory: str) -> None:
+  """Durably publish a rename when the backing filesystem supports it."""
+  descriptor = None
+  try:
+    descriptor = os.open(
+        directory, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0)
+    )
+    os.fsync(descriptor)
+  except OSError as error:
+    unsupported = {
+        errno.EBADF, errno.EINVAL, errno.EROFS,
+        getattr(errno, 'ENOTSUP', errno.EINVAL),
+        getattr(errno, 'EOPNOTSUPP', errno.EINVAL),
+    }
+    if error.errno not in unsupported:
+      raise
+  finally:
+    if descriptor is not None:
+      os.close(descriptor)
+
+
+def _atomic_write_text(
+    directory: str | os.PathLike[str], filename: str, value: str
+) -> None:
   directory = os.fspath(directory)
   os.makedirs(directory, exist_ok=True)
-  with open(os.path.join(directory, filename), 'w', encoding='utf-8') as file:
-    file.write(f'{value}\n')
+  path = os.path.join(directory, filename)
+  temporary = f'{path}.tmp.{os.getpid()}'
+  try:
+    with open(temporary, 'w', encoding='utf-8') as file:
+      file.write(value)
+      file.flush()
+      os.fsync(file.fileno())
+    os.replace(temporary, path)
+    _fsync_directory(directory)
+  finally:
+    try:
+      os.unlink(temporary)
+    except FileNotFoundError:
+      pass
 
 
 def write_int_file(
@@ -206,22 +246,10 @@ def read_wandb_run_metadata(
 def _write_json_file(
     directory: str | os.PathLike[str], filename: str, value: Any
 ) -> None:
-  directory = os.fspath(directory)
-  os.makedirs(directory, exist_ok=True)
-  path = os.path.join(directory, filename)
-  temporary = f'{path}.tmp.{os.getpid()}'
-  try:
-    with open(temporary, 'w', encoding='utf-8') as file:
-      json.dump(value, file, indent=2, sort_keys=True, allow_nan=False)
-      file.write('\n')
-      file.flush()
-      os.fsync(file.fileno())
-    os.replace(temporary, path)
-  finally:
-    try:
-      os.unlink(temporary)
-    except FileNotFoundError:
-      pass
+  encoded = json.dumps(
+      value, indent=2, sort_keys=True, allow_nan=False
+  ) + '\n'
+  _atomic_write_text(directory, filename, encoded)
 
 
 def persist_wandb_run_metadata(
@@ -229,6 +257,18 @@ def persist_wandb_run_metadata(
 ) -> None:
   """Persist structured identity plus the legacy text id, fail closed."""
   existing = read_wandb_run_metadata(directory)
+  existing_legacy_id = _read_tracking_text_strict(
+      directory, WANDB_RUN_ID_FILENAME
+  )
+  if (
+      existing is None
+      and existing_legacy_id is not None
+      and existing_legacy_id != metadata.run_id
+  ):
+    raise RuntimeError(
+        f'Refusing to change legacy W&B id in {directory}: '
+        f'{existing_legacy_id!r} != {metadata.run_id!r}.'
+    )
   if existing is not None:
     old_identity = (
         existing.run_id, existing.project, existing.entity, existing.mode
@@ -254,12 +294,13 @@ def persist_wandb_run_metadata(
           f'Refusing to change W&B URL for run {existing.run_id!r}: '
           f'{existing.url!r} != {metadata.url!r}.'
       )
-  # Write the compatibility id first. The structured file is authoritative
-  # once present and verifies the text id on every subsequent read.
-  write_text_file(directory, WANDB_RUN_ID_FILENAME, metadata.run_id)
+  # Publish the complete authoritative identity first. If compatibility-file
+  # publication is interrupted, the structured metadata remains sufficient
+  # for a fail-closed resume; the reverse order could masquerade as legacy.
   _write_json_file(
       directory, WANDB_RUN_METADATA_FILENAME, metadata.as_dict()
   )
+  write_text_file(directory, WANDB_RUN_ID_FILENAME, metadata.run_id)
 
 
 def _read_wandb_watermark(
@@ -285,8 +326,15 @@ def _read_wandb_watermark(
 
 def _identity_tuple(
     metadata: WandbRunMetadata,
-) -> tuple[str, str, str | None, str]:
-  return metadata.run_id, metadata.project, metadata.entity, metadata.mode
+) -> tuple[str, str, str | None, str, str | None, str | None]:
+  return (
+      metadata.run_id,
+      metadata.project,
+      metadata.entity,
+      metadata.mode,
+      metadata.original_name,
+      metadata.url,
+  )
 
 
 def resolve_wandb_run_spec(
@@ -402,6 +450,12 @@ def resolve_wandb_run_spec(
         f'WANDB_MODE={config.wandb_mode!r} does not match resume source '
         f'mode {source.mode!r}.'
     )
+  if source.mode != 'online':
+    raise RuntimeError(
+        'Checkpoint W&B continuation requires source mode "online"; '
+        f'found {source.mode!r}. W&B 0.28 does not provide verified '
+        'same-run resume and step-watermark semantics for that mode.'
+    )
 
   destination = read_wandb_run_metadata(config.ckpt_dir)
   destination_legacy_id = _read_tracking_text_strict(
@@ -413,6 +467,10 @@ def resolve_wandb_run_spec(
           destination.run_id != source.run_id
           or destination.project != source.project
           or destination.mode != source.mode
+          or (
+              source.entity is not None
+              and destination.entity != source.entity
+          )
       ):
         raise RuntimeError(
             f'W&B identity in destination {config.ckpt_dir} does not match '
@@ -431,16 +489,6 @@ def resolve_wandb_run_spec(
           f'resume source {config.resume_from}: '
           f'{_identity_tuple(destination)!r} != '
           f'{_identity_tuple(source)!r}.'
-      )
-    elif (
-        source.url is not None
-        and destination.url is not None
-        and destination.url != source.url
-    ):
-      raise RuntimeError(
-          f'W&B URL in destination {config.ckpt_dir} does not match resume '
-          f'source {config.resume_from}: {destination.url!r} != '
-          f'{source.url!r}.'
       )
   if (
       destination is None
@@ -516,6 +564,14 @@ def initialize_wandb(
       'entity': run_spec.entity,
       'name': run_spec.name,
       'mode': run_spec.mode,
+      'force': run_spec.mode == 'online',
+      # Keep process 0 below the 180-second multihost status-gate timeout.
+      # W&B's default finish_timeout=0 is unbounded and can otherwise strand
+      # peers while process 0 is trying to report an initialization failure.
+      'settings': {
+          'init_timeout': 90.0,
+          'finish_timeout': 15.0,
+      },
       'config': {
           'model_size': config.model_size,
           'grpo_semantics': SEMANTICS_VERSION,

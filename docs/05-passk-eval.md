@@ -47,7 +47,7 @@ Metrics:
 - Every expected document ID occurs exactly once.
 - Every document has the requested candidate count.
 - Shard and result fingerprints match.
-- Worker `_DONE` markers exist and no `_FAILURE` marker exists.
+- Worker `DONE-*` markers exist and no `FAILURE-*` marker exists.
 - The merged result is written before `_SUCCESS`.
 
 ## Resume

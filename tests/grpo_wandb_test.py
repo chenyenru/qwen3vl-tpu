@@ -30,13 +30,14 @@ def _metadata(
     project='project',
     entity='entity',
     original_name='original-name',
+    mode='online',
 ):
   return tracking.WandbRunMetadata(
       run_id=run_id,
       project=project,
       entity=entity,
       original_name=original_name,
-      mode='online',
+      mode=mode,
       url=f'https://wandb.example/{entity}/{project}/{run_id}',
   )
 
@@ -78,6 +79,30 @@ def test_metadata_rejects_legacy_id_disagreement(tmp_path) -> None:
   )
   with pytest.raises(RuntimeError, match='identity mismatch'):
     tracking.read_wandb_run_metadata(tmp_path)
+
+
+def test_metadata_publishes_structured_identity_before_legacy_id(
+    tmp_path, monkeypatch
+) -> None:
+  calls = []
+  original_json = tracking._write_json_file
+  original_text = tracking.write_text_file
+
+  def record_json(*args, **kwargs):
+    calls.append('json')
+    return original_json(*args, **kwargs)
+
+  def interrupt_legacy(*args, **kwargs):
+    calls.append('legacy')
+    raise OSError('simulated compatibility write interruption')
+
+  monkeypatch.setattr(tracking, '_write_json_file', record_json)
+  monkeypatch.setattr(tracking, 'write_text_file', interrupt_legacy)
+  with pytest.raises(OSError, match='simulated'):
+    tracking.persist_wandb_run_metadata(tmp_path, _metadata())
+  assert calls == ['json', 'legacy']
+  monkeypatch.setattr(tracking, 'write_text_file', original_text)
+  assert tracking.read_wandb_run_metadata(tmp_path) == _metadata()
 
 
 def test_fresh_explicit_id_uses_never_and_not_run_name(tmp_path) -> None:
@@ -163,11 +188,45 @@ def test_resume_rejects_explicit_identity_mismatch(
     tracking.resolve_wandb_run_spec(config, restored_step=4)
 
 
+@pytest.mark.parametrize('mode', ['offline', 'disabled', 'shared'])
+def test_checkpoint_resume_rejects_unverifiable_wandb_mode(
+    tmp_path, mode
+) -> None:
+  source = tmp_path / 'source'
+  tracking.persist_wandb_run_metadata(source, _metadata(mode=mode))
+  config = _config(
+      tmp_path,
+      resume_from=str(source),
+      resume_from_step=4,
+      wandb_project='project',
+      wandb_project_explicit=True,
+      wandb_entity='entity',
+      wandb_entity_explicit=True,
+      wandb_mode=mode,
+      wandb_mode_explicit=True,
+  )
+  with pytest.raises(RuntimeError, match='requires source mode "online"'):
+    tracking.resolve_wandb_run_spec(config, restored_step=4)
+
+
 def test_resume_rejects_destination_identity_mismatch(tmp_path) -> None:
   config = _resume_config(tmp_path)
   tracking.persist_wandb_run_metadata(
       config.ckpt_dir, _metadata(run_id='other-id')
   )
+  with pytest.raises(RuntimeError, match='destination'):
+    tracking.resolve_wandb_run_spec(config, restored_step=4)
+
+
+@pytest.mark.parametrize('field', ['original_name', 'url'])
+def test_rewind_rejects_destination_metadata_conflict_before_init(
+    tmp_path, field
+) -> None:
+  config = _resume_config(tmp_path, wandb_rewind=True)
+  destination = dataclasses.replace(
+      _metadata(), **{field: f'different-{field}'}
+  )
+  tracking.persist_wandb_run_metadata(config.ckpt_dir, destination)
   with pytest.raises(RuntimeError, match='destination'):
     tracking.resolve_wandb_run_spec(config, restored_step=4)
 
@@ -193,6 +252,29 @@ def test_legacy_source_accepts_server_verified_destination_on_retry(
   assert spec.entity == 'entity'
   assert spec.original_name == 'original-name'
   assert spec.require_entity_match
+
+
+def test_legacy_retry_rejects_explicit_entity_destination_conflict(
+    tmp_path,
+) -> None:
+  source = tmp_path / 'source'
+  tracking.write_text_file(
+      source, tracking.WANDB_RUN_ID_FILENAME, 'original-id'
+  )
+  config = _config(
+      tmp_path,
+      resume_from=str(source),
+      resume_from_step=4,
+      wandb_project='project',
+      wandb_project_explicit=True,
+      wandb_entity='explicit-entity',
+      wandb_entity_explicit=True,
+  )
+  tracking.persist_wandb_run_metadata(
+      config.ckpt_dir, _metadata(entity='different-entity')
+  )
+  with pytest.raises(RuntimeError, match='legacy resume source'):
+    tracking.resolve_wandb_run_spec(config, restored_step=4)
 
 
 def test_resume_checks_source_and_destination_watermarks(tmp_path) -> None:
@@ -293,6 +375,11 @@ def test_initialize_allows_next_step_n_plus_one_and_persists_metadata(
   assert result is fake_wandb
   assert fake_wandb.init_kwargs['id'] == 'original-id'
   assert fake_wandb.init_kwargs['name'] is None
+  assert fake_wandb.init_kwargs['force'] is True
+  assert fake_wandb.init_kwargs['settings'] == {
+      'init_timeout': 90.0,
+      'finish_timeout': 15.0,
+  }
   assert fake_wandb.init_kwargs['resume'] == 'must'
   assert 'resume_from' not in fake_wandb.init_kwargs
   persisted = tracking.read_wandb_run_metadata(config.ckpt_dir)

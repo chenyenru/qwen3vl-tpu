@@ -37,7 +37,12 @@ update, and rollout state.
 
 When W&B is enabled, the original ID, project, entity, and display name are
 read from the resume source. The continuation uses the same W&B run and starts
-at checkpoint step + 1. Do not set a new `WANDB_RUN_ID`.
+at checkpoint step + 1. Do not set a new `WANDB_RUN_ID`. Checkpoint
+continuation supports W&B `online` mode only.
+
+The checkpoint root stores `wandb_run_metadata.json`,
+`wandb_run_id.txt`, and `wandb_logged_until.txt`. Keep all three with the
+checkpoint.
 
 If W&B already contains later steps, resume stops. Set
 `QWEN3VL_WANDB_REWIND=1` only when those later rows should be truncated.
@@ -74,6 +79,7 @@ run/W&B metadata are under `QWEN3VL_CKPT_DIR`.
 | Source/preflight mismatch | Redeploy the full exact SHA |
 | Resume manifest mismatch | Use the original configuration or start a new run |
 | W&B identity mismatch | Remove the conflicting override; use source metadata |
+| W&B resume mode is not online | Resume online, or disable W&B for the continuation |
 | W&B is ahead of checkpoint | Stop, or explicitly opt into rewind |
 | HBM pressure | Reduce generations, rollout batch size, or sequence limits |
 

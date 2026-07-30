@@ -36,6 +36,14 @@
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/config.sh"
 
+# Do this before the first subprocess. W&B runs only on process 0 and reads
+# that worker's ~/.netrc; no gcloud, preflight, monitor, or trainer command
+# may inherit a credential from the launch shell.
+if [ -n "${WANDB_API_KEY:-}" ]; then
+  echo "[grpo] WANDB_API_KEY is not forwarded; using worker-0 ~/.netrc"
+  unset WANDB_API_KEY
+fi
+
 ENGINE="${QWEN3VL_ROLLOUT_ENGINE:-vanilla}"
 # Where this repo's checkout lives on each worker. Defaults to
 # $REPO_ROOT/qwen3vl-tpu (where setup_env.sh clones it); override REPO_DIR in
@@ -347,13 +355,6 @@ for name in \
     echo "[grpo] ${name}=${!name}"
   fi
 done
-# Never embed credentials in the generated all-worker command. W&B runs only
-# on process 0 and reads that worker's ~/.netrc, provisioned by `wandb login`.
-if [ -n "${WANDB_API_KEY:-}" ]; then
-  echo "[grpo] WANDB_API_KEY is not forwarded; using worker-0 ~/.netrc"
-  unset WANDB_API_KEY
-fi
-
 REMOTE_CMD="set -uo pipefail; \
   unset QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE; \
   unset WANDB_API_KEY; \

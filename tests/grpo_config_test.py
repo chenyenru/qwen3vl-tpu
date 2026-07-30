@@ -414,6 +414,7 @@ def test_launcher_never_embeds_wandb_api_key_in_remote_payload(
       'MODEL_SIZE=8b\n'
       'MODEL_DIR=/tmp/model\n'
       'BUCKET_MOUNT=/tmp\n'
+      'GCS_BUCKET=gs://stub-central1\n'
       'VENV_PYTHON=/usr/bin/python3\n'
       'HF_DATASETS_CACHE=/tmp/hf\n'
       f'REPO_ROOT={_REPO_ROOT.parent}\n'
@@ -426,6 +427,18 @@ def test_launcher_never_embeds_wandb_api_key_in_remote_payload(
       'printf "%s\\n" "$*" >>"$GCLOUD_CAPTURE"\n'
       'printf "WANDB_API_KEY=%s\\n" "${WANDB_API_KEY-<unset>}" '
       '>>"$GCLOUD_CAPTURE"\n'
+      'if [[ "$*" == "storage buckets describe "* ]]; then\n'
+      '  printf "us-central1\\n"\n'
+      '  exit 0\n'
+      'fi\n'
+      'if [[ "$*" == *"--emit"* ]]; then\n'
+      "  printf '%s\\n' 'QWEN3VL_PREFLIGHT_JSON="
+      "{\"schema_version\":1,\"host\":\"stub-worker-0\","
+      "\"fingerprint\":\"stub-full\",\"runtime_fingerprint\":\"stub-runtime\","
+      "\"comparable\":{\"source\":{\"git_head\":\"stub-head\"}},"
+      "\"errors\":[]}'\n"
+      '  exit 0\n'
+      'fi\n'
       'for arg in "$@"; do\n'
       '  if [ -f "$arg" ]; then cp "$arg" "$GCLOUD_PAYLOAD"; break; fi\n'
       'done\n'

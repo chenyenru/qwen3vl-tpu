@@ -42,6 +42,7 @@ retained for provenance but is unsupported.
 - `QWEN3VL_RESUME_FROM_STEP` is the numeric checkpoint step.
 - W&B identity comes from the resume source, not `RUN_NAME`.
 - Resume uses the original run with `resume="must"`.
+- Same-run checkpoint continuation supports W&B `online` mode only.
 - If W&B is ahead of the checkpoint, the run fails closed. Set
   `QWEN3VL_WANDB_REWIND=1` only when truncating that W&B tail is intended.
 
