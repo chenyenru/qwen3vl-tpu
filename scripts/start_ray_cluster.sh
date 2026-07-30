@@ -1,15 +1,8 @@
 #!/bin/bash
 # ============================================================================
-# start_ray_cluster.sh — bring up a bare-metal Ray cluster across all workers.
-# ONLY needed for the inference pipeline (run_inference.sh), which uses Ray to
-# drive tensor-parallel serving across the slice. GRPO training does NOT use
-# Ray (it's pure-JAX multi-host), so skip this for the RL pipelines.
-#
-#   bash scripts/start_ray_cluster.sh          # start (run from the controller / worker 0)
-#   bash scripts/start_ray_cluster.sh stop     # stop everywhere
-#
-# The head is worker 0; workers reach it over the slice's internal IP
-# (RAY_HEAD_IP in config.sh).
+# UNSUPPORTED: this Ray helper exists only for the known-buggy legacy TPU vLLM
+# inference path. It is retained for provenance and is not used by supported
+# vanilla GRPO or pass@k workflows.
 # ============================================================================
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/config.sh"

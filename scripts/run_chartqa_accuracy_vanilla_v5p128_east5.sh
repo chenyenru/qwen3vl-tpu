@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# Full one-pass ChartQA accuracy-only GRPO recipe for a 16-worker v5p-128 in
-# us-east5 using the pure-JAX vanilla rollout. The optimizer/data recipe matches
-# the stopped u222 run and the vLLM east5 recipe; only the rollout backend and
-# its local four-device FSDP mesh differ.
+# Environment-specific ChartQA GRPO recipe for a 16-worker v5p-128 in
+# us-east5 using the supported pure-JAX vanilla rollout.
 #
 # Run the one-shot 6,144/17,152-token HBM gate with:
 #   bash scripts/run_chartqa_accuracy_vanilla_v5p128_east5.sh \

@@ -38,6 +38,6 @@ Time = wall-clock around `rollout.generate()` per step (`rollout_sec` log line).
   larger group size.
 - Single run per engine (no cross-run averaging); the trend is consistent and large.
 
-**Bottom line:** the in-process vLLM rollout is ~2.7× faster per rollout on this
-8B/G=4/128-tok setup (more at scale) and fits configs vanilla can't. Vanilla remains
-the default fallback (`QWEN3VL_ROLLOUT_ENGINE` unset).
+**Historical conclusion:** this one experiment measured a vLLM speed advantage
+for its exact configuration. It does not describe current support: vanilla is
+the only supported rollout.

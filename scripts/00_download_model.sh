@@ -10,8 +10,8 @@
 # Flow:  HuggingFace  --hf download-->  local dir
 #                     --gcloud storage cp -r------->  $GCS_BUCKET/models/$MODEL_NAME
 #
-# There is NO "convert to JAX" step — the trainer and the inference server both
-# load these HuggingFace .safetensors DIRECTLY at runtime (see docs/01-download-model.md).
+# There is no offline JAX conversion step. Supported vanilla workflows load the
+# Hugging Face safetensors directly (see docs/01-download-model.md).
 # ============================================================================
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/config.sh"

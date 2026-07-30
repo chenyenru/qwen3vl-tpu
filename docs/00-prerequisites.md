@@ -12,11 +12,19 @@
 ```bash
 cp config.example.sh config.sh
 $EDITOR config.sh
+source ./config.sh
+export REPO_REF="$(git rev-parse HEAD)"
 git submodule update --init --recursive
 bash scripts/setup_env.sh
 bash scripts/00_download_model.sh
 bash scripts/01_stage_model.sh
 ```
+
+There is no generic dataset uploader in this repository. Before launch, put the
+same worker-local `datasets.save_to_disk` artifact on every worker and point
+`QWEN3VL_DATASET` to it, or populate the same Hugging Face cache under
+`HF_DATASETS_CACHE` on every worker. The GRPO preflight loads the selected
+dataset and rejects missing or mismatched caches.
 
 ## Capacity
 
@@ -45,7 +53,7 @@ Worker homes are not shared. Verify all workers explicitly:
 ```bash
 gcloud alpha compute tpus tpu-vm ssh "$TPU_NAME" \
   --zone "$ZONE" --worker=all --batch-size="$NUM_WORKERS" \
-  --command='hostname; test -x "$VENV/bin/python"; mountpoint "$BUCKET_MOUNT"'
+  --command="hostname; test -x '$VENV/bin/python'; mountpoint '$BUCKET_MOUNT'"
 ```
 
 After any source change, deploy the full runtime closure and compare its

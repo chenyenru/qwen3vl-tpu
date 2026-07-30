@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Idempotently stage the regional model and ChartQA dataset onto one TPU
-# worker. Run this on all 16 workers before the launcher. Valid local copies
-# are reused without reading Cloud Storage.
+# LEGACY: environment-specific staging helper for the unsupported east5 vLLM
+# recipe. Retained for provenance; it is not the supported generic setup path.
 set -euo pipefail
 
 east_bucket="${GCS_BUCKET:-gs://rebecca_east5}"

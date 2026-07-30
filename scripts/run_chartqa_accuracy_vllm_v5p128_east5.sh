@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Full one-pass ChartQA accuracy-only GRPO recipe for a 16-worker v5p-128 in
-# us-east5. The optimizer-level recipe matches the stopped u222 run; local
-# prompt and rollout chunk sizes are scaled for 16 workers so the global
-# prompt/rollout batches remain unchanged.
+# UNSUPPORTED: historical v5p-128 ChartQA recipe for the known-buggy TPU vLLM
+# rollout. Retained for provenance; never use it as a correctness or release
+# gate. Use run_chartqa_accuracy_vanilla_v5p128_east5.sh for this topology.
 set -euo pipefail
 
 : "${TPU_NAME:?Set TPU_NAME to the Jobman-allocated v5p-128 name.}"

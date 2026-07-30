@@ -7,28 +7,39 @@ Supported GRPO uses the pure-JAX vanilla rollout.
 - Complete [multihost setup and safety checks](00-prerequisites.md).
 - Stage the Qwen3-VL model and training dataset locally on every worker.
 - Keep a persistent Jobman hold running for the TPU.
+- When using W&B, authenticate through worker 0's `~/.netrc`. Do not export an
+  API key in the launch shell.
 
-## Run
+## Command
 
 ```bash
+source ./config.sh
+
 # Small smoke.
 bash scripts/run_rl_vanilla.sh
 
-# Production recipe.
-bash scripts/run_chartqa_accuracy_vanilla_v5p128_east5.sh
+# Longer run; choose values validated for your topology.
+export RUN_NAME=my-vanilla-run
+export QWEN3VL_CKPT_DIR="$BUCKET_MOUNT/tunix_runs/$RUN_NAME/checkpoints"
+export QWEN3VL_MAX_STEPS=100
+export QWEN3VL_WANDB=1
+export WANDB_PROJECT=qwen3vl-grpo
+bash scripts/run_rl_vanilla.sh
 ```
 
 The launcher fans `python -m qwen3vl.grpo` out to every worker and runs the
 fail-closed preflight before model loading.
 
-Full launcher options are documented in `scripts/grpo_launch.sh`.
+[Launcher defaults](../scripts/grpo_launch.sh) and the
+[configuration contract](../qwen3vl/grpo/config.py) are the source of truth.
 
-## Resume
+### Resume
 
 ```bash
 export QWEN3VL_RESUME_FROM=/path/to/checkpoints
 export QWEN3VL_RESUME_FROM_STEP=120
 export QWEN3VL_CKPT_DIR=/path/to/continuation/checkpoints
+export QWEN3VL_WANDB=1
 bash scripts/run_rl_vanilla.sh
 ```
 
@@ -62,7 +73,7 @@ GRPO smoke complete
 The compatibility log is `/tmp/qwen3vl_grpo_run_<user>.log`. Checkpoints and
 run/W&B metadata are under `QWEN3VL_CKPT_DIR`.
 
-## Verify
+## Verification
 
 - All workers use the same exact source manifest.
 - The post-rollout barrier exits before prompt or trajectory all-gathers.

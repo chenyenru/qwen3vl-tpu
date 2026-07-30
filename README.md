@@ -20,6 +20,7 @@ git clone --recurse-submodules git@github.com:chenyenru/qwen3vl-tpu.git
 cd qwen3vl-tpu
 cp config.example.sh config.sh
 $EDITOR config.sh
+export REPO_REF="$(git rev-parse HEAD)"
 
 bash scripts/setup_env.sh
 bash scripts/00_download_model.sh

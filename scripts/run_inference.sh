@@ -1,19 +1,8 @@
 #!/bin/bash
 # ============================================================================
-# run_inference.sh — pipeline A: vLLM Qwen3-VL multimodal inference on TPU.
-#
-#   bash scripts/start_ray_cluster.sh      # 1. bring up Ray (once)
-#   bash scripts/run_inference.sh          # 2. run a single-image caption
-#
-# Uses tpu-inference's example driver (examples/multi_modal_inference.py),
-# tensor-parallel over one host's chips, with the Ray executor spanning the
-# slice. Runs the driver on worker 0 (the Ray head). The example image is the
-# cherry-blossom asset bundled with vLLM.
-#
-# Override via env:
-#   NUM_PROMPTS=1            (1..4 of the driver's built-in questions)
-#   TP_SIZE=$CHIPS_PER_HOST  (tensor-parallel size)
-#   MODALITY=image           (image|video)
+# UNSUPPORTED: TPU vLLM inference is known-buggy. This launcher is retained for
+# provenance and is excluded from correctness and release gates. Use the
+# pure-JAX vanilla pass@k launcher for supported evaluation.
 # ============================================================================
 set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/config.sh"

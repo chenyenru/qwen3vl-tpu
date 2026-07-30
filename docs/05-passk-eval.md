@@ -9,7 +9,7 @@ DocVQA. The production launcher rejects other backends.
 - Stage the base model, dataset, and any GRPO checkpoint on every worker.
 - Use a same-region output bucket.
 
-## Run
+## Command
 
 ```bash
 export EVAL_TASK=chartqa
@@ -19,6 +19,7 @@ export MODEL_PATH=/path/to/Qwen3-VL-8B-Instruct
 export GCS_OUTPUT=gs://same-region-bucket/lmms_eval/my-run
 export NUM_CANDIDATES=64
 export CANDIDATE_SEED_STEP=0
+export ROLLOUT_ENGINE=vanilla
 
 bash scripts/run_eval_chartqa_vanilla_passk.sh
 ```
@@ -26,7 +27,16 @@ bash scripts/run_eval_chartqa_vanilla_passk.sh
 Use the same `CANDIDATE_SEED_STEP` across checkpoints for paired candidate
 sampling.
 
-## Output
+Full overrides are defined in the
+[launcher](../scripts/run_eval_chartqa_vanilla_passk.sh).
+
+### Resume
+
+Rerun the same command. Matching completed shards are reused. A changed
+checkpoint, dataset, prompt, scorer, sampling option, source revision, shard
+layout, or region is rejected; use a new output prefix.
+
+## Expected result
 
 Each run records an immutable fingerprint of its dataset, checkpoint, prompt,
 scorer, sampling, sharding, source, and region. Every shard and merged result
@@ -42,19 +52,13 @@ Metrics:
 - `pass@k`: unbiased `1 - C(n-c,k) / C(n,k)`.
 - DocVQA: ANLS and expected-best ANLS at k.
 
-## Verify
+## Verification
 
 - Every expected document ID occurs exactly once.
 - Every document has the requested candidate count.
 - Shard and result fingerprints match.
 - Worker `DONE-*` markers exist and no `FAILURE-*` marker exists.
 - The merged result is written before `_SUCCESS`.
-
-## Resume
-
-Rerun the same command. Matching completed shards are reused. A changed
-checkpoint, dataset, prompt, scorer, sampling option, source revision, shard
-layout, or region is rejected; use a new output prefix.
 
 ## Common failures
 

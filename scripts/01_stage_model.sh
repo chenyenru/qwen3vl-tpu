@@ -1,7 +1,7 @@
 #!/bin/bash
 # ============================================================================
 # 01_stage_model.sh — copy the model from your GCS bucket onto the LOCAL disk
-# of every TPU worker. Training/inference read the weights from local disk
+# of every TPU worker. Training and evaluation read the weights from local disk
 # (fast, and avoids gcsfuse latency during sharded load), so each of the
 # NUM_WORKERS hosts needs its own copy.
 #

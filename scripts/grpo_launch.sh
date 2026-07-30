@@ -1,15 +1,14 @@
 #!/bin/bash
 # ============================================================================
 # grpo_launch.sh — shared launcher for multi-host Qwen3-VL GRPO on ChartQA.
-# Don't call this directly; use run_rl_vanilla.sh or run_rl_vllm.sh, which set
-# QWEN3VL_ROLLOUT_ENGINE and source this. Both rollout engines run on the SAME
-# unified venv ($VENV) — see docs/ENVIRONMENTS.md.
+# The supported entry point is run_rl_vanilla.sh. The vLLM branches below are
+# retained only for provenance; they are known-buggy and unsupported.
 #
 # Fans the trainer (qwen3vl.grpo) out to ALL workers with pure-JAX
 # multi-host (no Ray). Default mesh = (fsdp=NUM_WORKERS, tp=CHIPS_PER_HOST).
 #
-# Tunables (all optional; defaults match the proven smoke):
-#   QWEN3VL_MODEL_SIZE=$MODEL_SIZE     QWEN3VL_ROLLOUT_ENGINE=vanilla|vllm
+# Common vanilla overrides:
+#   QWEN3VL_MODEL_SIZE=$MODEL_SIZE     QWEN3VL_ROLLOUT_ENGINE=vanilla
 #   QWEN3VL_NUM_PROMPTS=2              QWEN3VL_NUM_GENERATIONS=4   (G >= 2)
 #   QWEN3VL_NUM_ITERATIONS=1           QWEN3VL_LOSS_AGG_MODE=sequence-mean-token-mean
 #   QWEN3VL_TRAIN_MICRO_BATCH_SIZE=<global prompts>
@@ -24,8 +23,6 @@
 #   QWEN3VL_FORCED_VISION_HW=<positional entries>  (vanilla; set all three)
 #   QWEN3VL_TEMPERATURE=1.0           QWEN3VL_TOP_P=0.95          QWEN3VL_TOP_K=-1
 #   QWEN3VL_MESH_SHAPE=<NUM_WORKERS,CHIPS_PER_HOST>
-#   QWEN3VL_VLLM_HBM=0.3              QWEN3VL_VLLM_MAX_BATCHED_TOKENS=16384
-#   QWEN3VL_VLLM_GLOBAL_MESH=1         (vLLM: span all hosts; required for multi-host GRPO)
 #   JAX_ENABLE_COMPILATION_CACHE=true  (set false for non-zero-base local meshes)
 #   RUN_NAME=qwen3vl_<size>_chartqa_grpo
 #   QWEN3VL_RESUME_FROM=<ckpt mgr dir>  QWEN3VL_RESUME_FROM_STEP=<int>

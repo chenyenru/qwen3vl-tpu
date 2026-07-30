@@ -1,8 +1,8 @@
 #!/bin/bash
 # ============================================================================
-# setup_env.sh — build the ONE environment that runs all four pipelines
-# (inference, vanilla-rollout GRPO, vLLM-rollout GRPO, eval) on every TPU
-# worker.
+# setup_env.sh — build the environment for supported vanilla GRPO and pass@k.
+# Legacy vLLM and tpu-inference dependencies remain installed for provenance;
+# their presence does not make those backends supported.
 #
 #   bash scripts/setup_env.sh            # from the controller; fans out to all workers
 #
@@ -12,8 +12,7 @@
 # + tpu-vero-eval. Idempotent — safe to re-run; it updates the checkout and
 # reuses the venv.
 #
-# The build is the exact recipe verified in the original project (see
-# docs/ENVIRONMENTS.md). The non-obvious bits: (1) libtpu is NOT pulled
+# See docs/ENVIRONMENTS.md. The non-obvious bits: (1) libtpu is NOT pulled
 # automatically and is installed explicitly from the jax-releases find-links;
 # (2) tpu-inference is installed WITH its deps so torchax comes along (vLLM's
 # TPU platform import needs it); (3) submodules only resolve inside this
