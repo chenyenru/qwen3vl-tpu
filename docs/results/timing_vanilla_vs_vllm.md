@@ -1,5 +1,8 @@
 # Rollout timing — vanilla vs in-process vLLM (Qwen3-VL-8B GRPO)
 
+> Historical record only. The vLLM backend is unsupported and these numbers
+> are not current performance or correctness claims.
+
 Recorded 2026-05-23 on `zhuangl-v5p-64` (8 hosts × 4 chips, mesh fsdp=8/tp=4).
 
 **Identical config, same env (env 3, jax 0.9.2); only the rollout engine differs:**
