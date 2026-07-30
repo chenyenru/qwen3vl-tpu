@@ -678,12 +678,33 @@ def restore_full_state(
   nnx.update(optimizer, restored['optimizer'])
   total_updates = int(np.asarray(restored['total_updates']))
   rollout_step = int(np.asarray(restored['rollout_step']))
-  if total_updates != step:
+  validate_restored_counters(
+      requested_step=step,
+      total_updates=total_updates,
+      rollout_step=rollout_step,
+      checkpoint=f'Checkpoint {directory}/{step}',
+  )
+  return total_updates, rollout_step
+
+
+def validate_restored_counters(
+    *,
+    requested_step: int,
+    total_updates: int,
+    rollout_step: int,
+    checkpoint: str = 'Checkpoint',
+) -> None:
+  """Validate checkpoint directory, optimizer, and rollout counter ordering."""
+  if total_updates != requested_step:
     raise RuntimeError(
-        f'Checkpoint directory step {step} contains '
+        f'{checkpoint} requested step {requested_step} contains '
         f'total_updates={total_updates}.'
     )
-  return total_updates, rollout_step
+  if rollout_step < 1 or rollout_step > total_updates:
+    raise RuntimeError(
+        f'{checkpoint} has invalid rollout_step={rollout_step} for '
+        f'total_updates={total_updates}.'
+    )
 
 
 def validate_full_state_items(
@@ -786,17 +807,31 @@ def validate_checkpoint_cadence(
 
 
 def build_run_manifest(**values: Any) -> dict[str, Any]:
-  """Build the fixed Tunix-v1, JSON-serializable run manifest."""
+  """Build the v2 Tunix manifest with immutable and mutable sections."""
   supplied_semantics = values.pop('grpo_semantics', SEMANTICS_VERSION)
   if supplied_semantics != SEMANTICS_VERSION:
     raise ValueError(
         f'Only {SEMANTICS_VERSION!r} manifests are supported; received '
         f'{supplied_semantics!r}.'
     )
+  immutable = values.pop('immutable', None)
+  mutable = values.pop('mutable', None)
+  if immutable is not None and values:
+    raise ValueError(
+        'Pass either immutable=/mutable= manifest sections or flat immutable '
+        'fields, not both.'
+    )
+  if immutable is None:
+    immutable = values
+  if mutable is None:
+    mutable = {}
+  if not isinstance(immutable, Mapping) or not isinstance(mutable, Mapping):
+    raise ValueError('Manifest immutable and mutable sections must be mappings.')
   manifest = {
-      'manifest_version': 1,
+      'manifest_version': 2,
       'grpo_semantics': SEMANTICS_VERSION,
-      **values,
+      'immutable': dict(immutable),
+      'mutable': dict(mutable),
   }
   json.dumps(manifest, sort_keys=True, allow_nan=False)
   return manifest
@@ -819,8 +854,11 @@ def read_run_manifest(
 
 def validate_resume_manifest(
     resume_directory: str | os.PathLike[str],
+    expected: Mapping[str, Any] | None = None,
+    *,
+    allow_legacy: bool = False,
 ) -> dict[str, Any]:
-  """Require an explicit Tunix-v1 manifest before full-state restoration."""
+  """Require manifest v2 and reject immutable configuration drift."""
   manifest = read_run_manifest(resume_directory)
   if manifest is None:
     raise RuntimeError(
@@ -834,11 +872,71 @@ def validate_resume_manifest(
         f'grpo_semantics={SEMANTICS_VERSION!r}, found '
         f'{manifest.get("grpo_semantics")!r}.'
     )
-  if manifest.get('manifest_version') != 1:
-    raise RuntimeError(
-        f'Refusing to resume {resume_directory}: expected manifest_version=1, '
-        f'found {manifest.get("manifest_version")!r}.'
+  if manifest.get('manifest_version') == 1 and allow_legacy:
+    if expected is None:
+      raise ValueError(
+          'Legacy manifest validation requires an expected v2 manifest.'
+      )
+    expected_immutable = expected.get('immutable')
+    if not isinstance(expected_immutable, dict):
+      raise ValueError('Expected resume manifest lacks immutable settings.')
+    comparable = {
+        key: value
+        for key, value in manifest.items()
+        if key not in (
+            'manifest_version', 'grpo_semantics', 'max_steps'
+        )
+        and key in expected_immutable
+    }
+    differing = sorted(
+        key for key, value in comparable.items()
+        if expected_immutable.get(key) != value
     )
+    if differing:
+      raise RuntimeError(
+          f'Refusing legacy resume {resume_directory}: known immutable '
+          f'configuration differs in fields {differing}.'
+      )
+    logger.warning(
+        '[manifest] explicitly accepting legacy v1 resume manifest at %s; '
+        'only fields present in v1 were validated. The destination must be '
+        'a new directory so it receives a complete v2 manifest.',
+        resume_directory,
+    )
+    return manifest
+  if manifest.get('manifest_version') != 2:
+    raise RuntimeError(
+        f'Refusing to resume {resume_directory}: expected manifest_version=2, '
+        f'found {manifest.get("manifest_version")!r}. Legacy manifests must '
+        'be migrated explicitly; they are not safe to infer.'
+    )
+  if not isinstance(manifest.get('immutable'), dict):
+    raise RuntimeError(
+        f'Refusing to resume {resume_directory}: manifest immutable section '
+        'is missing or invalid.'
+    )
+  if not isinstance(manifest.get('mutable'), dict):
+    raise RuntimeError(
+        f'Refusing to resume {resume_directory}: manifest mutable section '
+        'is missing or invalid.'
+    )
+  if expected is not None:
+    expected_manifest = dict(expected)
+    if expected_manifest.get('manifest_version') != 2:
+      raise ValueError('Expected resume manifest must use manifest_version=2.')
+    expected_immutable = expected_manifest.get('immutable')
+    if not isinstance(expected_immutable, dict):
+      raise ValueError('Expected resume manifest lacks immutable settings.')
+    if manifest['immutable'] != expected_immutable:
+      differing = sorted(
+          key
+          for key in set(manifest['immutable']) | set(expected_immutable)
+          if manifest['immutable'].get(key) != expected_immutable.get(key)
+      )
+      raise RuntimeError(
+          f'Refusing to resume {resume_directory}: immutable training '
+          f'configuration differs in fields {differing}.'
+      )
   return manifest
 
 
@@ -848,28 +946,33 @@ def ensure_run_manifest(
   """Create the manifest once or require exact append-only equality."""
   directory = os.fspath(directory)
   expected = dict(manifest)
-  normalized = build_run_manifest(**{
-      key: value
-      for key, value in expected.items()
-      if key not in ('manifest_version', 'grpo_semantics')
-  })
+  normalized = build_run_manifest(
+      immutable=expected.get('immutable'),
+      mutable=expected.get('mutable'),
+      grpo_semantics=expected.get('grpo_semantics', SEMANTICS_VERSION),
+  )
   if expected != normalized:
     raise ValueError(
-        'Run manifest must use the complete fixed Tunix-v1 schema, including '
-        'manifest_version=1 and grpo_semantics="tunix-v1".'
+        'Run manifest must use the complete v2 Tunix schema.'
     )
   path = os.path.join(directory, RUN_MANIFEST_FILENAME)
   existing = read_run_manifest(directory)
   if existing is not None:
-    if existing != expected:
-      differing = sorted(
-          key
-          for key in set(existing) | set(expected)
-          if existing.get(key) != expected.get(key)
-      )
-      raise RuntimeError(
-          f'Refusing to change append-only run manifest {path}; differing '
-          f'fields: {differing}.'
+    validate_resume_manifest(directory, expected)
+    if existing.get('mutable') != expected.get('mutable'):
+      logger.info(
+          '[manifest] retaining existing mutable settings in %s; '
+          'current launch overrides=%s',
+          path,
+          sorted(
+              key
+              for key in (
+                  set(existing.get('mutable', {}))
+                  | set(expected.get('mutable', {}))
+              )
+              if existing.get('mutable', {}).get(key)
+              != expected.get('mutable', {}).get(key)
+          ),
       )
     return path
   if os.path.isdir(directory):

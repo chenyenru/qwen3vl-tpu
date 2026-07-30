@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""Fail-closed source, environment, storage, and TPU collective preflight."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+from typing import Any
+
+
+REPORT_PREFIX = 'QWEN3VL_PREFLIGHT_JSON='
+COLLECTIVE_PREFIX = 'QWEN3VL_PREFLIGHT_COLLECTIVE='
+FINGERPRINT_PREFIX = 'QWEN3VL_PREFLIGHT_FINGERPRINT='
+
+
+def _run(repo: Path, *command: str) -> str:
+  result = subprocess.run(
+      command,
+      cwd=repo,
+      check=False,
+      capture_output=True,
+      text=True,
+  )
+  if result.returncode:
+    raise RuntimeError(
+        f'Command {command!r} failed ({result.returncode}): '
+        f'{result.stderr.strip()}'
+    )
+  return result.stdout.strip()
+
+
+def _sha256(path: Path) -> str:
+  digest = hashlib.sha256()
+  with path.open('rb') as file:
+    while chunk := file.read(8 * 1024 * 1024):
+      digest.update(chunk)
+  return digest.hexdigest()
+
+
+def _file_set_identity(root: Path, files: list[Path]) -> dict[str, Any]:
+  """Hash names, sizes, and contents of a deterministic runtime file set."""
+  digest = hashlib.sha256()
+  rows = []
+  for path in sorted(files):
+    resolved = path.resolve()
+    try:
+      name = str(resolved.relative_to(root.resolve()))
+    except ValueError:
+      name = str(resolved)
+    file_hash = _sha256(resolved)
+    size = resolved.stat().st_size
+    rows.append({'name': name, 'size': size, 'sha256': file_hash})
+    for value in (name, str(size), file_hash):
+      digest.update(value.encode())
+      digest.update(b'\0')
+  return {
+      'file_count': len(rows),
+      'sha256': digest.hexdigest(),
+      'files': rows,
+  }
+
+
+def _submodule_runtime_identity(
+    path: Path, runtime_prefixes: tuple[str, ...]
+) -> dict[str, Any]:
+  """Require a clean submodule and hash its imported runtime closure."""
+  status = _run(
+      path, 'git', 'status', '--porcelain=v1', '--untracked-files=all'
+  )
+  if status:
+    raise RuntimeError(
+        f'Runtime submodule {path} is not clean:\n{status[:4000]}'
+    )
+  tracked = _run(path, 'git', 'ls-files').splitlines()
+  runtime_files = [
+      path / name
+      for name in tracked
+      if any(name.startswith(prefix) for prefix in runtime_prefixes)
+      and (path / name).is_file()
+  ]
+  if not runtime_files:
+    raise RuntimeError(
+        f'Runtime submodule {path} has no files under {runtime_prefixes}.'
+    )
+  return {
+      'head': _run(path, 'git', 'rev-parse', 'HEAD'),
+      'runtime': _file_set_identity(path, runtime_files),
+  }
+
+
+def _source_identity(repo: Path) -> dict[str, Any]:
+  status = _run(
+      repo, 'git', 'status', '--porcelain=v1', '--untracked-files=all'
+  )
+  if status:
+    raise RuntimeError(
+        'Repository is not clean; production source must be committed:\n'
+        f'{status[:4000]}'
+    )
+  submodules = _run(repo, 'git', 'submodule', 'status', '--recursive')
+  bad_submodules = [
+      line for line in submodules.splitlines()
+      if line[:1] in ('-', '+', 'U')
+  ]
+  if bad_submodules:
+    raise RuntimeError(
+        f'Submodules are missing or do not match the gitlinks: {bad_submodules}'
+    )
+  tracked = _run(repo, 'git', 'ls-files').splitlines()
+  closure = [
+      name for name in tracked
+      if (
+          name.startswith('qwen3vl/')
+          or name in (
+              '.gitmodules',
+              'pyproject.toml',
+              'scripts/grpo_launch.sh',
+              'scripts/run_rl_vanilla.sh',
+              'scripts/grpo_multihost_preflight.py',
+          )
+      )
+      and (repo / name).is_file()
+  ]
+  digest = hashlib.sha256()
+  for name in sorted(closure):
+    digest.update(name.encode())
+    digest.update(b'\0')
+    digest.update(_sha256(repo / name).encode())
+    digest.update(b'\0')
+  tunix_path = repo / 'vendor' / 'tunix'
+  if not tunix_path.is_dir():
+    raise RuntimeError(f'Pinned Tunix submodule is missing: {tunix_path}')
+  return {
+      'git_head': _run(repo, 'git', 'rev-parse', 'HEAD'),
+      'source_closure_sha256': digest.hexdigest(),
+      'source_file_count': len(closure),
+      'submodules': submodules.splitlines(),
+      'tunix': _submodule_runtime_identity(tunix_path, ('tunix/',)),
+  }
+
+
+def _import_identity(repo: Path) -> dict[str, Any]:
+  result = {
+      'python_executable': os.path.realpath(sys.executable),
+      'python_version': '.'.join(map(str, sys.version_info[:3])),
+  }
+  for name in (
+      'datasets', 'jax', 'flax', 'optax', 'orbax.checkpoint', 'tunix',
+      'qwen3vl',
+  ):
+    module = importlib.import_module(name)
+    result[name] = {
+        'path': os.path.realpath(module.__file__ or ''),
+        'version': getattr(module, '__version__', None),
+    }
+  expected_roots = {
+      'qwen3vl': (repo / 'qwen3vl').resolve(),
+      'tunix': (repo / 'vendor' / 'tunix' / 'tunix').resolve(),
+  }
+  for name, expected_root in expected_roots.items():
+    imported = Path(result[name]['path'])
+    if not imported.is_relative_to(expected_root):
+      raise RuntimeError(
+          f'{name} imports from {imported}, expected checkout {expected_root}.'
+      )
+  return result
+
+
+def _dataset_identity(
+    dataset_id: str, split: str, cache_path: Path
+) -> dict[str, Any]:
+  """Load the exact local dataset and hash every backing Arrow artifact."""
+  import datasets
+
+  saved_path = Path(dataset_id)
+  if saved_path.is_dir() and (
+      (saved_path / 'dataset_dict.json').is_file()
+      or (saved_path / 'state.json').is_file()
+  ):
+    loaded = datasets.load_from_disk(str(saved_path))
+    if isinstance(loaded, datasets.DatasetDict):
+      if split not in loaded:
+        raise RuntimeError(
+            f'Saved dataset {saved_path} has no split {split!r}.'
+        )
+      loaded = loaded[split]
+  else:
+    loaded = datasets.load_dataset(
+        dataset_id, split=split, cache_dir=str(cache_path)
+    )
+  cache_files = [
+      Path(row['filename'])
+      for row in getattr(loaded, 'cache_files', ())
+      if row.get('filename')
+  ]
+  if not cache_files:
+    raise RuntimeError(
+        f'Dataset {dataset_id}/{split} exposed no cache files to fingerprint.'
+    )
+  missing = [str(path) for path in cache_files if not path.is_file()]
+  if missing:
+    raise RuntimeError(f'Dataset cache files are missing: {missing[:10]}')
+  metadata_files = set()
+  for artifact in cache_files:
+    for candidate in artifact.parent.glob('*.json'):
+      if candidate.is_file():
+        metadata_files.add(candidate)
+  artifact_files = sorted(set(cache_files) | metadata_files)
+  features = getattr(loaded, 'features', None)
+  if hasattr(features, 'to_dict'):
+    features = features.to_dict()
+  return {
+      'id': dataset_id,
+      'split': split,
+      'dataset_fingerprint': getattr(loaded, '_fingerprint', None),
+      'row_count': len(loaded),
+      'features': features,
+      'artifacts': _file_set_identity(cache_path, artifact_files),
+  }
+
+
+def _model_identity(model_dir: Path) -> dict[str, Any]:
+  required = model_dir / 'config.json'
+  if not required.is_file():
+    raise RuntimeError(f'Model config is missing: {required}')
+  weights = sorted(model_dir.glob('*.safetensors'))
+  if not weights:
+    raise RuntimeError(f'No safetensors weights found under {model_dir}')
+  return {
+      'path': str(model_dir),
+      'config_sha256': _sha256(required),
+      'index_sha256': (
+          _sha256(model_dir / 'model.safetensors.index.json')
+          if (model_dir / 'model.safetensors.index.json').is_file()
+          else None
+      ),
+      'weights': [
+          {
+              'name': path.name,
+              'size': path.stat().st_size,
+              'sha256': _sha256(path),
+          }
+          for path in weights
+      ],
+  }
+
+
+def _checkpoint_identity(
+    checkpoint_dir: Path | None, checkpoint_step: int | None
+) -> dict[str, Any] | None:
+  if checkpoint_dir is None:
+    return None
+  manifest = checkpoint_dir / 'grpo_run_config.json'
+  if not manifest.is_file():
+    raise RuntimeError(f'Resume manifest is missing: {manifest}')
+  if checkpoint_step is None:
+    raise RuntimeError('Resume checkpoint path requires --checkpoint-step.')
+  step_path = checkpoint_dir / str(checkpoint_step)
+  if not step_path.exists():
+    raise RuntimeError(f'Resume checkpoint step is missing: {step_path}')
+  return {
+      'path': str(checkpoint_dir),
+      'step': checkpoint_step,
+      'manifest_sha256': _sha256(manifest),
+  }
+
+
+def build_report(args: argparse.Namespace) -> dict[str, Any]:
+  repo = args.repo.resolve()
+  mount = args.bucket_mount.resolve()
+  errors = []
+  if not mount.is_dir():
+    errors.append(f'bucket mount is not a directory: {mount}')
+  elif not os.path.ismount(mount):
+    errors.append(f'bucket path is not mounted: {mount}')
+  dataset_cache = args.dataset_cache.resolve()
+  if not dataset_cache.is_dir():
+    errors.append(f'dataset cache is missing: {dataset_cache}')
+  comparable: dict[str, Any] = {
+      'source': _source_identity(repo),
+      'imports': _import_identity(repo),
+      'model': _model_identity(args.model_dir.resolve()),
+      'checkpoint': _checkpoint_identity(
+          args.checkpoint_dir.resolve() if args.checkpoint_dir else None,
+          args.checkpoint_step,
+      ),
+      'dataset': _dataset_identity(
+          args.dataset_id, args.dataset_split, dataset_cache
+      ),
+      'storage': {
+          'bucket_mount': str(mount),
+          'gcs_bucket': args.gcs_bucket,
+          'zone': args.zone,
+      },
+      'topology': {
+          'process_count': args.process_count,
+          'chips_per_host': args.chips_per_host,
+          'mesh_shape': args.mesh_shape,
+      },
+  }
+  canonical = json.dumps(
+      comparable, sort_keys=True, separators=(',', ':'), allow_nan=False
+  )
+  runtime_comparable = {
+      key: value for key, value in comparable.items() if key != 'checkpoint'
+  }
+  runtime_canonical = json.dumps(
+      runtime_comparable,
+      sort_keys=True,
+      separators=(',', ':'),
+      allow_nan=False,
+  )
+  return {
+      'schema_version': 1,
+      'host': socket.gethostname(),
+      'fingerprint': hashlib.sha256(canonical.encode()).hexdigest(),
+      'runtime_fingerprint': hashlib.sha256(
+          runtime_canonical.encode()
+      ).hexdigest(),
+      'comparable': comparable,
+      'errors': errors,
+  }
+
+
+def compare_reports(path: Path, expected_workers: int) -> None:
+  reports = []
+  for line in path.read_text(encoding='utf-8').splitlines():
+    marker = line.find(REPORT_PREFIX)
+    if marker >= 0:
+      reports.append(json.loads(line[marker + len(REPORT_PREFIX):]))
+  if len(reports) != expected_workers:
+    raise RuntimeError(
+        f'Expected {expected_workers} worker reports, found {len(reports)}.'
+    )
+  hosts = [report['host'] for report in reports]
+  if len(set(hosts)) != expected_workers:
+    raise RuntimeError(f'Worker reports contain duplicate hosts: {hosts}')
+  failures = {
+      report['host']: report['errors']
+      for report in reports if report.get('errors')
+  }
+  if failures:
+    raise RuntimeError(f'Worker preflight failures: {failures}')
+  fingerprints = {
+      report['fingerprint'] for report in reports
+  }
+  if len(fingerprints) != 1:
+    summary = {
+        report['host']: report['fingerprint'] for report in reports
+    }
+    raise RuntimeError(
+        f'Worker source/environment identities differ: {summary}'
+    )
+  print(
+      f'[preflight] workers={expected_workers} fingerprint='
+      f'{reports[0]["fingerprint"]} source='
+      f'{reports[0]["comparable"]["source"]["git_head"]}'
+  )
+  runtime_fingerprints = {
+      report['runtime_fingerprint'] for report in reports
+  }
+  if len(runtime_fingerprints) != 1:
+    raise RuntimeError('Worker runtime fingerprints differ.')
+  print(FINGERPRINT_PREFIX + reports[0]['runtime_fingerprint'])
+
+
+def collective_probe(expected_processes: int, expected_local_devices: int) -> None:
+  os.environ.setdefault('TUNIX_JAX_DISTRIBUTED_AUTO_INIT', '1')
+  os.environ.setdefault(
+      'TUNIX_JAX_DISTRIBUTED_INIT_TIMEOUT_SECONDS', '180'
+  )
+  from qwen3vl.train_example import _maybe_initialize_jax_distributed
+  _maybe_initialize_jax_distributed()
+  import jax
+  import jax.numpy as jnp
+  from jax.experimental import multihost_utils
+
+  if jax.process_count() != expected_processes:
+    raise RuntimeError(
+        f'Collective probe expected {expected_processes} processes, '
+        f'JAX initialized {jax.process_count()}.'
+    )
+  if jax.local_device_count() != expected_local_devices:
+    raise RuntimeError(
+        f'Collective probe expected {expected_local_devices} local devices, '
+        f'JAX found {jax.local_device_count()}.'
+    )
+  gathered = multihost_utils.process_allgather(
+      jnp.asarray(jax.process_index(), dtype=jnp.int32), tiled=False
+  )
+  observed = sorted(int(value) for value in jax.device_get(gathered).reshape(-1))
+  expected = list(range(expected_processes))
+  if observed != expected:
+    raise RuntimeError(
+        f'Collective probe observed process IDs {observed}, expected {expected}.'
+    )
+  print(COLLECTIVE_PREFIX + json.dumps({
+      'host': socket.gethostname(),
+      'process_index': jax.process_index(),
+      'process_count': jax.process_count(),
+      'local_device_count': jax.local_device_count(),
+      'global_device_count': jax.device_count(),
+  }, sort_keys=True))
+
+
+def parser() -> argparse.ArgumentParser:
+  result = argparse.ArgumentParser()
+  modes = result.add_mutually_exclusive_group(required=True)
+  modes.add_argument('--emit', action='store_true')
+  modes.add_argument('--compare', type=Path)
+  modes.add_argument('--collective', action='store_true')
+  result.add_argument('--expected-workers', type=int)
+  result.add_argument('--expected-local-devices', type=int)
+  result.add_argument('--repo', type=Path)
+  result.add_argument('--model-dir', type=Path)
+  result.add_argument('--bucket-mount', type=Path)
+  result.add_argument('--gcs-bucket')
+  result.add_argument('--zone')
+  result.add_argument('--dataset-id')
+  result.add_argument('--dataset-split')
+  result.add_argument('--dataset-cache', type=Path)
+  result.add_argument('--process-count', type=int)
+  result.add_argument('--chips-per-host', type=int)
+  result.add_argument('--mesh-shape')
+  result.add_argument('--checkpoint-dir', type=Path)
+  result.add_argument('--checkpoint-step', type=int)
+  return result
+
+
+def main() -> None:
+  args = parser().parse_args()
+  if args.compare:
+    if not args.expected_workers:
+      raise SystemExit('--compare requires --expected-workers.')
+    compare_reports(args.compare, args.expected_workers)
+    return
+  if args.collective:
+    if not args.expected_workers or not args.expected_local_devices:
+      raise SystemExit(
+          '--collective requires --expected-workers and '
+          '--expected-local-devices.'
+      )
+    collective_probe(args.expected_workers, args.expected_local_devices)
+    return
+  required = (
+      'repo', 'model_dir', 'bucket_mount', 'gcs_bucket', 'zone',
+      'dataset_id', 'dataset_split', 'dataset_cache', 'process_count',
+      'chips_per_host', 'mesh_shape',
+  )
+  missing = [name for name in required if getattr(args, name) is None]
+  if missing:
+    raise SystemExit(f'--emit is missing required arguments: {missing}')
+  print(
+      REPORT_PREFIX
+      + json.dumps(build_report(args), sort_keys=True, allow_nan=False)
+  )
+
+
+if __name__ == '__main__':
+  main()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 from pathlib import Path
+import types
 
 import jax
 import jax.numpy as jnp
@@ -299,6 +300,207 @@ def test_align_completion_logps_uses_shifted_model_coordinates() -> None:
   )
 
 
+def test_behavior_logps_are_validated_aligned_and_frozen() -> None:
+  mask = np.array([
+      [0, 0, 1, 1, 0],
+      [0, 0, 1, 0, 0],
+  ], dtype=bool)
+  aligned = data_lib.validate_and_align_behavior_logps(
+      [np.array([7, 8]), np.array([9])],
+      [np.array([-0.2, -0.3]), np.array([-0.4])],
+      mask,
+  )
+  np.testing.assert_array_equal(
+      aligned,
+      np.array([
+          [0.0, -0.2, -0.3, 0.0],
+          [0.0, -0.4, 0.0, 0.0],
+      ], dtype=np.float32),
+  )
+  assert not aligned.flags.writeable
+
+
+@pytest.mark.parametrize(
+    ('tokens', 'logps', 'message'),
+    [
+        ([np.array([1])], None, 'did not return'),
+        (
+            [np.array([1, 2])],
+            [np.array([-0.1])],
+            '2 sampled tokens but 1 log-probabilities',
+        ),
+        (
+            [np.array([1])],
+            [np.array([np.nan])],
+            'non-finite',
+        ),
+    ],
+)
+def test_behavior_logps_fail_closed(tokens, logps, message) -> None:
+  with pytest.raises(RuntimeError, match=message):
+    data_lib.validate_and_align_behavior_logps(
+        tokens, logps, np.array([[0, 1]], dtype=bool)
+    )
+
+
+def test_global_token_mean_scales_use_every_process(monkeypatch) -> None:
+  monkeypatch.setattr(runtime_lib.jax, 'process_count', lambda: 2)
+  monkeypatch.setattr(
+      runtime_lib.multihost_utils,
+      'process_allgather',
+      lambda value, tiled: np.asarray([[3.0, 1.0], [1.0, 7.0]]),
+  )
+  scales = runtime_lib.global_completion_microbatch_loss_scales(
+      [
+          np.ones((1, 3), dtype=bool),
+          np.ones((1, 1), dtype=bool),
+      ],
+      'token-mean',
+  )
+  np.testing.assert_allclose(scales, [1 / 3, 2 / 3])
+
+
+def test_global_token_scales_match_unsplit_objective_with_unequal_hosts(
+    monkeypatch,
+) -> None:
+  monkeypatch.setattr(runtime_lib.jax, 'process_count', lambda: 2)
+  monkeypatch.setattr(
+      runtime_lib.multihost_utils,
+      'process_allgather',
+      lambda value, tiled: np.asarray([[3.0, 1.0], [1.0, 7.0]]),
+  )
+  masks = [
+      jnp.asarray([
+          [1, 1, 1, 0, 0, 0, 0],
+          [1, 0, 0, 0, 0, 0, 0],
+      ], dtype=jnp.float32),
+      jnp.asarray([
+          [1, 0, 0, 0, 0, 0, 0],
+          [1, 1, 1, 1, 1, 1, 1],
+      ], dtype=jnp.float32),
+  ]
+  current = [
+      jnp.asarray([[-1.0] * 7, [-0.8] * 7]),
+      jnp.asarray([[-1.3] * 7, [-0.6] * 7]),
+  ]
+  old = [
+      current[0] + jnp.asarray([[0.2] * 7, [-0.1] * 7]),
+      current[1] + jnp.asarray([[0.3] * 7, [-0.2] * 7]),
+  ]
+  advantages = [
+      jnp.asarray([1.0, -0.5]),
+      jnp.asarray([0.25, -1.25]),
+  ]
+  config = training.CoreGRPOConfig(
+      num_generations=2, beta=0.0, loss_agg_mode='token-mean'
+  )
+  micro_losses = [
+      training.grpo_objective(
+          current[index],
+          masks[index],
+          advantages[index],
+          old_per_token_logps=old[index],
+          ref_per_token_logps=None,
+          config=config,
+      )[0]
+      for index in range(2)
+  ]
+  scales = runtime_lib.global_completion_microbatch_loss_scales(
+      [np.asarray(masks[0][0:1]), np.asarray(masks[1][0:1])],
+      'token-mean',
+  )
+  split_loss = sum(
+      scale * loss for scale, loss in zip(scales, micro_losses)
+  )
+  full_loss = training.grpo_objective(
+      jnp.concatenate(current),
+      jnp.concatenate(masks),
+      jnp.concatenate(advantages),
+      old_per_token_logps=jnp.concatenate(old),
+      ref_per_token_logps=None,
+      config=config,
+  )[0]
+  np.testing.assert_allclose(split_loss, full_loss, rtol=1e-6, atol=1e-6)
+
+
+def test_vanilla_actor_topology_is_process_fsdp_and_local_tp() -> None:
+  runtime_lib.validate_vanilla_actor_topology(
+      (8, 4), process_count=8, local_device_count=4, device_count=32
+  )
+  with pytest.raises(RuntimeError, match='expected \\(8, 4\\)'):
+    runtime_lib.validate_vanilla_actor_topology(
+        (4, 8), process_count=8, local_device_count=4, device_count=32
+    )
+  with pytest.raises(RuntimeError, match='inconsistent'):
+    runtime_lib.validate_vanilla_actor_topology(
+        (8, 4), process_count=8, local_device_count=4, device_count=31
+    )
+
+
+def test_multihost_requires_preflight_sha256() -> None:
+  runtime_lib.validate_multihost_preflight_identity(None, process_count=1)
+  runtime_lib.validate_multihost_preflight_identity(
+      'a' * 64, process_count=8
+  )
+  for invalid in (None, 'unknown', 'a' * 12, 'g' * 64):
+    with pytest.raises(RuntimeError, match='launcher preflight'):
+      runtime_lib.validate_multihost_preflight_identity(
+          invalid, process_count=8
+      )
+
+
+def test_single_process_finite_gate_rejects_before_update(monkeypatch) -> None:
+  monkeypatch.setattr(runtime_lib.jax, 'process_count', lambda: 1)
+  monkeypatch.setattr(runtime_lib.jax, 'process_index', lambda: 0)
+  runtime_lib.require_finite_update(
+      types.SimpleNamespace(run_id='test'),
+      rollout_step=1,
+      optimizer_step=1,
+      values={'loss': 0.5, 'ratio_max': 1.1, 'grad_norm': 2.0},
+  )
+  with pytest.raises(FloatingPointError, match='finite gate failed'):
+    runtime_lib.require_finite_update(
+        types.SimpleNamespace(run_id='test'),
+        rollout_step=1,
+        optimizer_step=1,
+        values={'loss': np.nan, 'ratio_max': 1.1, 'grad_norm': 2.0},
+    )
+
+
+def test_multihost_finite_gate_propagates_peer_failure(monkeypatch) -> None:
+  class FakeClient:
+    values = {}
+
+    def key_value_set(self, key, value):
+      self.values[key] = value
+
+    def wait_at_barrier(self, key, timeout):
+      del key, timeout
+
+    def blocking_key_value_get(self, key, timeout):
+      del timeout
+      if key.endswith('_1'):
+        return json.dumps({
+            'process_index': 1,
+            'values': {'loss': float('nan')},
+            'finite': False,
+        })
+      return self.values[key]
+
+  monkeypatch.setattr(runtime_lib.jax, 'process_count', lambda: 2)
+  monkeypatch.setattr(runtime_lib.jax, 'process_index', lambda: 0)
+  monkeypatch.setattr(
+      runtime_lib.jax_distributed.global_state, 'client', FakeClient()
+  )
+  with pytest.raises(FloatingPointError, match='"process_index": 1'):
+    runtime_lib.require_finite_update(
+        types.SimpleNamespace(run_id='test'),
+        rollout_step=2,
+        optimizer_step=3,
+        values={'loss': 0.5, 'ratio_max': 1.1, 'grad_norm': 2.0},
+    )
+
+
 @pytest.mark.parametrize(
     'mode', ['token-mean', 'sequence-mean-token-mean']
 )
@@ -502,9 +704,11 @@ def test_exact_trajectory_rejects_prompt_token_drift(monkeypatch) -> None:
 
 def test_manifest_is_fixed_tunix_and_append_only(tmp_path) -> None:
   manifest = tracking.build_run_manifest(
-      model_id='Qwen3-VL-8B-Instruct',
+      immutable={'model_id': 'Qwen3-VL-8B-Instruct'},
+      mutable={'max_steps': 10},
   )
   assert manifest['grpo_semantics'] == 'tunix-v1'
+  assert manifest['manifest_version'] == 2
   path = tracking.ensure_run_manifest(tmp_path, manifest)
   assert json.loads(
       (tmp_path / tracking.RUN_MANIFEST_FILENAME).read_text()
@@ -512,9 +716,20 @@ def test_manifest_is_fixed_tunix_and_append_only(tmp_path) -> None:
   assert path == str(tmp_path / tracking.RUN_MANIFEST_FILENAME)
   assert tracking.ensure_run_manifest(tmp_path, manifest) == path
 
-  changed = dict(manifest, model_id='different-model')
-  with pytest.raises(RuntimeError, match='append-only'):
+  changed = tracking.build_run_manifest(
+      immutable={'model_id': 'different-model'},
+      mutable={'max_steps': 10},
+  )
+  with pytest.raises(RuntimeError, match='immutable training'):
     tracking.ensure_run_manifest(tmp_path, changed)
+
+  extended = tracking.build_run_manifest(
+      immutable={'model_id': 'Qwen3-VL-8B-Instruct'},
+      mutable={'max_steps': 20},
+  )
+  assert tracking.ensure_run_manifest(tmp_path, extended) == path
+  with pytest.raises(RuntimeError, match='immutable training'):
+    tracking.validate_resume_manifest(tmp_path, changed)
 
   old_checkpoint = tmp_path / 'old-checkpoint'
   old_checkpoint.mkdir()
@@ -533,10 +748,38 @@ def test_manifest_is_fixed_tunix_and_append_only(tmp_path) -> None:
     tracking.build_run_manifest(grpo_semantics='legacy-v0')
 
 
+def test_legacy_manifest_requires_explicit_compatible_migration(tmp_path) -> None:
+  legacy = tmp_path / 'legacy'
+  legacy.mkdir()
+  (legacy / tracking.RUN_MANIFEST_FILENAME).write_text(json.dumps({
+      'manifest_version': 1,
+      'grpo_semantics': 'tunix-v1',
+      'model_id': 'model-a',
+      'num_generations': 8,
+      'max_steps': 100,
+  }))
+  expected = tracking.build_run_manifest(
+      immutable={'model_id': 'model-a', 'num_generations': 8},
+      mutable={'max_steps': 200},
+  )
+  with pytest.raises(RuntimeError, match='manifest_version=2'):
+    tracking.validate_resume_manifest(legacy, expected)
+  assert tracking.validate_resume_manifest(
+      legacy, expected, allow_legacy=True
+  )['manifest_version'] == 1
+  incompatible = tracking.build_run_manifest(
+      immutable={'model_id': 'model-b', 'num_generations': 8},
+  )
+  with pytest.raises(RuntimeError, match='known immutable'):
+    tracking.validate_resume_manifest(
+        legacy, incompatible, allow_legacy=True
+    )
+
+
 def test_tunix_manifest_rejects_nonempty_pre_manifest_directory(tmp_path) -> None:
   (tmp_path / '150').mkdir()
   manifest = tracking.build_run_manifest(
-      model_id='Qwen3-VL-8B-Instruct',
+      immutable={'model_id': 'Qwen3-VL-8B-Instruct'},
   )
   with pytest.raises(RuntimeError, match='non-empty pre-manifest'):
     tracking.ensure_run_manifest(tmp_path, manifest)
@@ -551,3 +794,20 @@ def test_full_state_checkpoint_rejects_model_only_payload() -> None:
       'total_updates': 12,
       'rollout_step': 3,
   })
+
+
+def test_restored_checkpoint_counters_are_consistent() -> None:
+  tracking.validate_restored_counters(
+      requested_step=12, total_updates=12, rollout_step=3
+  )
+  with pytest.raises(RuntimeError, match='total_updates=11'):
+    tracking.validate_restored_counters(
+        requested_step=12, total_updates=11, rollout_step=3
+    )
+  for rollout_step in (0, 13):
+    with pytest.raises(RuntimeError, match='invalid rollout_step'):
+      tracking.validate_restored_counters(
+          requested_step=12,
+          total_updates=12,
+          rollout_step=rollout_step,
+      )

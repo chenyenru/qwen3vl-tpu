@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import threading
@@ -246,6 +247,92 @@ def resolve_global_sequence_length_buckets(
   return global_tuple, selected
 
 
+def validate_vanilla_actor_topology(
+    mesh_shape: tuple[int, ...],
+    *,
+    process_count: int,
+    local_device_count: int,
+    device_count: int,
+) -> None:
+  """Enforce the supported process-FSDP and local-TP topology."""
+  expected = (process_count, local_device_count)
+  if tuple(mesh_shape) != expected:
+    raise RuntimeError(
+        'Vanilla multihost actor topology requires '
+        'mesh=(fsdp=process_count,tp=local_device_count); '
+        f'expected {expected}, got {tuple(mesh_shape)}.'
+    )
+  if device_count != process_count * local_device_count:
+    raise RuntimeError(
+        'JAX device topology is inconsistent: '
+        f'device_count={device_count}, process_count={process_count}, '
+        f'local_device_count={local_device_count}.'
+    )
+
+
+def validate_multihost_preflight_identity(
+    source_manifest_hash: str | None, *, process_count: int
+) -> None:
+  """Require the launcher's all-worker SHA-256 evidence for multihost."""
+  if process_count <= 1:
+    return
+  if not source_manifest_hash or re.fullmatch(
+      r'[0-9a-f]{64}', source_manifest_hash
+  ) is None:
+    raise RuntimeError(
+        'Multihost vanilla GRPO requires the checked-in launcher preflight. '
+        'QWEN3VL_SOURCE_MANIFEST_HASH must be its 64-character SHA-256 '
+        f'fingerprint, got {source_manifest_hash!r}.'
+    )
+
+
+def global_completion_microbatch_loss_scales(
+    completion_masks: list[np.ndarray | jax.Array],
+    loss_agg_mode: str,
+) -> list[float]:
+  """Normalize micro-batch losses using counts from every process."""
+  if not completion_masks:
+    raise ValueError('At least one completion mask is required.')
+  arrays = [np.asarray(mask) for mask in completion_masks]
+  if any(mask.ndim != 2 for mask in arrays):
+    raise ValueError('Every completion mask must have shape [batch, length].')
+  if loss_agg_mode == 'token-mean':
+    local_weights = np.asarray(
+        [mask.sum() for mask in arrays], dtype=np.float32
+    )
+  elif loss_agg_mode == 'sequence-mean-token-mean':
+    local_weights = np.asarray(
+        [mask.shape[0] for mask in arrays], dtype=np.float32
+    )
+  else:
+    raise ValueError(f'Unsupported loss aggregation mode: {loss_agg_mode!r}.')
+  if jax.process_count() == 1:
+    global_weights = local_weights
+  else:
+    gathered = np.asarray(
+        multihost_utils.process_allgather(local_weights, tiled=False),
+        dtype=np.float32,
+    )
+    expected = jax.process_count() * local_weights.size
+    if gathered.size != expected:
+      raise RuntimeError(
+          'Micro-batch weight all-gather returned an unexpected shape: '
+          f'{gathered.shape}; expected {jax.process_count()} hosts x '
+          f'{local_weights.size} micro-batches.'
+      )
+    global_weights = gathered.reshape(
+        jax.process_count(), local_weights.size
+    ).sum(axis=0)
+  total = float(global_weights.sum())
+  if total <= 0:
+    if loss_agg_mode == 'token-mean':
+      raise RuntimeError(
+          'The global logical batch contains no completion tokens.'
+      )
+    raise RuntimeError('The global logical batch contains no completions.')
+  return (global_weights / total).tolist()
+
+
 def make_actor_mesh(mesh_shape: tuple[int, ...]) -> jax.sharding.Mesh:
   """Create the global FSDP/TP actor mesh."""
   if jax.process_count() > 1 or any(size > 1 for size in mesh_shape):
@@ -434,7 +521,10 @@ def build_rollout_engine(
       top_p=config.top_p,
       top_k=config.top_k,
       eos_tokens=qwen_stop_token_ids(processor),
-      return_logprobs=config.logprob_parity_enabled,
+      return_logprobs=(
+          config.rollout_engine == 'vanilla'
+          or config.logprob_parity_enabled
+      ),
   )
   if config.rollout_engine == 'vllm':
     if jax.process_count() > 1 and not config.vllm_global_mesh:
@@ -809,6 +899,55 @@ def coordinate_primary_initialization(
         f'Primary initialization phase {phase!r} failed: '
         f'{status.get("error") or "unknown error"}.'
     ) from primary_error
+
+
+def require_finite_update(
+    config: TrainerConfig,
+    *,
+    rollout_step: int,
+    optimizer_step: int,
+    values: dict[str, float],
+) -> None:
+  """Fail every host before optimizer mutation when an update is non-finite."""
+  normalized = {name: float(value) for name, value in values.items()}
+  payload = {
+      'process_index': jax.process_index(),
+      'values': normalized,
+      'finite': all(np.isfinite(value) for value in normalized.values()),
+  }
+  if jax.process_count() == 1:
+    records = [payload]
+  else:
+    client = jax_distributed.global_state.client
+    if client is None:
+      raise RuntimeError(
+          'Multi-host finite-update gate has no distributed client.'
+      )
+    timeout_ms = int(os.environ.get(
+        'QWEN3VL_FINITE_GATE_TIMEOUT_MS', '180000'
+    ))
+    prefix = (
+        f'{config.run_id}_finite_rollout_{rollout_step}_'
+        f'optimizer_{optimizer_step}'
+    )
+    client.key_value_set(
+        f'{prefix}_{jax.process_index()}',
+        json.dumps(payload, sort_keys=True, allow_nan=True),
+    )
+    client.wait_at_barrier(f'{prefix}_ready', timeout_ms)
+    records = [
+        json.loads(client.blocking_key_value_get(
+            f'{prefix}_{process}', timeout_ms
+        ))
+        for process in range(jax.process_count())
+    ]
+  invalid = [record for record in records if not record['finite']]
+  if invalid:
+    raise FloatingPointError(
+        'Refusing optimizer mutation because the coordinated finite gate '
+        f'failed before optimizer step {optimizer_step}: '
+        f'{json.dumps(invalid, sort_keys=True, allow_nan=True)}'
+    )
 
 
 def post_rollout_barrier(config: TrainerConfig, step: int) -> float:

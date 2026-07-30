@@ -409,6 +409,17 @@ def main():
   # host-local TPU subsets, which can crash when they load process 0's warm
   # executable (JAX issue #38004). initialize_jax enforces this fail closed.
   runtime_lib.initialize_jax(rollout_engine=ROLLOUT_ENGINE)
+  if ROLLOUT_ENGINE == 'vanilla':
+    runtime_lib.validate_multihost_preflight_identity(
+        os.environ.get('QWEN3VL_SOURCE_MANIFEST_HASH'),
+        process_count=jax.process_count(),
+    )
+    runtime_lib.validate_vanilla_actor_topology(
+        MESH_SHAPE,
+        process_count=jax.process_count(),
+        local_device_count=jax.local_device_count(),
+        device_count=jax.device_count(),
+    )
   is_primary = jax.process_index() == 0
   if is_primary:
     os.makedirs(CKPT_DIR, exist_ok=True)
@@ -509,32 +520,70 @@ def main():
       jax.device_count(),
       jax.local_device_count(),
   )
-  if RESUME_FROM:
-    tracking.validate_resume_manifest(RESUME_FROM)
   run_manifest = tracking.build_run_manifest(
-      model_id=MODEL_ID,
-      resolved_model_dir=(
-          model_dir if '://' in model_dir else os.path.abspath(model_dir)
-      ),
-      model_size=MODEL_SIZE,
-      rollout_engine=ROLLOUT_ENGINE,
-      num_generations=NUM_GENERATIONS,
-      num_iterations=NUM_ITERATIONS,
-      loss_agg_mode=LOSS_AGG_MODE,
-      beta=KL_COEFF,
-      epsilon=CLIP_EPS_LOW,
-      epsilon_high=CLIP_EPS_HIGH,
-      global_completion_mini_batch=None,
-      global_prompt_train_micro_batch=train_micro_batch_global,
-      completion_micro_batch_size=completion_micro_batch_size,
-      data_shuffle_seed=DATA_SHUFFLE_SEED,
-      max_new_tokens=MAX_NEW_TOKENS,
-      max_seq_len=MAX_SEQ_LEN,
-      rollout_prompt_len=ROLLOUT_PROMPT_LEN,
-      train_seq_len_buckets=list(TRAIN_SEQ_LEN_BUCKETS),
-      max_steps=MAX_STEPS,
-      step_interpretation='optimizer-updates',
+      immutable={
+          'source_manifest_hash': os.environ.get(
+              'QWEN3VL_SOURCE_MANIFEST_HASH', 'unverified'
+          ),
+          'model_id': MODEL_ID,
+          'resolved_model_dir': (
+              model_dir if '://' in model_dir else os.path.abspath(model_dir)
+          ),
+          'model_size': MODEL_SIZE,
+          'dataset_id': CONFIG.dataset_id,
+          'dataset_split': CONFIG.dataset_split,
+          'system_prompt': SYSTEM_PROMPT,
+          'rollout_engine': ROLLOUT_ENGINE,
+          'process_count': jax.process_count(),
+          'local_device_count': jax.local_device_count(),
+          'mesh_shape': list(MESH_SHAPE),
+          'num_prompts_per_process': NUM_PROMPTS,
+          'num_generations': NUM_GENERATIONS,
+          'num_iterations': NUM_ITERATIONS,
+          'loss_agg_mode': LOSS_AGG_MODE,
+          'beta': KL_COEFF,
+          'epsilon': CLIP_EPS_LOW,
+          'epsilon_high': CLIP_EPS_HIGH,
+          'global_prompt_train_micro_batch': train_micro_batch_global,
+          'completion_micro_batch_size': completion_micro_batch_size,
+          'data_shuffle_seed': DATA_SHUFFLE_SEED,
+          'max_new_tokens': MAX_NEW_TOKENS,
+          'max_seq_len': MAX_SEQ_LEN,
+          'rollout_cache_size': CONFIG.rollout_cache_size,
+          'rollout_prompt_len': ROLLOUT_PROMPT_LEN,
+          'train_seq_len_buckets': list(TRAIN_SEQ_LEN_BUCKETS),
+          'max_image_size': CONFIG.max_image_size,
+          'forced_vision_length': CONFIG.forced_vision_length,
+          'forced_vision_windows': CONFIG.forced_vision_windows,
+          'forced_vision_hw': CONFIG.forced_vision_hw,
+          'temperature': CONFIG.temperature,
+          'top_p': CONFIG.top_p,
+          'top_k': CONFIG.top_k,
+          'learning_rate': CONFIG.learning_rate,
+          'grad_clip': CONFIG.grad_clip,
+          'lr_warmup_steps': CONFIG.lr_warmup_steps,
+          'format_reward_weight': FORMAT_REWARD_WEIGHT,
+          'step_interpretation': 'optimizer-updates',
+      },
+      mutable={
+          'max_steps': MAX_STEPS,
+          'checkpoint_every_n_steps': CKPT_EVERY_N_STEPS,
+          'checkpoint_max_to_keep': CONFIG.ckpt_max_to_keep,
+          'checkpoints_disabled': DISABLE_CHECKPOINTS,
+          'sample_dump_enabled': CONFIG.sample_dump_enabled,
+          'gradient_diagnostics_enabled': (
+              CONFIG.gradient_diagnostics_enabled
+          ),
+      },
   )
+  if RESUME_FROM:
+    tracking.validate_resume_manifest(
+        RESUME_FROM,
+        run_manifest,
+        allow_legacy=os.environ.get(
+            'QWEN3VL_ALLOW_LEGACY_MANIFEST', '0'
+        ).strip().lower() in ('1', 'true', 'yes', 'on'),
+    )
   manifest_path = os.path.join(CKPT_DIR, tracking.RUN_MANIFEST_FILENAME)
   if is_primary:
     manifest_path = tracking.ensure_run_manifest(CKPT_DIR, run_manifest)
@@ -774,7 +823,7 @@ def main():
     # mode was per-process prompt-length divergence → different compiled
     # decode graphs → the run hangs ~7 min in with no traceback. This
     # check makes the regression loud at step 1 instead of silent later.
-    if step == 1:
+    if step == restored_rollout_step + 1:
       local_len = jnp.asarray(rollout_out.prompt_seq_len, dtype=jnp.int32)
       all_lens = multihost_utils.process_allgather(local_len)
       all_lens_np = np.asarray(all_lens)
@@ -785,7 +834,8 @@ def main():
             ' forced_prompt_length — multi-host SPMD will silent-die.'
         )
       logger.info(
-          '[step 1] prompt_seq_len OK across %d hosts: %d',
+          '[step %d] prompt_seq_len OK across %d hosts: %d',
+          step,
           int(all_lens_np.size),
           ROLLOUT_PROMPT_LEN,
       )
@@ -966,7 +1016,19 @@ def main():
             'sequence_bucket': sequence_bucket,
             'global_required_sequence_length': global_required_length,
         })
-        if ROLLOUT_ENGINE == 'vllm' and NUM_ITERATIONS > 1:
+        if ROLLOUT_ENGINE == 'vanilla':
+          micro_chunks[-1]['sampled_old_logps'] = (
+              data_lib.validate_and_align_behavior_logps(
+                  rollout_out.tokens[micro_lo:micro_hi],
+                  (
+                      None
+                      if rollout_out.logprobs is None
+                      else rollout_out.logprobs[micro_lo:micro_hi]
+                  ),
+                  encoded.completion_mask,
+              )
+          )
+        elif ROLLOUT_ENGINE == 'vllm' and NUM_ITERATIONS > 1:
           if rollout_out.logprobs is None:
             raise RuntimeError(
                 'tunix-v1 with vLLM and NUM_ITERATIONS>1 requires sampled '
@@ -979,9 +1041,17 @@ def main():
               ),
               dtype=np.float32,
           )
-      scales = training.completion_microbatch_loss_scales(
-          [micro['encoded'].completion_mask for micro in micro_chunks],
-          LOSS_AGG_MODE,
+      scale_masks = [
+          micro['encoded'].completion_mask for micro in micro_chunks
+      ]
+      scales = (
+          runtime_lib.global_completion_microbatch_loss_scales(
+              scale_masks, LOSS_AGG_MODE
+          )
+          if ROLLOUT_ENGINE == 'vanilla'
+          else training.completion_microbatch_loss_scales(
+              scale_masks, LOSS_AGG_MODE
+          )
       )
       for micro, loss_scale in zip(micro_chunks, scales):
         micro['loss_scale'] = jnp.asarray(loss_scale, dtype=jnp.float32)
@@ -1012,11 +1082,13 @@ def main():
             )
       chunks.append({'micro_chunks': micro_chunks})
 
-    # 6b. Behavior-policy and reference-policy logps are computed once before
-    # any update from this rollout. A one-update rollout uses Tunix's stopped-
-    # gradient current-policy shortcut; every multi-update rollout caches the
-    # behavior policy so later updates retain the original PPO denominator.
-    needs_old_logps = optimizer_updates_per_outer_step > 1
+    # 6b. Vanilla uses the exact sampled behavior logps for every update.
+    # Reference logps and the legacy vLLM fallback are evaluated once before
+    # any update from this rollout.
+    needs_old_logps = (
+        ROLLOUT_ENGINE == 'vanilla'
+        or optimizer_updates_per_outer_step > 1
+    )
     needs_ref_logps = KL_COEFF > 0
     if needs_old_logps or needs_ref_logps:
       with mesh:
@@ -1032,16 +1104,23 @@ def main():
                   batch_axis=0,
                   dtype=np.float32,
               )
-            logps_chunk['old_logps'] = (
-                sampled_old_logps
-                if needs_old_logps
-                and sampled_old_logps is not None
-                else (
-                    training.logps_step(model, **logps_kwargs)
-                    if needs_old_logps
-                    else None
+            if ROLLOUT_ENGINE == 'vanilla':
+              if sampled_old_logps is None:
+                raise RuntimeError(
+                    'Vanilla training requires sampled behavior '
+                    'log-probabilities for every completion micro-batch.'
                 )
-            )
+              logps_chunk['old_logps'] = sampled_old_logps
+            else:
+              logps_chunk['old_logps'] = (
+                  sampled_old_logps
+                  if needs_old_logps and sampled_old_logps is not None
+                  else (
+                      training.logps_step(model, **logps_kwargs)
+                      if needs_old_logps
+                      else None
+                  )
+              )
             logps_chunk['ref_logps'] = (
                 training.logps_step(ref_model, **logps_kwargs)
                 if ref_model is not None
@@ -1135,7 +1214,9 @@ def main():
               clip_eps_high=CLIP_EPS_HIGH,
               kl_coeff=KL_COEFF,
               loss_agg_mode=LOSS_AGG_MODE,
-              log_metrics=WANDB_ENABLED,
+              # The vanilla finite-update gate consumes ratio extrema even
+              # when W&B is disabled.
+              log_metrics=(WANDB_ENABLED or ROLLOUT_ENGINE == 'vanilla'),
           )
           loss_scale = micro['loss_scale']
           scaled_grads = jax.tree.map(
@@ -1210,6 +1291,27 @@ def main():
         aux = logical_aux
         update_norm = None
         param_norm = None
+        if ROLLOUT_ENGINE == 'vanilla':
+          preapply_grad_norm = training.gradient_norm(logical_grads)
+          runtime_lib.block_until_ready({
+              'loss': logical_loss,
+              'grad_norm': preapply_grad_norm,
+              'ratio_mean': aux['ratio_mean'],
+              'ratio_min': aux['metric_ratio_min'],
+              'ratio_max': aux['metric_ratio_max'],
+          })
+          runtime_lib.require_finite_update(
+              CONFIG,
+              rollout_step=step,
+              optimizer_step=total_updates + 1,
+              values={
+                  'loss': float(logical_loss),
+                  'grad_norm': float(preapply_grad_norm),
+                  'ratio_mean': float(aux['ratio_mean']),
+                  'ratio_min': float(aux['metric_ratio_min']),
+                  'ratio_max': float(aux['metric_ratio_max']),
+              },
+          )
         if GRADIENT_DIAGNOSTICS_ENABLED:
           gnorm, update_norm, param_norm = (
               training.apply_completion_grads_with_diagnostics(

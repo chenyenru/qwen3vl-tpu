@@ -126,6 +126,81 @@ echo "[grpo] ssh_batch_size=$QWEN3VL_SSH_BATCH_SIZE"
 echo "[grpo] wandb=${QWEN3VL_WANDB:-0} entropy_every_n_rollouts=${QWEN3VL_WANDB_ENTROPY_EVERY_N_ROLLOUTS:-10}"
 echo "[grpo] jax_cache_enabled=$JAX_ENABLE_COMPILATION_CACHE  jax_cache=$JAX_COMPILATION_CACHE_DIR  local_log=$LOCAL_LOG_DIR/launcher.log"
 
+# Fail closed before starting monitors or the trainer. Worker homes are not
+# shared, so a local git check is insufficient: compare the complete runtime
+# source/environment/model identity from every worker, verify storage region,
+# then run one real cross-host TPU collective.
+TPU_REGION="${ZONE%-?}"
+BUCKET_LOCATION="$(gcloud storage buckets describe "$GCS_BUCKET" \
+  --format='value(location)' 2>/dev/null)" || {
+    echo "[preflight] could not resolve location for $GCS_BUCKET" >&2
+    exit 4
+  }
+if [ "${BUCKET_LOCATION,,}" != "${TPU_REGION,,}" ]; then
+  echo "[preflight] region mismatch: TPU zone=$ZONE region=$TPU_REGION bucket=$GCS_BUCKET location=$BUCKET_LOCATION" >&2
+  exit 4
+fi
+
+PREFLIGHT_RESUME_ARGS=""
+if [ -n "${QWEN3VL_RESUME_FROM:-}" ]; then
+  PREFLIGHT_RESUME_ARGS="--checkpoint-dir '${QWEN3VL_RESUME_FROM}' --checkpoint-step '${QWEN3VL_RESUME_FROM_STEP:-}'"
+fi
+PREFLIGHT_CMD="set -euo pipefail; cd '${REPO_DIR}'; \
+  export HF_HUB_OFFLINE=1; export HF_DATASETS_OFFLINE=1; \
+  '${VENV_PYTHON}' scripts/grpo_multihost_preflight.py --emit \
+  --repo '${REPO_DIR}' --model-dir '${QWEN3VL_MODEL_DIR}' \
+  --bucket-mount '${BUCKET_MOUNT}' --gcs-bucket '${GCS_BUCKET}' \
+  --zone '${ZONE}' --dataset-id '${QWEN3VL_DATASET}' \
+  --dataset-split '${QWEN3VL_DATASET_SPLIT}' \
+  --dataset-cache '${HF_DATASETS_CACHE}' \
+  --process-count '${NUM_WORKERS}' --chips-per-host '${CHIPS_PER_HOST}' \
+  --mesh-shape '${QWEN3VL_MESH_SHAPE}' ${PREFLIGHT_RESUME_ARGS}"
+PREFLIGHT_SHELL="$(printf 'bash -lc %q' "$PREFLIGHT_CMD")"
+PREFLIGHT_REPORT="$LOCAL_LOG_DIR/preflight_workers.log"
+echo "[preflight] comparing source, environment, model, data, checkpoint, topology, and mounts"
+if ! timeout "${QWEN3VL_PREFLIGHT_TIMEOUT_SEC:-1800}" \
+    gcloud alpha compute tpus tpu-vm ssh "$TPU_NAME" --zone="$ZONE" \
+      --worker=all --batch-size="$QWEN3VL_SSH_BATCH_SIZE" \
+      --command="$PREFLIGHT_SHELL" 2>&1 | tee "$PREFLIGHT_REPORT"; then
+  echo "[preflight] worker identity collection failed" >&2
+  exit 4
+fi
+PREFLIGHT_COMPARE_OUTPUT="$(
+  "$VENV_PYTHON" "$REPO_DIR/scripts/grpo_multihost_preflight.py" \
+    --compare "$PREFLIGHT_REPORT" --expected-workers "$NUM_WORKERS"
+)"
+echo "$PREFLIGHT_COMPARE_OUTPUT"
+SOURCE_MANIFEST_HASH="$(
+  awk -F= '/^QWEN3VL_PREFLIGHT_FINGERPRINT=/{print $2}' \
+    <<<"$PREFLIGHT_COMPARE_OUTPUT"
+)"
+if [ -z "$SOURCE_MANIFEST_HASH" ]; then
+  echo "[preflight] comparison did not return a source fingerprint" >&2
+  exit 4
+fi
+
+PREFLIGHT_COLLECTIVE_CMD="set -euo pipefail; cd '${REPO_DIR}'; \
+  export TUNIX_JAX_DISTRIBUTED_AUTO_INIT=1; \
+  export TUNIX_JAX_DISTRIBUTED_INIT_TIMEOUT_SECONDS=180; \
+  export JAX_ENABLE_COMPILATION_CACHE=false; \
+  export JAX_PLATFORMS=tpu; \
+  '${VENV_PYTHON}' scripts/grpo_multihost_preflight.py --collective \
+  --expected-workers '${NUM_WORKERS}' \
+  --expected-local-devices '${CHIPS_PER_HOST}'"
+PREFLIGHT_COLLECTIVE_SHELL="$(
+  printf 'bash -lc %q' "$PREFLIGHT_COLLECTIVE_CMD"
+)"
+echo "[preflight] running cross-host TPU collective"
+if ! timeout "${QWEN3VL_PREFLIGHT_COLLECTIVE_TIMEOUT_SEC:-600}" \
+    gcloud alpha compute tpus tpu-vm ssh "$TPU_NAME" --zone="$ZONE" \
+      --worker=all --batch-size="$QWEN3VL_SSH_BATCH_SIZE" \
+      --command="$PREFLIGHT_COLLECTIVE_SHELL" \
+      2>&1 | tee "$LOCAL_LOG_DIR/preflight_collective.log"; then
+  echo "[preflight] cross-host TPU collective failed" >&2
+  exit 4
+fi
+echo "[preflight] PASS region=$TPU_REGION"
+
 # Keep the TPU monitor stack armed for every launcher-driven run. Each worker
 # gets its own device/OOM/process-death guard against its worker-local log and
 # local HBM/RAM. Worker 0 additionally coordinates the pod-wide silence guard
@@ -262,6 +337,7 @@ for name in \
   QWEN3VL_DISABLE_CHUNKED_PREFILL \
   QWEN3VL_PREFILL_CHUNK_SIZE \
   QWEN3VL_POST_ROLLOUT_BARRIER_TIMEOUT_MS \
+  QWEN3VL_ALLOW_LEGACY_MANIFEST \
   QWEN3VL_VLLM_GLOBAL_MESH \
   QWEN3VL_VLLM_INIT_WAVE_SIZE \
   QWEN3VL_ROLLOUT_HEARTBEAT_SEC \

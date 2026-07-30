@@ -330,6 +330,12 @@ def test_launchers_and_watchdogs_match_only_new_entrypoint() -> None:
   assert 'WANDB_KEY_EXPORT' not in launcher
   assert 'WANDB_RUN_ID="${WANDB_RUN_ID:-$RUN_NAME}"' not in chartqa_launcher
   assert 'WANDB_RESUME="${WANDB_RESUME:-allow}"' not in chartqa_launcher
+  assert 'grpo_multihost_preflight.py --emit' in launcher
+  assert 'grpo_multihost_preflight.py --collective' in launcher
+  assert launcher.index('grpo_multihost_preflight.py --emit') < launcher.index(
+      "'${VENV_PYTHON}' -m qwen3vl.grpo"
+  )
+  assert 'BUCKET_LOCATION' in launcher and 'TPU_REGION' in launcher
   assert "--worker=all --batch-size=\"$NUM_WORKERS\"" in watchdog
   assert 'for ((worker = 0; worker < NUM_WORKERS; worker++))' not in watchdog
   assert launcher.index("if [ -e '${REMOTE_LOG}' ]") < launcher.index(
@@ -510,10 +516,44 @@ def test_input_ownership_local_to_global_barrier_precedes_allgather() -> None:
 def test_multi_update_rollout_caches_behavior_policy_logps() -> None:
   source = (_REPO_ROOT / 'qwen3vl' / 'grpo' / 'runner.py').read_text()
   cache_condition = source.index(
-      'needs_old_logps = optimizer_updates_per_outer_step > 1'
+      "ROLLOUT_ENGINE == 'vanilla'\n"
+      '        or optimizer_updates_per_outer_step > 1'
   )
   first_update = source.index('training.apply_completion_grads(', cache_condition)
-  assert source.index('training.logps_step(model', cache_condition) < first_update
+  sampled = source.index(
+      "logps_chunk['old_logps'] = sampled_old_logps", cache_condition
+  )
+  assert sampled < first_update
+
+
+def test_vanilla_behavior_logps_are_requested_and_never_recomputed() -> None:
+  runtime_source = (
+      _REPO_ROOT / 'qwen3vl' / 'grpo' / 'runtime.py'
+  ).read_text()
+  runner_source = (
+      _REPO_ROOT / 'qwen3vl' / 'grpo' / 'runner.py'
+  ).read_text()
+  assert "config.rollout_engine == 'vanilla'" in runtime_source
+  vanilla_branch = runner_source.index("if ROLLOUT_ENGINE == 'vanilla':")
+  assignment = runner_source.index(
+      "logps_chunk['old_logps'] = sampled_old_logps", vanilla_branch
+  )
+  fallback = runner_source.index(
+      'training.logps_step(model, **logps_kwargs)', assignment
+  )
+  assert assignment < fallback
+
+
+def test_first_executed_resume_rollout_checks_prompt_length() -> None:
+  source = (_REPO_ROOT / 'qwen3vl' / 'grpo' / 'runner.py').read_text()
+  assert 'if step == restored_rollout_step + 1:' in source
+
+
+def test_finite_gate_precedes_optimizer_mutation() -> None:
+  source = (_REPO_ROOT / 'qwen3vl' / 'grpo' / 'runner.py').read_text()
+  gate = source.index('runtime_lib.require_finite_update(')
+  apply = source.index('training.apply_completion_grads(', gate)
+  assert gate < apply
 
 
 def test_actor_training_keeps_block_rematerialization_enabled() -> None:
@@ -566,6 +606,7 @@ def test_vanilla_rollout_factory(monkeypatch) -> None:
   assert rollout.kwargs['model'] is rollout_model
   assert rollout.kwargs['forced_vision_length'] is None
   assert rollout_config.max_tokens_to_generate == config.max_new_tokens
+  assert rollout_config.return_logprobs is True
   assert constructed_configs[0] is not actor_model_config
   assert (
       constructed_configs[0].remat_config

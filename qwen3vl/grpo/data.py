@@ -215,6 +215,57 @@ def align_completion_logps(
   return aligned
 
 
+def validate_and_align_behavior_logps(
+    completion_tokens: Sequence[np.ndarray | Sequence[int]],
+    completion_logps: Sequence[np.ndarray | Sequence[float]] | None,
+    completion_mask: np.ndarray | jax.Array,
+) -> np.ndarray:
+  """Validate sampled behavior log-probs and place them in loss coordinates."""
+  if completion_logps is None:
+    raise RuntimeError(
+        'Vanilla rollout did not return sampled behavior log-probabilities.'
+    )
+  if len(completion_tokens) != len(completion_logps):
+    raise RuntimeError(
+        'Vanilla rollout returned different token and log-probability row '
+        f'counts: {len(completion_tokens)} versus {len(completion_logps)}.'
+    )
+  for row, (tokens, values) in enumerate(
+      zip(completion_tokens, completion_logps)
+  ):
+    token_values = np.asarray(tokens)
+    logp_values = np.asarray(values, dtype=np.float32)
+    if token_values.ndim != 1 or logp_values.ndim != 1:
+      raise RuntimeError(
+          'Vanilla behavior rows must be rank 1; '
+          f'row {row} has token shape {token_values.shape} and '
+          f'log-probability shape {logp_values.shape}.'
+      )
+    if token_values.size != logp_values.size:
+      raise RuntimeError(
+          f'Vanilla behavior row {row} has {token_values.size} sampled '
+          f'tokens but {logp_values.size} log-probabilities.'
+      )
+    if not np.isfinite(logp_values).all():
+      bad = np.flatnonzero(~np.isfinite(logp_values))
+      raise RuntimeError(
+          f'Vanilla behavior row {row} contains non-finite sampled '
+          f'log-probabilities at positions {bad[:10].tolist()}.'
+      )
+  try:
+    aligned = align_completion_logps(completion_logps, completion_mask)
+  except ValueError as error:
+    raise RuntimeError(
+        f'Vanilla behavior log-probability alignment failed: {error}'
+    ) from error
+  if not np.isfinite(aligned).all():
+    raise RuntimeError(
+        'Aligned vanilla behavior log-probabilities contain non-finite values.'
+    )
+  aligned.setflags(write=False)
+  return aligned
+
+
 def build_exact_trajectory(
     processor: AutoProcessor,
     prompt_texts: Sequence[str],
