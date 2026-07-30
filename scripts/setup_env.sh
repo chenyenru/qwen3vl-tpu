@@ -25,25 +25,23 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SSH_KEY_FILE="${SSH_KEY_FILE:-$HOME/.ssh/google_compute_engine}"
+GITHUB_SSH_KEY_FILE="${GITHUB_SSH_KEY_FILE:-$HOME/.ssh/id_ed25519}"
 
-ensure_ssh_agent_key() {
-  if ssh-add -l >/dev/null 2>&1; then
-    return 0
-  fi
-
+ensure_github_agent_key() {
   if [ -z "${SSH_AUTH_SOCK:-}" ]; then
     eval "$(ssh-agent -s)" >/dev/null
   fi
-  if [ ! -r "$SSH_KEY_FILE" ] && [ -r "$HOME/.ssh/google_compute_engine" ]; then
-    SSH_KEY_FILE="$HOME/.ssh/google_compute_engine"
-  fi
 
-  if ssh-add "$SSH_KEY_FILE" >/dev/null 2>&1; then
+  if [ ! -r "$GITHUB_SSH_KEY_FILE" ]; then
+    echo "[setup_env] GitHub SSH key not found: $GITHUB_SSH_KEY_FILE"
+    exit 1
+  fi
+  if ssh-add "$GITHUB_SSH_KEY_FILE" >/dev/null 2>&1; then
     return 0
   fi
 
-  echo "[setup_env] unable to use $SSH_KEY_FILE for gcloud SSH/scp"
-  echo "[setup_env] run: ssh-add $SSH_KEY_FILE"
+  echo "[setup_env] unable to add GitHub key $GITHUB_SSH_KEY_FILE"
+  echo "[setup_env] run: ssh-add $GITHUB_SSH_KEY_FILE"
   exit 1
 }
 
@@ -62,7 +60,7 @@ if [ "${TPU_VLM_ON_WORKER:-0}" != "1" ]; then
   # shellcheck disable=SC1091
   source "$HERE/config.sh"
   REMOTE_USER="${REMOTE_USER:-rebecca}"
-  ensure_ssh_agent_key
+  ensure_github_agent_key
   ensure_os_login_ssh_key
   echo "[setup_env] fanning out to all $NUM_WORKERS workers of $TPU_NAME ($ZONE)"
 
