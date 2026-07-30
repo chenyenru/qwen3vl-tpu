@@ -172,6 +172,7 @@ def test_sequence_length_bucket_selection_is_globally_coordinated(
   assert selected == (1024, 2048, 17152)
 
 
+@pytest.mark.unsupported_vllm
 def test_global_vllm_mesh_control_is_parsed() -> None:
   config = config_lib.TrainerConfig.from_env({
       'QWEN3VL_VLLM_GLOBAL_MESH': '1',
@@ -633,6 +634,7 @@ def test_vanilla_rollout_factory(monkeypatch) -> None:
   ]
 
 
+@pytest.mark.unsupported_vllm
 def test_vllm_rollout_factory_requests_behavior_logps(monkeypatch) -> None:
   config = dataclasses.replace(
       config_lib.TrainerConfig.from_env({}),
@@ -677,6 +679,7 @@ def test_vllm_rollout_factory_requests_behavior_logps(monkeypatch) -> None:
   assert generation_config.max_prompt_length == config.rollout_prompt_len
 
 
+@pytest.mark.unsupported_vllm
 def test_vllm_rollout_factory_uses_global_process_mesh(monkeypatch) -> None:
   config = dataclasses.replace(
       config_lib.TrainerConfig.from_env({}),
@@ -722,6 +725,7 @@ def test_vllm_rollout_factory_uses_global_process_mesh(monkeypatch) -> None:
   assert runtime.os.environ['QWEN3VL_VLLM_GLOBAL_MESH'] == '1'
 
 
+@pytest.mark.unsupported_vllm
 def test_vllm_rollout_factory_supports_wider_global_tp(monkeypatch) -> None:
   config = dataclasses.replace(
       config_lib.TrainerConfig.from_env({}),
@@ -763,6 +767,7 @@ def test_vllm_rollout_factory_supports_wider_global_tp(monkeypatch) -> None:
   assert engine_config.rollout_vllm_max_num_seqs == 16
 
 
+@pytest.mark.unsupported_vllm
 def test_vllm_rollout_factory_rejects_multihost_local_engines(
     monkeypatch,
 ) -> None:
