@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 import subprocess
 
+import numpy as np
 import pytest
+import tensorstore as ts
 
 
 _SCRIPT = (
@@ -77,3 +80,216 @@ def test_dataset_artifact_change_changes_fingerprint(tmp_path: Path) -> None:
       before_hashes['train-00000.arrow']
       != after_hashes['train-00000.arrow']
   )
+
+
+def _fake_checkpoint(root: Path, *, process_count: int = 2) -> Path:
+  checkpoint = root / 'checkpoints'
+  checkpoint.mkdir()
+  (checkpoint / 'grpo_run_config.json').write_text(json.dumps({
+      'manifest_version': 2,
+      'grpo_semantics': 'tunix-v1',
+      'immutable': {
+          'process_count': process_count,
+          'optimizer_updates_per_rollout': 4,
+      },
+      'mutable': {},
+  }))
+  step = checkpoint / '12'
+  item = step / 'default'
+  (item / 'array_metadatas').mkdir(parents=True)
+  (step / '_CHECKPOINT_METADATA').write_text(json.dumps({
+      'item_handlers': {
+          'default': (
+              'orbax.checkpoint._src.handlers.'
+              'pytree_checkpoint_handler.PyTreeCheckpointHandler'
+          ),
+      },
+      'init_timestamp_nsecs': 100,
+      'commit_timestamp_nsecs': 200,
+      'custom_metadata': {},
+  }))
+
+  def leaf(*keys: str) -> dict:
+    return {
+        'key_metadata': [{'key': key, 'key_type': 2} for key in keys],
+        'value_metadata': {'value_type': 'np.ndarray'},
+    }
+
+  (item / '_METADATA').write_text(json.dumps({
+      'tree_metadata': {
+          'model': leaf('model', 'weight', 'value'),
+          'optimizer': leaf('optimizer', 'state', 'value'),
+          'optimizer_step': leaf('optimizer', 'step', 'value'),
+          'total_updates': leaf('total_updates'),
+          'rollout_step': leaf('rollout_step'),
+      },
+      'use_ocdbt': True,
+      'use_zarr3': False,
+  }))
+  (item / 'manifest.ocdbt').write_bytes(b'merged-manifest')
+  (item / 'd').mkdir()
+  (item / 'd' / 'payload').write_bytes(b'payload')
+  for process_index in range(process_count):
+    process = item / f'ocdbt.process_{process_index}'
+    process.mkdir()
+    (process / 'manifest.ocdbt').write_bytes(
+        f'process-{process_index}'.encode()
+    )
+    (item / 'array_metadatas' / f'process_{process_index}').write_bytes(
+        f'metadata-{process_index}'.encode()
+    )
+  return checkpoint
+
+
+def test_checkpoint_identity_hashes_complete_finalized_payload(
+    tmp_path: Path, monkeypatch
+) -> None:
+  checkpoint = _fake_checkpoint(tmp_path)
+  counters = {
+      ('total_updates',): 12,
+      ('rollout_step',): 3,
+      ('optimizer', 'step', 'value'): 12,
+  }
+  monkeypatch.setattr(
+      preflight,
+      '_read_ocdbt_scalar',
+      lambda item, leaf, use_zarr3: counters[leaf],
+  )
+  before = preflight._checkpoint_identity(checkpoint, 12)
+  assert before is not None
+  assert before['counters'] == {
+      'total_updates': 12,
+      'rollout_step': 3,
+      'optimizer_step': 12,
+      'optimizer_updates_per_rollout': 4,
+  }
+
+  payload = checkpoint / '12' / 'default' / 'd' / 'payload'
+  payload.write_bytes(b'changed payload')
+  after = preflight._checkpoint_identity(checkpoint, 12)
+  assert after is not None
+  assert before['payload']['sha256'] != after['payload']['sha256']
+
+
+def test_checkpoint_counter_reader_uses_actual_ocdbt_values(
+    tmp_path: Path,
+) -> None:
+  item = tmp_path / 'default'
+  item.mkdir()
+  base = str(item) + '/'
+  for name, value, dtype in (
+      ('total_updates', 12, '<i8'),
+      ('rollout_step', 3, '<i8'),
+      ('optimizer.step.value', 12, '<u4'),
+  ):
+    store = ts.open({
+        'driver': 'zarr',
+        'kvstore': {
+            'driver': 'ocdbt',
+            'base': {'driver': 'file', 'path': base},
+            'path': name,
+        },
+        'metadata': {'shape': [], 'chunks': [], 'dtype': dtype},
+    }, create=True, open=True).result()
+    store.write(np.asarray(value, dtype=np.dtype(dtype))).result()
+
+  assert preflight._read_ocdbt_scalar(
+      item, ('total_updates',), use_zarr3=False
+  ) == 12
+  assert preflight._read_ocdbt_scalar(
+      item, ('rollout_step',), use_zarr3=False
+  ) == 3
+  assert preflight._read_ocdbt_scalar(
+      item, ('optimizer', 'step', 'value'), use_zarr3=False
+  ) == 12
+
+
+def test_checkpoint_identity_rejects_incomplete_or_bad_counters(
+    tmp_path: Path, monkeypatch
+) -> None:
+  checkpoint = _fake_checkpoint(tmp_path)
+  values = {
+      ('total_updates',): 12,
+      ('rollout_step',): 2,
+      ('optimizer', 'step', 'value'): 11,
+  }
+  monkeypatch.setattr(
+      preflight,
+      '_read_ocdbt_scalar',
+      lambda item, leaf, use_zarr3: values[leaf],
+  )
+  with pytest.raises(RuntimeError, match='optimizer step'):
+    preflight._checkpoint_identity(checkpoint, 12)
+
+  values[('optimizer', 'step', 'value')] = 12
+  with pytest.raises(RuntimeError, match='rollout counter'):
+    preflight._checkpoint_identity(checkpoint, 12)
+
+  values[('rollout_step',)] = 3
+  metadata = checkpoint / '12/default/array_metadatas/process_1'
+  metadata.unlink()
+  with pytest.raises(RuntimeError, match='array metadata is incomplete'):
+    preflight._checkpoint_identity(checkpoint, 12)
+
+
+def _mountinfo(mount: Path, *, source: str, options: str = 'rw') -> str:
+  return (
+      f'42 1 0:99 / {mount} {options},nosuid,nodev - '
+      f'fuse.gcsfuse {source} rw,user_id=1000\n'
+  )
+
+
+def test_storage_identity_verifies_mount_bucket_region_paths_and_write(
+    tmp_path: Path,
+) -> None:
+  mount = tmp_path / 'bucket'
+  source = mount / 'runs/source'
+  destination = mount / 'runs/new/checkpoints'
+  source.mkdir(parents=True)
+  identity = preflight._storage_identity(
+      bucket_mount=mount,
+      gcs_bucket='gs://test_bucket',
+      zone='us-east5-a',
+      bucket_location='US-EAST5',
+      checkpoint_source=source,
+      checkpoint_destination=destination,
+      mountinfo_text=_mountinfo(mount, source='test_bucket'),
+  )
+  assert identity['filesystem'] == 'fuse.gcsfuse'
+  assert identity['mount_source'] == 'test_bucket'
+  assert identity['tpu_region'] == 'us-east5'
+  assert identity['checkpoint_source'] == str(source)
+  assert not list(mount.rglob('.qwen3vl_preflight_*'))
+
+
+@pytest.mark.parametrize(
+    ('source', 'location', 'destination_scope', 'match'),
+    [
+        ('wrong_bucket', 'US-EAST5', 'inside', 'does not match'),
+        ('test_bucket', 'US-CENTRAL1', 'inside', 'region'),
+        ('test_bucket', 'US-EAST5', 'outside', 'outside verified'),
+    ],
+)
+def test_storage_identity_rejects_mismatched_storage(
+    tmp_path: Path,
+    source: str,
+    location: str,
+    destination_scope: str,
+    match: str,
+) -> None:
+  mount = tmp_path / 'bucket'
+  mount.mkdir()
+  destination = (
+      mount / 'run' if destination_scope == 'inside' else tmp_path / 'outside'
+  )
+  with pytest.raises(RuntimeError, match=match):
+    preflight._storage_identity(
+        bucket_mount=mount,
+        gcs_bucket='gs://test_bucket',
+        zone='us-east5-a',
+        bucket_location=location,
+        checkpoint_source=None,
+        checkpoint_destination=destination,
+        mountinfo_text=_mountinfo(mount, source=source),
+        probe_writable=False,
+    )

@@ -11,9 +11,13 @@ import json
 import os
 from pathlib import Path
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 from typing import Any
+
+import numpy as np
 
 
 REPORT_PREFIX = 'QWEN3VL_PREFLIGHT_JSON='
@@ -154,7 +158,8 @@ def _import_identity(repo: Path) -> dict[str, Any]:
   }
   for name in (
       'datasets', 'flax', 'jax', 'libtpu', 'numpy', 'optax',
-      'orbax.checkpoint', 'safetensors', 'transformers', 'tunix', 'qwen3vl',
+      'orbax.checkpoint', 'safetensors', 'tensorstore', 'transformers',
+      'tunix', 'qwen3vl',
   ):
     module = importlib.import_module(name)
     result[name] = {
@@ -165,7 +170,7 @@ def _import_identity(repo: Path) -> dict[str, Any]:
       name: importlib.metadata.version(name)
       for name in (
           'datasets', 'flax', 'jax', 'jaxlib', 'libtpu', 'optax',
-          'orbax-checkpoint', 'safetensors', 'transformers',
+          'orbax-checkpoint', 'safetensors', 'tensorstore', 'transformers',
       )
   }
   libtpu_library = Path(result['libtpu']['path']).parent / 'libtpu.so'
@@ -274,6 +279,111 @@ def _model_identity(model_dir: Path) -> dict[str, Any]:
   }
 
 
+def _read_json_object(path: Path, *, label: str) -> dict[str, Any]:
+  try:
+    with path.open(encoding='utf-8') as file:
+      value = json.load(file)
+  except (OSError, json.JSONDecodeError) as error:
+    raise RuntimeError(f'Could not read {label} {path}: {error}') from error
+  if not isinstance(value, dict):
+    raise RuntimeError(f'{label} {path} must contain a JSON object.')
+  return value
+
+
+def _checkpoint_payload_identity(step_path: Path) -> dict[str, Any]:
+  """Hash every regular file in one finalized Orbax step directory."""
+  files: list[Path] = []
+  for directory, dir_names, file_names in os.walk(step_path):
+    parent = Path(directory)
+    for name in dir_names:
+      path = parent / name
+      if path.is_symlink():
+        raise RuntimeError(f'Checkpoint payload contains symlink: {path}')
+    for name in file_names:
+      path = parent / name
+      if path.is_symlink():
+        raise RuntimeError(f'Checkpoint payload contains symlink: {path}')
+      mode = path.stat().st_mode
+      if not stat.S_ISREG(mode):
+        raise RuntimeError(
+            f'Checkpoint payload contains a non-regular file: {path}'
+        )
+      files.append(path)
+  if not files:
+    raise RuntimeError(f'Checkpoint payload is empty: {step_path}')
+
+  # Detect a checkpoint that changes while it is being fingerprinted.
+  before = {
+      path: (path.stat().st_size, path.stat().st_mtime_ns) for path in files
+  }
+  identity = _file_set_identity(step_path, files)
+  after = {
+      path: (path.stat().st_size, path.stat().st_mtime_ns) for path in files
+  }
+  final_files = {
+      path
+      for directory, _, file_names in os.walk(step_path)
+      for path in (Path(directory) / name for name in file_names)
+  }
+  if before != after or set(files) != final_files:
+    raise RuntimeError(
+        f'Checkpoint payload changed while hashing: {step_path}'
+    )
+  return identity
+
+
+def _orbax_leaf_names(metadata: dict[str, Any]) -> set[tuple[str, ...]]:
+  tree = metadata.get('tree_metadata')
+  if not isinstance(tree, dict):
+    raise RuntimeError('Orbax _METADATA has no tree_metadata object.')
+  leaves: set[tuple[str, ...]] = set()
+  for row in tree.values():
+    if not isinstance(row, dict):
+      raise RuntimeError('Orbax tree metadata contains a non-object leaf.')
+    keys = row.get('key_metadata')
+    if not isinstance(keys, list) or not keys:
+      raise RuntimeError('Orbax tree metadata leaf has no key_metadata.')
+    try:
+      leaves.add(tuple(str(key['key']) for key in keys))
+    except (KeyError, TypeError) as error:
+      raise RuntimeError('Invalid Orbax key_metadata entry.') from error
+  return leaves
+
+
+def _read_ocdbt_scalar(
+    item_path: Path, leaf: tuple[str, ...], *, use_zarr3: bool
+) -> int:
+  """Read one scalar from Orbax's merged OCDBT store without model restore."""
+  import tensorstore as ts
+
+  name = '.'.join(leaf)
+  spec = {
+      'driver': 'zarr3' if use_zarr3 else 'zarr',
+      'kvstore': {
+          'driver': 'ocdbt',
+          'base': {
+              'driver': 'file',
+              'path': str(item_path) + os.sep,
+          },
+          'path': name,
+      },
+  }
+  try:
+    value = np.asarray(
+        ts.open(spec, open=True).result().read().result()
+    )
+  except Exception as error:  # TensorStore raises backend-specific errors.
+    raise RuntimeError(
+        f'Could not read Orbax checkpoint scalar {name!r}: {error}'
+    ) from error
+  if value.shape != () or value.dtype.kind not in 'iu':
+    raise RuntimeError(
+        f'Orbax checkpoint value {name!r} must be an integer scalar; '
+        f'got shape={value.shape}, dtype={value.dtype}.'
+    )
+  return int(value)
+
+
 def _checkpoint_identity(
     checkpoint_dir: Path | None, checkpoint_step: int | None
 ) -> dict[str, Any] | None:
@@ -285,24 +395,365 @@ def _checkpoint_identity(
   if checkpoint_step is None:
     raise RuntimeError('Resume checkpoint path requires --checkpoint-step.')
   step_path = checkpoint_dir / str(checkpoint_step)
-  if not step_path.exists():
+  if not step_path.is_dir() or step_path.is_symlink():
     raise RuntimeError(f'Resume checkpoint step is missing: {step_path}')
+  if '.orbax-checkpoint-tmp' in step_path.name:
+    raise RuntimeError(f'Resume checkpoint is not finalized: {step_path}')
+
+  run_manifest = _read_json_object(manifest, label='run manifest')
+  immutable = run_manifest.get('immutable')
+  if (
+      run_manifest.get('manifest_version') != 2
+      or not isinstance(immutable, dict)
+  ):
+    raise RuntimeError(
+        f'Resume manifest is not a complete v2 manifest: {manifest}'
+    )
+  updates_per_rollout = immutable.get('optimizer_updates_per_rollout')
+  if (
+      isinstance(updates_per_rollout, bool)
+      or not isinstance(updates_per_rollout, int)
+      or updates_per_rollout < 1
+  ):
+    raise RuntimeError(
+        'Resume manifest has no valid immutable '
+        'optimizer_updates_per_rollout.'
+    )
+
+  manager_metadata_path = step_path / '_CHECKPOINT_METADATA'
+  manager_metadata = _read_json_object(
+      manager_metadata_path, label='Orbax step metadata'
+  )
+  committed = manager_metadata.get('commit_timestamp_nsecs')
+  initialized = manager_metadata.get('init_timestamp_nsecs')
+  if (
+      isinstance(committed, bool)
+      or not isinstance(committed, int)
+      or committed <= 0
+      or isinstance(initialized, bool)
+      or not isinstance(initialized, int)
+      or initialized <= 0
+      or committed < initialized
+  ):
+    raise RuntimeError(
+        f'Orbax checkpoint is not finalized: {manager_metadata_path}'
+    )
+  handlers = manager_metadata.get('item_handlers')
+  if (
+      not isinstance(handlers, dict)
+      or set(handlers) != {'default'}
+      or 'PyTreeCheckpointHandler' not in str(handlers['default'])
+  ):
+    raise RuntimeError(
+        f'Orbax checkpoint has unexpected item handlers: {handlers!r}'
+    )
+
+  item_path = step_path / 'default'
+  item_metadata_path = item_path / '_METADATA'
+  item_metadata = _read_json_object(
+      item_metadata_path, label='Orbax PyTree metadata'
+  )
+  if item_metadata.get('use_ocdbt') is not True:
+    raise RuntimeError('Resume checkpoint must use finalized OCDBT storage.')
+  if not (item_path / 'manifest.ocdbt').is_file():
+    raise RuntimeError(f'Orbax merged OCDBT manifest is missing: {item_path}')
+
+  leaves = _orbax_leaf_names(item_metadata)
+  required_roots = {'model', 'optimizer', 'total_updates', 'rollout_step'}
+  roots = {leaf[0] for leaf in leaves}
+  missing_roots = sorted(required_roots - roots)
+  if missing_roots:
+    raise RuntimeError(
+        f'Orbax checkpoint is missing full-state roots: {missing_roots}'
+    )
+  optimizer_step_leaf = ('optimizer', 'step', 'value')
+  for leaf in (
+      ('total_updates',), ('rollout_step',), optimizer_step_leaf
+  ):
+    if leaf not in leaves:
+      raise RuntimeError(f'Orbax checkpoint is missing counter leaf {leaf}.')
+
+  expected_processes = immutable.get('process_count')
+  if (
+      isinstance(expected_processes, bool)
+      or not isinstance(expected_processes, int)
+      or expected_processes < 1
+  ):
+    raise RuntimeError('Resume manifest has invalid process_count.')
+  process_dirs = {
+      path.name
+      for path in item_path.glob('ocdbt.process_*')
+      if path.is_dir()
+  }
+  expected_dirs = {
+      f'ocdbt.process_{index}' for index in range(expected_processes)
+  }
+  if process_dirs != expected_dirs:
+    raise RuntimeError(
+        'Orbax checkpoint process payload is incomplete: '
+        f'found={sorted(process_dirs)}, expected={sorted(expected_dirs)}.'
+    )
+  array_metadata = item_path / 'array_metadatas'
+  process_metadata = {
+      path.name for path in array_metadata.glob('process_*') if path.is_file()
+  }
+  expected_metadata = {
+      f'process_{index}' for index in range(expected_processes)
+  }
+  if process_metadata != expected_metadata:
+    raise RuntimeError(
+        'Orbax checkpoint array metadata is incomplete: '
+        f'found={sorted(process_metadata)}, '
+        f'expected={sorted(expected_metadata)}.'
+    )
+
+  use_zarr3 = bool(item_metadata.get('use_zarr3', False))
+  counters = {
+      'total_updates': _read_ocdbt_scalar(
+          item_path, ('total_updates',), use_zarr3=use_zarr3
+      ),
+      'rollout_step': _read_ocdbt_scalar(
+          item_path, ('rollout_step',), use_zarr3=use_zarr3
+      ),
+      'optimizer_step': _read_ocdbt_scalar(
+          item_path, optimizer_step_leaf, use_zarr3=use_zarr3
+      ),
+      'optimizer_updates_per_rollout': updates_per_rollout,
+  }
+  expected_rollout = (
+      counters['total_updates'] + updates_per_rollout - 1
+  ) // updates_per_rollout
+  if counters['total_updates'] != checkpoint_step:
+    raise RuntimeError(
+        f'Checkpoint directory step {checkpoint_step} contains '
+        f'total_updates={counters["total_updates"]}.'
+    )
+  if counters['optimizer_step'] != counters['total_updates']:
+    raise RuntimeError(
+        'Checkpoint optimizer step does not equal total_updates: '
+        f'{counters}.'
+    )
+  if counters['rollout_step'] != expected_rollout:
+    raise RuntimeError(
+        'Checkpoint rollout counter is inconsistent: '
+        f'{counters}, expected_rollout_step={expected_rollout}.'
+    )
+  custom_metadata = manager_metadata.get('custom_metadata') or {}
+  if custom_metadata.get('qwen3vl_full_state_schema_version') is not None:
+    expected_custom = {
+        'qwen3vl_full_state_schema_version': 1,
+        'total_updates': counters['total_updates'],
+        'optimizer_step': counters['optimizer_step'],
+        'rollout_step': counters['rollout_step'],
+    }
+    if custom_metadata != expected_custom:
+      raise RuntimeError(
+          'Orbax checkpoint custom counter metadata does not match its '
+          f'payload: {custom_metadata!r} versus {expected_custom!r}.'
+      )
+
   return {
       'path': str(checkpoint_dir),
       'step': checkpoint_step,
       'manifest_sha256': _sha256(manifest),
+      'counters': counters,
+      'payload': _checkpoint_payload_identity(step_path),
+  }
+
+
+def _decode_mount_field(value: str) -> str:
+  for escaped, decoded in (
+      ('\\040', ' '),
+      ('\\011', '\t'),
+      ('\\012', '\n'),
+      ('\\134', '\\'),
+  ):
+    value = value.replace(escaped, decoded)
+  return value
+
+
+def _mount_entries(mountinfo_text: str | None = None) -> list[dict[str, Any]]:
+  if mountinfo_text is None:
+    mountinfo_text = Path('/proc/self/mountinfo').read_text(encoding='utf-8')
+  entries = []
+  for line in mountinfo_text.splitlines():
+    fields = line.split()
+    try:
+      separator = fields.index('-')
+      mount_id = int(fields[0])
+      fs_type, source, super_options = fields[
+          separator + 1:separator + 4
+      ]
+    except (ValueError, IndexError) as error:
+      raise RuntimeError(
+          f'Invalid /proc/self/mountinfo line: {line!r}'
+      ) from error
+    entries.append({
+        'mount_id': mount_id,
+        'root': _decode_mount_field(fields[3]),
+        'mount_point': _decode_mount_field(fields[4]),
+        'mount_options': sorted(fields[5].split(',')),
+        'fs_type': fs_type,
+        'source': _decode_mount_field(source),
+        'super_options': sorted(super_options.split(',')),
+    })
+  return entries
+
+
+def _contains_path(root: Path, path: Path) -> bool:
+  return path == root or path.is_relative_to(root)
+
+
+def _mount_for_path(
+    path: Path, *, mountinfo_text: str | None = None
+) -> dict[str, Any]:
+  resolved = path.resolve()
+  candidates = []
+  for entry in _mount_entries(mountinfo_text):
+    mount_point = Path(entry['mount_point']).resolve()
+    if _contains_path(mount_point, resolved):
+      candidates.append((len(mount_point.parts), entry['mount_id'], entry))
+  if not candidates:
+    raise RuntimeError(f'No filesystem mount contains {resolved}.')
+  return max(candidates, key=lambda row: (row[0], row[1]))[2]
+
+
+def _bucket_name(value: str) -> str:
+  text = value.strip()
+  if text.startswith('gs://'):
+    text = text[5:]
+  bucket, separator, suffix = text.partition('/')
+  if not bucket or (separator and suffix):
+    raise RuntimeError(
+        f'GCS bucket must identify one bucket, not a path: {value!r}'
+    )
+  return bucket
+
+
+def _safe_write_probe(destination: Path, mount_point: Path) -> str:
+  if destination.exists() and not destination.is_dir():
+    raise RuntimeError(
+        f'Checkpoint destination exists but is not a directory: {destination}'
+    )
+  probe_directory = destination
+  while not probe_directory.exists():
+    if probe_directory == mount_point:
+      break
+    probe_directory = probe_directory.parent
+  if (
+      not probe_directory.is_dir()
+      or not _contains_path(mount_point, probe_directory)
+  ):
+    raise RuntimeError(
+        f'No writable destination ancestor under {mount_point}: {destination}'
+    )
+  path: str | None = None
+  payload = os.urandom(32)
+  try:
+    with tempfile.NamedTemporaryFile(
+        mode='w+b',
+        prefix='.qwen3vl_preflight_',
+        dir=probe_directory,
+        delete=False,
+    ) as file:
+      path = file.name
+      file.write(payload)
+      file.flush()
+      os.fsync(file.fileno())
+    with open(path, 'rb') as file:
+      if file.read() != payload:
+        raise RuntimeError(f'Writability probe readback failed: {path}')
+  except OSError as error:
+    raise RuntimeError(
+        f'Checkpoint destination writability probe failed under '
+        f'{probe_directory}: {error}'
+    ) from error
+  finally:
+    if path is not None:
+      try:
+        os.unlink(path)
+      except FileNotFoundError:
+        pass
+  return str(probe_directory)
+
+
+def _storage_identity(
+    *,
+    bucket_mount: Path,
+    gcs_bucket: str,
+    zone: str,
+    bucket_location: str,
+    checkpoint_source: Path | None,
+    checkpoint_destination: Path,
+    mountinfo_text: str | None = None,
+    probe_writable: bool = True,
+) -> dict[str, Any]:
+  mount = bucket_mount.resolve()
+  if not mount.is_dir():
+    raise RuntimeError(f'Bucket mount is not a directory: {mount}')
+  entry = _mount_for_path(mount, mountinfo_text=mountinfo_text)
+  mount_point = Path(entry['mount_point']).resolve()
+  if entry['fs_type'] not in ('fuse.gcsfuse', 'gcsfuse'):
+    raise RuntimeError(
+        f'Bucket path uses {entry["fs_type"]!r}, not gcsfuse: {mount}'
+    )
+  if 'rw' not in entry['mount_options']:
+    raise RuntimeError(f'GCS mount is not writable: {entry}')
+  declared_bucket = _bucket_name(gcs_bucket)
+  mounted_bucket = _bucket_name(entry['source'])
+  if mounted_bucket != declared_bucket:
+    raise RuntimeError(
+        f'GCS mount source {mounted_bucket!r} does not match declared bucket '
+        f'{declared_bucket!r}.'
+    )
+  tpu_region = zone.rsplit('-', 1)[0].lower()
+  storage_region = bucket_location.lower()
+  if tpu_region != storage_region:
+    raise RuntimeError(
+        f'TPU region {tpu_region!r} does not match bucket location '
+        f'{storage_region!r}.'
+    )
+
+  destination = checkpoint_destination.resolve()
+  if not _contains_path(mount_point, destination):
+    raise RuntimeError(
+        f'Checkpoint destination {destination} is outside verified GCS mount '
+        f'{mount_point}.'
+    )
+  source = checkpoint_source.resolve() if checkpoint_source else None
+  if source is not None:
+    if not source.is_dir():
+      raise RuntimeError(f'Checkpoint source is not a directory: {source}')
+    if not _contains_path(mount_point, source):
+      raise RuntimeError(
+          f'Checkpoint source {source} is outside verified same-region GCS '
+          f'mount {mount_point}.'
+      )
+  probe_directory = (
+      _safe_write_probe(destination, mount_point)
+      if probe_writable else None
+  )
+  return {
+      'bucket_mount': str(mount),
+      'mount_point': str(mount_point),
+      'mount_root': entry['root'],
+      'filesystem': entry['fs_type'],
+      'mount_source': mounted_bucket,
+      'mount_options': entry['mount_options'],
+      'gcs_bucket': declared_bucket,
+      'zone': zone,
+      'tpu_region': tpu_region,
+      'bucket_location': storage_region,
+      'checkpoint_source': str(source) if source else None,
+      'checkpoint_destination': str(destination),
+      'writability_probe_directory': probe_directory,
   }
 
 
 def build_report(args: argparse.Namespace) -> dict[str, Any]:
   repo = args.repo.resolve()
-  mount = args.bucket_mount.resolve()
-  errors = []
-  if not mount.is_dir():
-    errors.append(f'bucket mount is not a directory: {mount}')
-  elif not os.path.ismount(mount):
-    errors.append(f'bucket path is not mounted: {mount}')
   dataset_cache = args.dataset_cache.resolve()
+  errors = []
   if not dataset_cache.is_dir():
     errors.append(f'dataset cache is missing: {dataset_cache}')
   comparable: dict[str, Any] = {
@@ -316,11 +767,14 @@ def build_report(args: argparse.Namespace) -> dict[str, Any]:
       'dataset': _dataset_identity(
           args.dataset_id, args.dataset_split, dataset_cache
       ),
-      'storage': {
-          'bucket_mount': str(mount),
-          'gcs_bucket': args.gcs_bucket,
-          'zone': args.zone,
-      },
+      'storage': _storage_identity(
+          bucket_mount=args.bucket_mount,
+          gcs_bucket=args.gcs_bucket,
+          zone=args.zone,
+          bucket_location=args.bucket_location,
+          checkpoint_source=args.checkpoint_dir,
+          checkpoint_destination=args.checkpoint_destination,
+      ),
       'topology': {
           'process_count': args.process_count,
           'chips_per_host': args.chips_per_host,
@@ -330,9 +784,20 @@ def build_report(args: argparse.Namespace) -> dict[str, Any]:
   canonical = json.dumps(
       comparable, sort_keys=True, separators=(',', ':'), allow_nan=False
   )
-  runtime_comparable = {
-      key: value for key, value in comparable.items() if key != 'checkpoint'
+  runtime_storage = {
+      key: value
+      for key, value in comparable['storage'].items()
+      if key not in (
+          'checkpoint_source',
+          'checkpoint_destination',
+          'writability_probe_directory',
+      )
   }
+  runtime_comparable = {
+      key: value for key, value in comparable.items()
+      if key != 'checkpoint'
+  }
+  runtime_comparable['storage'] = runtime_storage
   runtime_canonical = json.dumps(
       runtime_comparable,
       sort_keys=True,
@@ -340,7 +805,7 @@ def build_report(args: argparse.Namespace) -> dict[str, Any]:
       allow_nan=False,
   )
   return {
-      'schema_version': 1,
+      'schema_version': 2,
       'host': socket.gethostname(),
       'fingerprint': hashlib.sha256(canonical.encode()).hexdigest(),
       'runtime_fingerprint': hashlib.sha256(
@@ -445,6 +910,7 @@ def parser() -> argparse.ArgumentParser:
   result.add_argument('--bucket-mount', type=Path)
   result.add_argument('--gcs-bucket')
   result.add_argument('--zone')
+  result.add_argument('--bucket-location')
   result.add_argument('--dataset-id')
   result.add_argument('--dataset-split')
   result.add_argument('--dataset-cache', type=Path)
@@ -453,6 +919,7 @@ def parser() -> argparse.ArgumentParser:
   result.add_argument('--mesh-shape')
   result.add_argument('--checkpoint-dir', type=Path)
   result.add_argument('--checkpoint-step', type=int)
+  result.add_argument('--checkpoint-destination', type=Path)
   return result
 
 
@@ -473,6 +940,7 @@ def main() -> None:
     return
   required = (
       'repo', 'model_dir', 'bucket_mount', 'gcs_bucket', 'zone',
+      'bucket_location', 'checkpoint_destination',
       'dataset_id', 'dataset_split', 'dataset_cache', 'process_count',
       'chips_per_host', 'mesh_shape',
   )

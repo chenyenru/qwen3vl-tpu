@@ -540,13 +540,24 @@ def main():
           'num_prompts_per_process': NUM_PROMPTS,
           'num_generations': NUM_GENERATIONS,
           'num_iterations': NUM_ITERATIONS,
+          'global_prompt_batch': batching.global_prompt_batch,
           'loss_agg_mode': LOSS_AGG_MODE,
           'beta': KL_COEFF,
           'epsilon': CLIP_EPS_LOW,
           'epsilon_high': CLIP_EPS_HIGH,
           'global_prompt_train_micro_batch': train_micro_batch_global,
+          'local_prompt_train_micro_batch': train_micro_batch_local,
+          'logical_train_splits': num_splits,
+          'optimizer_updates_per_rollout': (
+              optimizer_updates_per_outer_step
+          ),
           'completion_micro_batch_size': completion_micro_batch_size,
           'data_shuffle_seed': DATA_SHUFFLE_SEED,
+          'rollout_batch_size': ROLLOUT_BATCH_SIZE,
+          'rollout_num_splits': rollout_num_splits,
+          'rollout_fsdp': CONFIG.rollout_fsdp,
+          'replicate_prompts': CONFIG.replicate_prompts,
+          'overfit': OVERFIT,
           'max_new_tokens': MAX_NEW_TOKENS,
           'max_seq_len': MAX_SEQ_LEN,
           'rollout_cache_size': CONFIG.rollout_cache_size,
@@ -559,6 +570,8 @@ def main():
           'temperature': CONFIG.temperature,
           'top_p': CONFIG.top_p,
           'top_k': CONFIG.top_k,
+          'stable_parity_math': config.stable_parity_math,
+          'actor_remat': config.remat_config.name,
           'learning_rate': CONFIG.learning_rate,
           'grad_clip': CONFIG.grad_clip,
           'lr_warmup_steps': CONFIG.lr_warmup_steps,
@@ -657,7 +670,11 @@ def main():
         RESUME_FROM, RESUME_FROM_STEP,
     )
     total_updates, restored_rollout_step = tracking.restore_full_state(
-        RESUME_FROM, RESUME_FROM_STEP, model, optimizer
+        RESUME_FROM,
+        RESUME_FROM_STEP,
+        model,
+        optimizer,
+        optimizer_updates_per_rollout=optimizer_updates_per_outer_step,
     )
     logger.info(
         '[resume] restored total_updates=%d rollout_step=%d',

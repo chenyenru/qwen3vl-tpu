@@ -798,16 +798,102 @@ def test_full_state_checkpoint_rejects_model_only_payload() -> None:
 
 def test_restored_checkpoint_counters_are_consistent() -> None:
   tracking.validate_restored_counters(
-      requested_step=12, total_updates=12, rollout_step=3
+      requested_step=12,
+      total_updates=12,
+      rollout_step=3,
+      optimizer_step=12,
+      optimizer_updates_per_rollout=4,
   )
   with pytest.raises(RuntimeError, match='total_updates=11'):
     tracking.validate_restored_counters(
-        requested_step=12, total_updates=11, rollout_step=3
+        requested_step=12,
+        total_updates=11,
+        rollout_step=3,
+        optimizer_step=11,
+        optimizer_updates_per_rollout=4,
     )
-  for rollout_step in (0, 13):
-    with pytest.raises(RuntimeError, match='invalid rollout_step'):
+  with pytest.raises(RuntimeError, match='optimizer_step=11'):
+    tracking.validate_restored_counters(
+        requested_step=12,
+        total_updates=12,
+        rollout_step=3,
+        optimizer_step=11,
+        optimizer_updates_per_rollout=4,
+    )
+  for rollout_step in (2, 4):
+    with pytest.raises(RuntimeError, match='expected 3=ceil'):
       tracking.validate_restored_counters(
           requested_step=12,
           total_updates=12,
           rollout_step=rollout_step,
+          optimizer_step=12,
+          optimizer_updates_per_rollout=4,
       )
+
+
+def test_restored_rollout_counter_uses_ceiling_for_partial_rollout() -> None:
+  tracking.validate_restored_counters(
+      requested_step=10,
+      total_updates=10,
+      rollout_step=3,
+      optimizer_step=10,
+      optimizer_updates_per_rollout=4,
+  )
+  with pytest.raises(RuntimeError, match='expected 3=ceil'):
+    tracking.validate_restored_counters(
+        requested_step=10,
+        total_updates=10,
+        rollout_step=2,
+        optimizer_step=10,
+        optimizer_updates_per_rollout=4,
+    )
+  with pytest.raises(ValueError, match='must be at least 1'):
+    tracking.validate_restored_counters(
+        requested_step=10,
+        total_updates=10,
+        rollout_step=3,
+        optimizer_step=10,
+        optimizer_updates_per_rollout=0,
+    )
+
+
+def test_restore_rejects_bad_optimizer_counter_before_mutation(
+    monkeypatch,
+) -> None:
+  class FakeManager:
+
+    def restore(self, step, *, args):
+      del step, args
+      return {
+          'model': {'weight': np.asarray(1)},
+          'optimizer': {'step': np.asarray(11)},
+          'total_updates': np.asarray(12),
+          'rollout_step': np.asarray(3),
+      }
+
+    def close(self):
+      pass
+
+  updates = []
+  monkeypatch.setattr(
+      tracking.ocp, 'CheckpointManager', lambda directory: FakeManager()
+  )
+  monkeypatch.setattr(
+      tracking.ocp.checkpoint_utils,
+      'construct_restore_args',
+      lambda target: {},
+  )
+  monkeypatch.setattr(tracking.nnx, 'state', lambda *args: {})
+  monkeypatch.setattr(
+      tracking.nnx, 'update', lambda *args: updates.append(args)
+  )
+
+  with pytest.raises(RuntimeError, match='optimizer_step=11'):
+    tracking.restore_full_state(
+        '/checkpoint',
+        12,
+        object(),
+        object(),
+        optimizer_updates_per_rollout=4,
+    )
+  assert updates == []

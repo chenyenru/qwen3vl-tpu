@@ -708,6 +708,8 @@ def restore_full_state(
     step: int,
     model: Any,
     optimizer: Any,
+    *,
+    optimizer_updates_per_rollout: int,
 ) -> tuple[int, int]:
   """Restore mandatory model, optimizer, update, and rollout state."""
   manager = ocp.CheckpointManager(directory=directory)
@@ -730,16 +732,27 @@ def restore_full_state(
   validate_full_state_items(
       restored, checkpoint=f'Checkpoint {directory}/{step}'
   )
-  nnx.update(model, restored['model'])
-  nnx.update(optimizer, restored['optimizer'])
   total_updates = int(np.asarray(restored['total_updates']))
   rollout_step = int(np.asarray(restored['rollout_step']))
+  restored_optimizer = restored['optimizer']
+  try:
+    optimizer_step = int(np.asarray(restored_optimizer['step']))
+  except (KeyError, TypeError, ValueError) as error:
+    raise RuntimeError(
+        f'Checkpoint {directory}/{step} has no scalar optimizer step.'
+    ) from error
   validate_restored_counters(
       requested_step=step,
       total_updates=total_updates,
       rollout_step=rollout_step,
+      optimizer_step=optimizer_step,
+      optimizer_updates_per_rollout=optimizer_updates_per_rollout,
       checkpoint=f'Checkpoint {directory}/{step}',
   )
+  # Validate before mutating either object so every host fails from the same
+  # pristine state when a checkpoint is corrupt or incompatible.
+  nnx.update(model, restored['model'])
+  nnx.update(optimizer, restored_optimizer)
   return total_updates, rollout_step
 
 
@@ -748,18 +761,32 @@ def validate_restored_counters(
     requested_step: int,
     total_updates: int,
     rollout_step: int,
+    optimizer_step: int,
+    optimizer_updates_per_rollout: int,
     checkpoint: str = 'Checkpoint',
 ) -> None:
   """Validate checkpoint directory, optimizer, and rollout counter ordering."""
+  if optimizer_updates_per_rollout < 1:
+    raise ValueError('optimizer_updates_per_rollout must be at least 1.')
   if total_updates != requested_step:
     raise RuntimeError(
         f'{checkpoint} requested step {requested_step} contains '
         f'total_updates={total_updates}.'
     )
-  if rollout_step < 1 or rollout_step > total_updates:
+  if optimizer_step != total_updates:
     raise RuntimeError(
-        f'{checkpoint} has invalid rollout_step={rollout_step} for '
+        f'{checkpoint} has optimizer_step={optimizer_step}, but '
         f'total_updates={total_updates}.'
+    )
+  expected_rollout_step = (
+      total_updates + optimizer_updates_per_rollout - 1
+  ) // optimizer_updates_per_rollout
+  if rollout_step != expected_rollout_step:
+    raise RuntimeError(
+        f'{checkpoint} has rollout_step={rollout_step}, expected '
+        f'{expected_rollout_step}=ceil(total_updates={total_updates} / '
+        'optimizer_updates_per_rollout='
+        f'{optimizer_updates_per_rollout}).'
     )
 
 
@@ -793,6 +820,12 @@ def save_full_state(
           'rollout_step': np.asarray(rollout_step, dtype=np.int64),
       }),
       force=force,
+      custom_metadata={
+          'qwen3vl_full_state_schema_version': 1,
+          'total_updates': int(step),
+          'optimizer_step': int(step),
+          'rollout_step': int(rollout_step),
+      },
   )
   manager.wait_until_finished()
 

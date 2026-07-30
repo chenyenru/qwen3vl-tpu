@@ -155,7 +155,9 @@ PREFLIGHT_CMD="set -euo pipefail; cd '${REPO_DIR}'; \
   '${VENV_PYTHON}' scripts/grpo_multihost_preflight.py --emit \
   --repo '${REPO_DIR}' --model-dir '${QWEN3VL_MODEL_DIR}' \
   --bucket-mount '${BUCKET_MOUNT}' --gcs-bucket '${GCS_BUCKET}' \
-  --zone '${ZONE}' --dataset-id '${QWEN3VL_DATASET}' \
+  --zone '${ZONE}' --bucket-location '${BUCKET_LOCATION}' \
+  --checkpoint-destination '${QWEN3VL_CKPT_DIR}' \
+  --dataset-id '${QWEN3VL_DATASET}' \
   --dataset-split '${QWEN3VL_DATASET_SPLIT}' \
   --dataset-cache '${HF_DATASETS_CACHE}' \
   --process-count '${NUM_WORKERS}' --chips-per-host '${CHIPS_PER_HOST}' \

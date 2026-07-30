@@ -558,6 +558,26 @@ def test_vanilla_behavior_logps_are_requested_and_never_recomputed() -> None:
   assert assignment < fallback
 
 
+def test_manifest_captures_all_behavior_changing_vanilla_settings() -> None:
+  source = (_REPO_ROOT / 'qwen3vl' / 'grpo' / 'runner.py').read_text()
+  manifest_start = source.index(
+      'run_manifest = tracking.build_run_manifest('
+  )
+  manifest_end = source.index('\n  if RESUME_FROM:', manifest_start)
+  manifest = source[manifest_start:manifest_end]
+  for field in (
+      "'rollout_batch_size': ROLLOUT_BATCH_SIZE",
+      "'rollout_fsdp': CONFIG.rollout_fsdp",
+      "'replicate_prompts': CONFIG.replicate_prompts",
+      "'overfit': OVERFIT",
+      "'stable_parity_math': config.stable_parity_math",
+      "'optimizer_updates_per_rollout':",
+      "'rollout_num_splits': rollout_num_splits",
+      "'logical_train_splits': num_splits",
+  ):
+    assert field in manifest
+
+
 def test_first_executed_resume_rollout_checks_prompt_length() -> None:
   source = (_REPO_ROOT / 'qwen3vl' / 'grpo' / 'runner.py').read_text()
   assert 'if step == restored_rollout_step + 1:' in source
