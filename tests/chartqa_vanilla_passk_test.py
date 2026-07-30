@@ -182,6 +182,18 @@ class ChartQAPassKHelpersTest(unittest.TestCase):
     self.assertEqual(standard, [True, True, False])
     self.assertEqual(strict, [True, False, False])
 
+  def test_lmms_relaxed_scoring_matches_pinned_reference_edges(self):
+    self.assertFalse(chartqa_passk.lmms_relaxed_correctness('105.1', '100'))
+    self.assertTrue(chartqa_passk.lmms_relaxed_correctness('105', '100'))
+    self.assertTrue(chartqa_passk.lmms_relaxed_correctness('0.5', '50%'))
+    self.assertFalse(chartqa_passk.lmms_relaxed_correctness('1:2', '0.5'))
+    self.assertEqual(
+        chartqa_passk.RELAXED_SCORER, 'chartqa_relaxed_lmms_v1'
+    )
+    self.assertEqual(
+        chartqa_passk.TRAIN_STRICT_SCORER, 'chartqa_strict_reward_v1'
+    )
+
   def test_pass_at_k_uses_codex_unbiased_estimator(self):
     correct = [False, False, True, False]
     self.assertEqual(chartqa_passk.calculate_pass_at_k(correct, 1), 0.25)
@@ -206,14 +218,15 @@ class ChartQAPassKHelpersTest(unittest.TestCase):
   def test_stored_document_can_be_rescored_without_generation(self):
     document = {
         'metrics': {'pass@1': 0.5},
+        'labels': ['100'],
         'candidates': [
-            {'standard_correct': False, 'train_strict_correct': False},
-            {'standard_correct': True, 'train_strict_correct': False},
-            {'standard_correct': False, 'train_strict_correct': True},
+            {'text': '<answer>106</answer>'},
+            {'text': '<answer>104</answer>'},
+            {'text': '<answer>100</answer>'},
         ],
     }
     rescored = chartqa_passk.rescore_document(document)
-    self.assertAlmostEqual(rescored['metrics']['pass@1'], 1 / 3)
+    self.assertAlmostEqual(rescored['metrics']['pass@1'], 2 / 3)
     self.assertEqual(rescored['metrics']['pass@3'], 1.0)
     self.assertEqual(rescored['metrics']['train_strict_pass@3'], 1.0)
 
@@ -249,6 +262,62 @@ class ChartQAPassKHelpersTest(unittest.TestCase):
 
 
 class VanillaEvaluatorContractTest(unittest.TestCase):
+
+  def test_gcs_exists_distinguishes_absence_from_operational_error(self):
+    missing = types.SimpleNamespace(
+        returncode=1, stdout='', stderr='One or more URLs matched no objects.'
+    )
+    denied = types.SimpleNamespace(
+        returncode=1, stdout='', stderr='AccessDeniedException: forbidden'
+    )
+    with mock.patch.object(evaluator, '_run_gcloud', return_value=missing):
+      self.assertFalse(evaluator._gcs_exists('gs://bucket/missing'))
+    with mock.patch.object(evaluator, '_run_gcloud', return_value=denied):
+      with self.assertRaisesRegex(RuntimeError, 'could not determine'):
+        evaluator._gcs_exists('gs://bucket/private')
+
+  def test_evaluation_fingerprint_is_canonical_and_immutable(self):
+    first = evaluator._with_fingerprint({
+        'manifest_schema_version': 1,
+        'sampling': {'temperature': 1.0, 'num_candidates': 4},
+    })
+    reordered = evaluator._with_fingerprint({
+        'sampling': {'num_candidates': 4, 'temperature': 1.0},
+        'manifest_schema_version': 1,
+    })
+    changed = evaluator._with_fingerprint({
+        'manifest_schema_version': 1,
+        'sampling': {'temperature': 0.9, 'num_candidates': 4},
+    })
+    self.assertEqual(
+        first['evaluation_fingerprint'], reordered['evaluation_fingerprint']
+    )
+    self.assertNotEqual(
+        first['evaluation_fingerprint'], changed['evaluation_fingerprint']
+    )
+    with self.assertRaisesRegex(RuntimeError, 'incompatible evaluation'):
+      evaluator._require_same_manifest(changed, first, location='test')
+
+  def test_runtime_source_fingerprint_is_exact_and_stable(self):
+    first = evaluator._source_fingerprint()
+    second = evaluator._source_fingerprint()
+    self.assertEqual(first, second)
+    self.assertRegex(first, r'^[0-9a-f]{64}$')
+
+  def test_success_marker_requires_exact_fingerprint(self):
+    with (
+        mock.patch.object(evaluator, '_gcs_exists', return_value=True),
+        mock.patch.object(
+            evaluator,
+            '_download_text',
+            return_value=json.dumps({
+                'evaluation_fingerprint': 'other',
+                'status': 'complete',
+            }),
+        ),
+    ):
+      with self.assertRaisesRegex(RuntimeError, 'different evaluation'):
+        evaluator._success_matches('gs://bucket/_SUCCESS', 'expected')
 
   def test_full_state_checkpoint_metadata_detection(self):
     self.assertTrue(evaluator._is_full_state_metadata({'model': {}, 'optimizer': {}}))
@@ -305,52 +374,190 @@ class VanillaEvaluatorContractTest(unittest.TestCase):
       self.assertFalse(evaluator._is_full_state_checkpoint(manager, 150))
 
   def test_full_state_checkpoint_restores_only_model_subtree(self):
-    class _FakeManager:
-      def item_metadata(self, step):
-        self.metadata_step = step
-        return types.SimpleNamespace(
-            tree={'model': {}, 'optimizer': {}, 'total_updates': {}}
+    with tempfile.TemporaryDirectory() as directory:
+      root = Path(directory)
+      step_root = root / '7'
+      (step_root / 'default').mkdir(parents=True)
+      (step_root / '_CHECKPOINT_METADATA').write_text('{}')
+      (step_root / 'default' / '_METADATA').write_text('{}')
+
+      class _FakeManager:
+        directory = root
+
+        def item_metadata(self, step):
+          self.metadata_step = step
+          return types.SimpleNamespace(tree={
+              'model': {},
+              'optimizer': {},
+              'total_updates': {},
+              'rollout_step': {},
+          })
+
+        def restore(self, step, args):
+          self.restore_step = step
+          self.restore_args = args
+          return {
+              'model': {'weight': np.asarray([3.0, 4.0])},
+              'total_updates': np.asarray(7),
+              'rollout_step': np.asarray(4),
+          }
+
+      manager = _FakeManager()
+      restored = evaluator._restore_model_state(
+          manager,
+          7,
+          {'weight': np.zeros(2, dtype=np.float32)},
+      )
+      self.assertEqual(manager.metadata_step, 7)
+      self.assertEqual(manager.restore_step, 7)
+      self.assertEqual(
+          set(manager.restore_args.item),
+          {'model', 'total_updates', 'rollout_step'},
+      )
+      self.assertTrue(manager.restore_args.partial_restore)
+      self.assertEqual(set(restored), {'weight'})
+      np.testing.assert_array_equal(restored['weight'], [3.0, 4.0])
+
+  def test_checkpoint_rejects_missing_state_and_counter_mismatch(self):
+    with tempfile.TemporaryDirectory() as directory:
+      root = Path(directory)
+      step_root = root / '7'
+      (step_root / 'default').mkdir(parents=True)
+      (step_root / '_CHECKPOINT_METADATA').write_text('{}')
+      (step_root / 'default' / '_METADATA').write_text('{}')
+      manager = types.SimpleNamespace(
+          directory=root,
+          item_metadata=lambda step: types.SimpleNamespace(
+              tree={'model': {}, 'total_updates': {}, 'rollout_step': {}}
+          ),
+      )
+      with self.assertRaisesRegex(RuntimeError, 'missing items.*optimizer'):
+        evaluator._validate_full_checkpoint(manager, 7)
+      with self.assertRaisesRegex(RuntimeError, 'total_updates=6'):
+        evaluator._validate_counter_values(7, 6, 4)
+      with self.assertRaisesRegex(RuntimeError, 'invalid rollout_step=8'):
+        evaluator._validate_counter_values(7, 7, 8)
+
+  def test_document_schema_rejects_wrong_seed_identity(self):
+    args = types.SimpleNamespace(
+        task='chartqa', candidate_seed_step=0, num_candidates=1
+    )
+    document = {
+        'task': 'chartqa',
+        'checkpoint_step': 7,
+        'candidate_seed_step': 0,
+        'doc_id': 3,
+        'evaluation_fingerprint': 'fp',
+        'metrics': {},
+        'candidates': [{
+            'candidate_index': 0,
+            'seed': 123,
+            'sampling_seed_applied': True,
+            'text': '',
+            'completion_token_ids': [],
+            'token_count': 0,
+            'terminated': False,
+            'truncated': False,
+        }],
+    }
+    with self.assertRaisesRegex(RuntimeError, 'invalid vanilla RNG identity'):
+      evaluator._validate_document_result(
+          document,
+          args=args,
+          checkpoint_step=7,
+          doc_id=3,
+          evaluation_fingerprint='fp',
+      )
+
+  def test_storage_region_validation_checks_all_unique_buckets(self):
+    responses = [
+        types.SimpleNamespace(returncode=0, stdout='us-central1\n', stderr=''),
+        types.SimpleNamespace(returncode=0, stdout='us-central1\n', stderr=''),
+    ]
+    with mock.patch.object(evaluator, '_run_gcloud', side_effect=responses) as run:
+      evaluator._validate_storage_regions(
+          tpu_region='us-central1',
+          uris=(
+              'gs://inputs/model',
+              'gs://outputs/results',
+              'gs://outputs/cache',
+          ),
+      )
+    self.assertEqual(run.call_count, 2)
+    denied = types.SimpleNamespace(
+        returncode=1, stdout='', stderr='permission denied'
+    )
+    with mock.patch.object(evaluator, '_run_gcloud', return_value=denied):
+      with self.assertRaisesRegex(RuntimeError, 'cannot determine location'):
+        evaluator._validate_storage_regions(
+            tpu_region='us-central1', uris=('gs://private/object',)
         )
 
-      def restore(self, step, args):
-        self.restore_step = step
-        self.restore_args = args
-        return {'model': {'weight': np.asarray([3.0, 4.0])}}
-
-    manager = _FakeManager()
-    restored = evaluator._restore_model_state(
-        manager,
-        7,
-        {'weight': np.zeros(2, dtype=np.float32)},
-    )
-    self.assertEqual(manager.metadata_step, 7)
-    self.assertEqual(manager.restore_step, 7)
-    self.assertEqual(set(manager.restore_args.item), {'model'})
-    self.assertTrue(manager.restore_args.partial_restore)
-    self.assertEqual(set(restored), {'weight'})
-    np.testing.assert_array_equal(restored['weight'], [3.0, 4.0])
-
   def test_completed_shard_is_retry_safe(self):
-    with (
-        mock.patch.object(evaluator, '_gcs_exists', return_value=True),
-        mock.patch.object(
-            evaluator,
-            '_download_text',
-            return_value=json.dumps({
-                'metric_semantics': chartqa_passk.METRIC_SEMANTICS
-            }),
-        ),
-    ):
-      evaluator._evaluate_shard(
-          args=types.SimpleNamespace(gcs_output='gs://test', total_shards=256),
-          dataset=None,
-          rollouts=None,
-          rollout_config=None,
-          processor=None,
-          checkpoint_step=224,
-          shard_id=3,
-          local_root=Path('/unused'),
+    args = types.SimpleNamespace(
+        task='chartqa',
+          gcs_output='gs://test',
+          total_shards=4,
+          num_candidates=2,
+          candidate_seed_step=0,
       )
+    step_manifest = {'evaluation_fingerprint': 'abc'}
+    expected_doc_ids = chartqa_passk.shard_doc_ids(8, 4, 3)
+    summary = {
+        'task': 'chartqa',
+        'metric_semantics': chartqa_passk.METRIC_SEMANTICS,
+        'evaluation_fingerprint': 'abc',
+        'checkpoint_step': 224,
+        'shard_id': 3,
+        'total_shards': 4,
+        'num_candidates': 2,
+        'num_completions': len(expected_doc_ids) * 2,
+        'doc_ids': expected_doc_ids,
+    }
+    rows = []
+    for doc_id in expected_doc_ids:
+      rows.append(json.dumps({
+          'task': 'chartqa',
+          'checkpoint_step': 224,
+          'candidate_seed_step': 0,
+          'doc_id': doc_id,
+          'evaluation_fingerprint': 'abc',
+          'metrics': {},
+          'candidates': [
+              {
+                  'candidate_index': index,
+                  'seed': chartqa_passk.candidate_seed(0, doc_id, index),
+                  'sampling_seed_applied': True,
+                  'text': '',
+                  'completion_token_ids': [],
+                  'token_count': 0,
+                  'terminated': False,
+                  'truncated': False,
+              }
+              for index in range(2)
+          ],
+      }))
+    with tempfile.TemporaryDirectory() as directory:
+      with (
+          mock.patch.object(evaluator, '_ensure_remote_manifest'),
+          mock.patch.object(evaluator, '_success_matches', return_value=True),
+          mock.patch.object(
+              evaluator,
+              '_download_text',
+              side_effect=[json.dumps(summary), '\n'.join(rows)],
+          ),
+      ):
+        evaluator._evaluate_shard(
+            args=args,
+            dataset=range(8),
+            rollouts=None,
+            rollout_config=None,
+            processor=None,
+            checkpoint_step=224,
+            shard_id=3,
+            local_root=Path(directory),
+            step_manifest=step_manifest,
+        )
 
   def test_default_rollout_config_matches_active_training(self):
     args = types.SimpleNamespace(
@@ -424,7 +631,7 @@ class VanillaEvaluatorContractTest(unittest.TestCase):
         candidate_batch_size=2,
     )
     expected_seeds = [
-        chartqa_passk.candidate_seed(224, 3, index) for index in range(5)
+        chartqa_passk.candidate_seed(0, 3, index) for index in range(5)
     ]
     self.assertEqual(rollout.batch_sizes, [2, 2, 1])
     self.assertEqual(rollout.seeds, expected_seeds)
@@ -441,7 +648,7 @@ class VanillaEvaluatorContractTest(unittest.TestCase):
         for candidate in document['candidates']
     ))
 
-  def test_vllm_batching_does_not_forward_unsupported_per_request_seeds(self):
+  def test_fixed_candidate_seed_namespace_pairs_checkpoints(self):
     rollout = _FakeRollout()
     config = evaluator._make_rollout_config(types.SimpleNamespace(
         max_new_tokens=128,
@@ -461,39 +668,19 @@ class VanillaEvaluatorContractTest(unittest.TestCase):
         },
         doc_id=3,
         checkpoint_step=1760,
+        candidate_seed_step=19,
         num_candidates=4,
         image_size=512,
         candidate_batch_size=4,
-        rollout_engine='vllm',
-        sampling_seeds_supported=False,
     )
-    self.assertEqual(rollout.row_seed_arguments, [None])
-    self.assertFalse(any(
-        candidate['sampling_seed_applied']
-        for candidate in document['candidates']
-    ))
-
-  def test_vllm_engine_config_uses_all_local_devices(self):
-    args = types.SimpleNamespace(
-        max_new_tokens=128,
-        prompt_length=768,
-        temperature=1.0,
-        top_p=0.95,
-        vllm_hbm_utilization=0.5,
-        vllm_max_num_seqs=16,
-        vllm_max_num_batched_tokens=16384,
+    expected = [
+        chartqa_passk.candidate_seed(19, 3, index) for index in range(4)
+    ]
+    self.assertEqual(rollout.seeds, expected)
+    self.assertEqual(document['candidate_seed_step'], 19)
+    self.assertEqual(
+        [candidate['seed'] for candidate in document['candidates']], expected
     )
-    with mock.patch.object(
-        evaluator.jax, 'local_devices', return_value=[object()] * 4
-    ):
-      config = evaluator._make_vllm_engine_config(args, '/model')
-    self.assertEqual(config.tensor_parallel_size, 4)
-    self.assertEqual(config.data_parallel_size, 1)
-    self.assertEqual(config.rollout_vllm_model_version, '/model')
-    self.assertEqual(config.rollout_vllm_hf_config_path, '/model')
-    self.assertEqual(config.rollout_vllm_hbm_utilization, 0.5)
-    self.assertEqual(config.rollout_vllm_max_num_seqs, 16)
-    self.assertEqual(config.rollout_vllm_max_num_batched_tokens, 16384)
 
   def test_scalar_lanes_keep_batch_one_seed_order_and_tail_group(self):
     _FakeImage.copy_count = 0
@@ -520,7 +707,7 @@ class VanillaEvaluatorContractTest(unittest.TestCase):
         image_size=512,
     )
     expected_seeds = [
-        chartqa_passk.candidate_seed(1760, 9, index) for index in range(6)
+        chartqa_passk.candidate_seed(0, 9, index) for index in range(6)
     ]
     self.assertEqual(
         [candidate['candidate_index'] for candidate in document['candidates']],
@@ -650,6 +837,13 @@ class VanillaEvaluatorContractTest(unittest.TestCase):
     self.assertIn('SCALAR_ROLLOUT_LANES="${SCALAR_ROLLOUT_LANES:-4}"', launcher)
     self.assertIn("--scalar-rollout-lanes '${SCALAR_ROLLOUT_LANES}'", launcher)
     self.assertIn('ROLLOUT_ENGINE="${ROLLOUT_ENGINE:-vanilla}"', launcher)
+    self.assertIn('vLLM is unsupported', launcher)
+    self.assertIn('CANDIDATE_SEED_STEP="${CANDIDATE_SEED_STEP:-0}"', launcher)
+    self.assertIn("--candidate-seed-step '${CANDIDATE_SEED_STEP}'", launcher)
+    self.assertIn('coordination_loop', launcher)
+    self.assertIn("FAILURE-'\"\\$WID\"", launcher)
+    self.assertIn('EVAL_MONITOR_ENABLED="${EVAL_MONITOR_ENABLED:-0}"', launcher)
+    self.assertNotIn('TUNIX_VLLM_USE_LOCAL_TPU_DEVICE_IDS', launcher)
     self.assertIn("--rollout-engine '${ROLLOUT_ENGINE}'", launcher)
     self.assertIn('EVALUATE_BASE_MODEL="${EVALUATE_BASE_MODEL:-0}"', launcher)
     self.assertIn("BASE_MODEL_ARG='--base-model-only'", launcher)

@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Resumable ChartQA/DocVQA pass@k evaluation with vanilla or vLLM rollout.
+"""Resumable, provenance-safe ChartQA/DocVQA pass@k with vanilla rollout.
 
-This intentionally bypasses lmms-eval's vLLM model adapter. It restores the
-actor parameter subtree from a full-state GRPO Orbax checkpoint directly into
-either the training ``Qwen3VLVanillaRollout`` / ``Qwen3VLSampler`` stack or
-Tunix's in-process vLLM/JAX rollout with mapped actor-weight synchronization.
+The evaluator restores the actor subtree from a complete GRPO checkpoint.
+Every reusable artifact is tied to an immutable evaluation fingerprint.
 """
 
 from __future__ import annotations
@@ -13,10 +11,12 @@ import argparse
 from concurrent import futures
 import dataclasses
 import glob
+import hashlib
 import json
 import logging
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -42,6 +42,16 @@ from qwen3vl.utils import load_processor
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+EVAL_MANIFEST_SCHEMA_VERSION = 1
+_FULL_STATE_ITEMS = frozenset({
+    'model', 'optimizer', 'total_updates', 'rollout_step'
+})
+_GCS_NOT_FOUND_PATTERNS = (
+    'matched no objects',
+    'no urls matched',
+    'status=404',
+    'responseerror: status=404',
+)
 CHARTQA_SYSTEM_PROMPT = (
     'You are given a chart image and a question about it. Think step by '
     'step inside <think>...</think> tags, then give only the final answer '
@@ -64,6 +74,86 @@ def _task_module(task: str):
   raise ValueError(f'unsupported evaluation task {task!r}.')
 
 
+def _build_run_manifest(
+    *, args, dataset, model_dir: str, steps: Sequence[int]
+) -> dict[str, Any]:
+  task_helpers = _task_module(args.task)
+  scorer = (
+      {
+          'relaxed': chartqa_passk.RELAXED_SCORER,
+          'training_strict': chartqa_passk.TRAIN_STRICT_SCORER,
+      }
+      if args.task == 'chartqa'
+      else {'anls': 'docvqa_thresholded_anls_v1'}
+  )
+  return _with_fingerprint({
+      'manifest_schema_version': EVAL_MANIFEST_SCHEMA_VERSION,
+      'manifest_kind': 'run',
+      'task': args.task,
+      'metric_semantics': task_helpers.METRIC_SEMANTICS,
+      'scorers': scorer,
+      'dataset_identity': _dataset_identity(dataset, args),
+      'model_identity': {
+          'model_dir': str(Path(model_dir).resolve()),
+          'model_size': args.model_size,
+          'model_fingerprint': _model_fingerprint(model_dir),
+      },
+      'checkpoint_identity': {
+          'checkpoint_dir': str(Path(args.checkpoint_dir).resolve()),
+          'checkpoint_steps': list(steps),
+          'kind': 'base' if args.base_model_only else 'full-state',
+      },
+      'sampling': {
+          'backend': 'vanilla',
+          'candidate_seed_step': args.candidate_seed_step,
+          'num_candidates': args.num_candidates,
+          'candidate_batch_size': args.candidate_batch_size,
+          'scalar_rollout_lanes': args.scalar_rollout_lanes,
+          'max_new_tokens': args.max_new_tokens,
+          'prompt_length': args.prompt_length,
+          'cache_size': args.cache_size,
+          'image_size': args.image_size,
+          'image_long_edge': args.image_long_edge,
+          'temperature': args.temperature,
+          'top_p': args.top_p,
+      },
+      'sharding': {
+          'total_shards': args.total_shards,
+          'shard_stop': args.shard_stop or args.total_shards,
+          'worker_count': args.worker_count,
+      },
+      'source': {
+          'git_revision': args.source_revision,
+          'runtime_fingerprint': _source_fingerprint(),
+      },
+      'storage': {
+          'gcs_output': args.gcs_output.rstrip('/'),
+          'input_bucket_uri': args.input_bucket_uri,
+          'jax_cache_uri': args.jax_cache_uri,
+          'tpu_region': args.tpu_region,
+      },
+  })
+
+
+def _build_step_manifest(
+    *,
+    run_manifest: Mapping[str, Any],
+    checkpoint_step: int,
+    checkpoint_fingerprint: str,
+    checkpoint_counters: Mapping[str, int] | None,
+) -> dict[str, Any]:
+  return _with_fingerprint({
+      'manifest_schema_version': EVAL_MANIFEST_SCHEMA_VERSION,
+      'manifest_kind': 'checkpoint',
+      'run_fingerprint': run_manifest['evaluation_fingerprint'],
+      'checkpoint_step': checkpoint_step,
+      'checkpoint_fingerprint': checkpoint_fingerprint,
+      'checkpoint_counters': (
+          dict(checkpoint_counters) if checkpoint_counters is not None else None
+      ),
+  })
+
+
 def _run_gcloud(
     args: list[str], *, capture: bool = False
 ) -> subprocess.CompletedProcess:
@@ -77,11 +167,39 @@ def _run_gcloud(
 
 
 def _gcs_exists(uri: str) -> bool:
-  return _run_gcloud(['ls', uri], capture=True).returncode == 0
+  """Returns false only for a confirmed missing object; other errors abort."""
+  result = _run_gcloud(['ls', uri], capture=True)
+  if result.returncode == 0:
+    return True
+  diagnostic = f'{result.stdout}\n{result.stderr}'.lower()
+  if any(pattern in diagnostic for pattern in _GCS_NOT_FOUND_PATTERNS):
+    return False
+  raise RuntimeError(
+      f'gcloud could not determine whether {uri} exists: '
+      f'{result.stderr.strip() or result.stdout.strip()}'
+  )
 
 
-def _upload_file(local_path: Path, uri: str) -> None:
-  result = _run_gcloud(['cp', str(local_path), uri], capture=True)
+def _gcs_list(uri: str) -> list[str]:
+  result = _run_gcloud(['ls', uri], capture=True)
+  if result.returncode == 0:
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+  diagnostic = f'{result.stdout}\n{result.stderr}'.lower()
+  if any(pattern in diagnostic for pattern in _GCS_NOT_FOUND_PATTERNS):
+    return []
+  raise RuntimeError(
+      f'gcloud could not list {uri}: '
+      f'{result.stderr.strip() or result.stdout.strip()}'
+  )
+
+
+def _upload_file(
+    local_path: Path, uri: str, *, create_only: bool = False
+) -> None:
+  command = ['cp', str(local_path), uri]
+  if create_only:
+    command.append('--if-generation-match=0')
+  result = _run_gcloud(command, capture=True)
   if result.returncode:
     raise RuntimeError(
         f'gcloud upload failed for {local_path} -> {uri}: {result.stderr}'
@@ -102,6 +220,221 @@ def _json_dump(path: Path, value: Any) -> None:
     json.dump(value, f, indent=2, sort_keys=True)
     f.write('\n')
   os.replace(tmp, path)
+
+
+def _canonical_json(value: Any) -> str:
+  return json.dumps(
+      value, sort_keys=True, separators=(',', ':'), allow_nan=False
+  )
+
+
+def _with_fingerprint(manifest: Mapping[str, Any]) -> dict[str, Any]:
+  value = dict(manifest)
+  value.pop('evaluation_fingerprint', None)
+  fingerprint = hashlib.sha256(
+      _canonical_json(value).encode('utf-8')
+  ).hexdigest()
+  return {**value, 'evaluation_fingerprint': fingerprint}
+
+
+def _require_same_manifest(
+    actual: Mapping[str, Any], expected: Mapping[str, Any], *, location: str
+) -> None:
+  if dict(actual) != dict(expected):
+    actual_fp = actual.get('evaluation_fingerprint')
+    expected_fp = expected.get('evaluation_fingerprint')
+    raise RuntimeError(
+        f'refusing incompatible evaluation output at {location}: '
+        f'found fingerprint={actual_fp!r}, expected={expected_fp!r}.'
+    )
+
+
+def _ensure_remote_manifest(
+    *, manifest: Mapping[str, Any], uri: str, local_path: Path
+) -> None:
+  """Creates one immutable manifest or validates the concurrent writer."""
+  if _gcs_exists(uri):
+    _require_same_manifest(
+        json.loads(_download_text(uri)), manifest, location=uri
+    )
+    return
+  _json_dump(local_path, manifest)
+  try:
+    _upload_file(local_path, uri, create_only=True)
+  except RuntimeError:
+    # A concurrent identical writer is safe; any other failure remains fatal.
+    if not _gcs_exists(uri):
+      raise
+  _require_same_manifest(
+      json.loads(_download_text(uri)), manifest, location=uri
+  )
+
+
+def _success_matches(uri: str, evaluation_fingerprint: str) -> bool:
+  if not _gcs_exists(uri):
+    return False
+  try:
+    marker = json.loads(_download_text(uri))
+  except (TypeError, ValueError) as error:
+    raise RuntimeError(
+        f'legacy or malformed success marker at {uri}; use a new output root.'
+    ) from error
+  if marker != {
+      'evaluation_fingerprint': evaluation_fingerprint,
+      'status': 'complete',
+  }:
+    raise RuntimeError(
+        f'success marker at {uri} belongs to a different evaluation.'
+    )
+  return True
+
+
+def _write_success(path: Path, uri: str, evaluation_fingerprint: str) -> None:
+  marker = {
+      'evaluation_fingerprint': evaluation_fingerprint,
+      'status': 'complete',
+  }
+  _ensure_remote_manifest(manifest=marker, uri=uri, local_path=path)
+
+
+def _hash_files(root: Path, paths: Sequence[Path]) -> str:
+  digest = hashlib.sha256()
+  for path in sorted(paths, key=lambda item: str(item.relative_to(root))):
+    relative = str(path.relative_to(root))
+    digest.update(relative.encode('utf-8'))
+    digest.update(b'\0')
+    digest.update(path.read_bytes())
+    digest.update(b'\0')
+  return digest.hexdigest()
+
+
+def _source_fingerprint() -> str:
+  root = Path(__file__).resolve().parents[1]
+  paths = list((root / 'qwen3vl').rglob('*.py'))
+  paths.extend(
+      path
+      for path in (
+          Path(__file__).resolve(),
+          root / 'scripts' / 'run_eval_chartqa_vanilla_passk.sh',
+          root / 'scripts' / 'eval_resource_watchdog.sh',
+          root / 'scripts' / 'run_eval_after_grpo.sh',
+      )
+      if path.is_file()
+  )
+  vendor = root / 'vendor' / 'tunix' / 'tunix'
+  if vendor.is_dir():
+    paths.extend(vendor.rglob('*.py'))
+  return _hash_files(root, paths)
+
+
+def _model_fingerprint(model_dir: str) -> str:
+  """Hashes model metadata and the declared safetensor shard inventory."""
+  root = Path(model_dir).resolve()
+  metadata_names = (
+      'config.json',
+      'generation_config.json',
+      'processor_config.json',
+      'preprocessor_config.json',
+      'tokenizer.json',
+      'tokenizer_config.json',
+      'model.safetensors.index.json',
+  )
+  files = [root / name for name in metadata_names if (root / name).is_file()]
+  if not files:
+    raise RuntimeError(f'no model metadata found in {root}.')
+  digest = hashlib.sha256()
+  digest.update(_hash_files(root, files).encode('ascii'))
+  for shard in sorted(root.glob('*.safetensors')):
+    digest.update(shard.name.encode('utf-8'))
+    digest.update(str(shard.stat().st_size).encode('ascii'))
+  return digest.hexdigest()
+
+
+def _checkpoint_metadata_fingerprint(
+    manager: ocp.CheckpointManager, step: int
+) -> str:
+  root = Path(str(manager.directory))
+  step_root = root / str(step)
+  files = [
+      path for path in (
+          step_root / '_CHECKPOINT_METADATA',
+          step_root / 'default' / '_METADATA',
+      )
+      if path.is_file()
+  ]
+  if len(files) != 2:
+    raise RuntimeError(
+        f'checkpoint {step_root} is incomplete: finalized metadata is missing.'
+    )
+  digest = hashlib.sha256()
+  digest.update(_hash_files(root, files).encode('ascii'))
+  for path in sorted(
+      (path for path in step_root.rglob('*') if path.is_file()),
+      key=lambda item: str(item.relative_to(step_root)),
+  ):
+    digest.update(str(path.relative_to(step_root)).encode('utf-8'))
+    digest.update(b'\0')
+    digest.update(str(path.stat().st_size).encode('ascii'))
+    digest.update(b'\0')
+  return digest.hexdigest()
+
+
+def _dataset_identity(dataset, args) -> dict[str, Any]:
+  return {
+      'dataset': args.dataset,
+      'dataset_config': args.dataset_config or None,
+      'dataset_split': args.dataset_split,
+      'dataset_files': args.dataset_files or None,
+      'dataset_fingerprint': getattr(dataset, '_fingerprint', None),
+      'num_documents': len(dataset),
+      'features': str(getattr(dataset, 'features', None)),
+  }
+
+
+def _validate_dataset_schema(dataset, task: str) -> None:
+  if not len(dataset):
+    raise ValueError('evaluation dataset is empty.')
+  required = (
+      {'image', 'query', 'label', 'human_or_machine'}
+      if task == 'chartqa'
+      else {'image', 'question', 'answers'}
+  )
+  available = set(dataset.column_names)
+  missing = sorted(required - available)
+  if missing:
+    raise ValueError(f'{task} dataset is missing columns: {missing}.')
+  sample = dataset[0]
+  references = sample['label'] if task == 'chartqa' else sample['answers']
+  if not isinstance(references, (list, tuple)) or not references:
+    raise ValueError(f'{task} references must be a non-empty sequence.')
+
+
+def _gcs_bucket(uri: str) -> str:
+  match = re.match(r'^(gs://[^/]+)', uri)
+  if not match:
+    raise ValueError(f'expected a gs:// URI, got {uri!r}.')
+  return match.group(1)
+
+
+def _validate_storage_regions(
+    *, tpu_region: str, uris: Sequence[str]
+) -> None:
+  expected = tpu_region.lower()
+  buckets = {_gcs_bucket(uri) for uri in uris}
+  for bucket in sorted(buckets):
+    result = _run_gcloud(
+        ['buckets', 'describe', bucket, '--format=value(location)'],
+        capture=True,
+    )
+    if result.returncode:
+      raise RuntimeError(
+          f'cannot determine location of {bucket}: {result.stderr.strip()}'
+      )
+    actual = result.stdout.strip().lower()
+    if actual != expected:
+      raise RuntimeError(
+          f'bucket {bucket} is in {actual!r}, but TPU is in {expected!r}.'
+      )
 
 
 def _render_prompt(processor, question: str, task: str = 'chartqa') -> str:
@@ -163,25 +496,104 @@ def _is_full_state_checkpoint(
   )
 
 
+def _checkpoint_top_level_items(
+    manager: ocp.CheckpointManager, step: int
+) -> set[str]:
+  metadata = _metadata_tree(manager, step)
+  if isinstance(metadata, Mapping):
+    return set(metadata)
+  metadata_path = manager.directory / str(step) / 'default' / '_METADATA'
+  try:
+    payload = json.loads(metadata_path.read_text())
+  except (OSError, ValueError, AttributeError) as error:
+    raise RuntimeError(
+        f'cannot read checkpoint metadata for step {step}.'
+    ) from error
+  items = set()
+  for flat_key in payload.get('tree_metadata', {}):
+    match = re.match(r"\('([^']+)'(?:,|\))", str(flat_key))
+    if match:
+      items.add(match.group(1))
+  return items
+
+
+def _validate_full_checkpoint(
+    manager: ocp.CheckpointManager, step: int
+) -> None:
+  items = _checkpoint_top_level_items(manager, step)
+  missing = sorted(_FULL_STATE_ITEMS - items)
+  if missing:
+    raise RuntimeError(
+        f'checkpoint {manager.directory}/{step} is not a full Tunix state; '
+        f'missing items: {missing}.'
+    )
+  _checkpoint_metadata_fingerprint(manager, step)
+
+
+def _restore_checkpoint_counters(
+    manager: ocp.CheckpointManager, step: int
+) -> tuple[int, int]:
+  target = {
+      'total_updates': np.asarray(0, dtype=np.int64),
+      'rollout_step': np.asarray(0, dtype=np.int64),
+  }
+  restore_args = ocp.checkpoint_utils.construct_restore_args(target=target)
+  restored = manager.restore(
+      step,
+      args=ocp.args.PyTreeRestore(
+          item=target, restore_args=restore_args, partial_restore=True
+      ),
+  )
+  total_updates = int(np.asarray(restored['total_updates']))
+  rollout_step = int(np.asarray(restored['rollout_step']))
+  return _validate_counter_values(step, total_updates, rollout_step)
+
+
 def _restore_model_state(
     manager: ocp.CheckpointManager,
     step: int,
     abstract_model_state,
 ):
-  """Restores the actor subtree from full-state or legacy model-only saves."""
-  full_state = _is_full_state_checkpoint(manager, step)
-  logger.info('[step %d] checkpoint full_state=%s', step, full_state)
-  target = {'model': abstract_model_state} if full_state else abstract_model_state
+  """Restores an actor only after validating full checkpoint state/counters."""
+  _validate_full_checkpoint(manager, step)
+  target = {
+      'model': abstract_model_state,
+      'total_updates': np.asarray(0, dtype=np.int64),
+      'rollout_step': np.asarray(0, dtype=np.int64),
+  }
   restore_args = ocp.checkpoint_utils.construct_restore_args(target=target)
   restored = manager.restore(
       step,
       args=ocp.args.PyTreeRestore(
           item=target,
           restore_args=restore_args,
-          partial_restore=full_state,
+          partial_restore=True,
       ),
   )
-  return restored['model'] if full_state else restored
+  total_updates = int(np.asarray(restored['total_updates']))
+  rollout_step = int(np.asarray(restored['rollout_step']))
+  _validate_counter_values(step, total_updates, rollout_step)
+  logger.info(
+      '[step %d] full checkpoint validated rollout_step=%d',
+      step,
+      rollout_step,
+  )
+  return restored['model']
+
+
+def _validate_counter_values(
+    step: int, total_updates: int, rollout_step: int
+) -> tuple[int, int]:
+  if total_updates != step:
+    raise RuntimeError(
+        f'checkpoint directory step {step} contains '
+        f'total_updates={total_updates}.'
+    )
+  if rollout_step < 1 or rollout_step > total_updates:
+    raise RuntimeError(
+        f'checkpoint step {step} has invalid rollout_step={rollout_step}.'
+    )
+  return total_updates, rollout_step
 
 
 def _block_until_ready(tree) -> None:
@@ -450,11 +862,11 @@ def _evaluate_document(
     checkpoint_step: int,
     num_candidates: int,
     image_size: int,
+    candidate_seed_step: int = 0,
     candidate_batch_size: int = 1,
-    rollout_engine: str = 'vanilla',
-    sampling_seeds_supported: bool = True,
     task: str = 'chartqa',
     image_long_edge: int = 0,
+    evaluation_fingerprint: str | None = None,
 ) -> dict:
   if candidate_batch_size < 1:
     raise ValueError('candidate_batch_size must be positive.')
@@ -502,7 +914,7 @@ def _evaluate_document(
           image,
           rollout_config,
           candidate_indices,
-          checkpoint_step,
+          candidate_seed_step,
           doc_id,
       ):
         _validate_rollout_output(
@@ -512,13 +924,13 @@ def _evaluate_document(
     else:
       row_seeds = [
           chartqa_passk.candidate_seed(
-              checkpoint_step, doc_id, candidate_index
+              candidate_seed_step, doc_id, candidate_index
           )
           for candidate_index in candidate_indices
       ]
       batch_config = dataclasses.replace(rollout_config, seed=row_seeds[0])
       generate_kwargs = {}
-      if sampling_seeds_supported and len(candidate_indices) > 1:
+      if len(candidate_indices) > 1:
         generate_kwargs['row_seeds'] = row_seeds
       generate_start = time.perf_counter()
       output = rollouts[0].generate(
@@ -529,7 +941,7 @@ def _evaluate_document(
       )
       logger.info(
           '[eval-generate] engine=%s batch=%d elapsed_sec=%.3f',
-          rollout_engine,
+          'vanilla',
           len(candidate_indices),
           time.perf_counter() - generate_start,
       )
@@ -576,10 +988,8 @@ def _evaluate_document(
           'candidate_index': candidate_index,
           'trajectory_id': f'{doc_id}_{candidate_index}',
           # ``seed`` remains as a backward-compatible trajectory identifier.
-          # vLLM/JAX rejects per-request seeds, so it is explicitly marked as
-          # requested-but-not-applied instead of implying retry-identical RNG.
           'seed': int(candidate_seed),
-          'sampling_seed_applied': sampling_seeds_supported,
+          'sampling_seed_applied': True,
           'text': text,
           'completion_token_ids': raw_tokens,
           'token_count': len(raw_tokens),
@@ -610,6 +1020,8 @@ def _evaluate_document(
   result = {
       'task': task,
       'checkpoint_step': checkpoint_step,
+      'candidate_seed_step': candidate_seed_step,
+      'evaluation_fingerprint': evaluation_fingerprint,
       'doc_id': doc_id,
       'split': split,
       'question': question,
@@ -629,48 +1041,95 @@ def _shard_prefix(gcs_output: str, step: int, shard_id: int) -> str:
   return f'{gcs_output.rstrip("/")}/step_{step:04d}/shard_{shard_id:05d}'
 
 
-def _has_current_metric_semantics(
-    summary: Mapping[str, Any], task: str = 'chartqa'
-) -> bool:
-  return summary.get('metric_semantics') == _task_module(task).METRIC_SEMANTICS
-
-
-def _rescore_completed_shard(
-    *, prefix: str, local_root: Path, checkpoint_step: int, shard_id: int,
-    task: str = 'chartqa'
+def _validate_shard_summary(
+    summary: Mapping[str, Any],
+    *,
+    args,
+    checkpoint_step: int,
+    shard_id: int,
+    expected_doc_ids: Sequence[int],
+    evaluation_fingerprint: str,
 ) -> None:
-  """Rewrites an old completed shard without regenerating its candidates."""
-  old_summary = json.loads(_download_text(f'{prefix}/summary.json'))
-  task_helpers = _task_module(task)
-  documents = [
-      task_helpers.rescore_document(json.loads(line))
-      for line in _download_text(f'{prefix}/results.jsonl').splitlines()
-      if line.strip()
-  ]
-  summary = dict(old_summary)
-  summary.update(task_helpers.aggregate_documents(documents))
-  summary['metric_semantics'] = task_helpers.METRIC_SEMANTICS
+  expected = {
+      'task': args.task,
+      'metric_semantics': _task_module(args.task).METRIC_SEMANTICS,
+      'checkpoint_step': checkpoint_step,
+      'shard_id': shard_id,
+      'total_shards': args.total_shards,
+      'num_candidates': args.num_candidates,
+      'evaluation_fingerprint': evaluation_fingerprint,
+  }
+  mismatches = {
+      key: (summary.get(key), value)
+      for key, value in expected.items()
+      if summary.get(key) != value
+  }
+  if mismatches:
+    raise RuntimeError(
+        f'incompatible shard summary for step={checkpoint_step} '
+        f'shard={shard_id}: {mismatches}.'
+    )
+  if list(summary.get('doc_ids', ())) != list(expected_doc_ids):
+    raise RuntimeError(
+        f'shard {shard_id} document ids do not match deterministic ownership.'
+    )
+  expected_completions = len(expected_doc_ids) * args.num_candidates
+  if summary.get('num_completions') != expected_completions:
+    raise RuntimeError(
+        f'shard {shard_id} has {summary.get("num_completions")} completions; '
+        f'expected {expected_completions}.'
+    )
 
-  shard_dir = (
-      local_root
-      / f'step_{checkpoint_step:04d}'
-      / f'shard_{shard_id:05d}'
-  )
-  shard_dir.mkdir(parents=True, exist_ok=True)
-  results_path = shard_dir / 'results.jsonl'
-  with results_path.open('w', encoding='utf-8') as f:
-    for document in documents:
-      f.write(json.dumps(document, ensure_ascii=False) + '\n')
-  summary_path = shard_dir / 'summary.json'
-  _json_dump(summary_path, summary)
-  _upload_file(results_path, f'{prefix}/results.jsonl')
-  _upload_file(summary_path, f'{prefix}/summary.json')
-  logger.info(
-      '[step %d shard %d] rescored with metric_semantics=%s',
-      checkpoint_step,
-      shard_id,
-      task_helpers.METRIC_SEMANTICS,
-  )
+
+def _validate_document_result(
+    document: Mapping[str, Any],
+    *,
+    args,
+    checkpoint_step: int,
+    doc_id: int,
+    evaluation_fingerprint: str,
+) -> None:
+  expected = {
+      'task': args.task,
+      'checkpoint_step': checkpoint_step,
+      'candidate_seed_step': args.candidate_seed_step,
+      'doc_id': doc_id,
+      'evaluation_fingerprint': evaluation_fingerprint,
+  }
+  for key, value in expected.items():
+    if document.get(key) != value:
+      raise RuntimeError(
+          f'document {doc_id} has invalid {key}: '
+          f'{document.get(key)!r} != {value!r}.'
+      )
+  candidates = document.get('candidates')
+  if not isinstance(candidates, list) or len(candidates) != args.num_candidates:
+    raise RuntimeError(
+        f'document {doc_id} does not contain {args.num_candidates} candidates.'
+    )
+  for index, candidate in enumerate(candidates):
+    expected_seed = chartqa_passk.candidate_seed(
+        args.candidate_seed_step, doc_id, index
+    )
+    if (
+        candidate.get('candidate_index') != index
+        or candidate.get('seed') != expected_seed
+        or candidate.get('sampling_seed_applied') is not True
+    ):
+      raise RuntimeError(
+          f'document {doc_id} candidate {index} has invalid vanilla RNG '
+          'identity.'
+      )
+    required = {
+        'text', 'completion_token_ids', 'token_count', 'terminated', 'truncated'
+    }
+    missing = sorted(required - set(candidate))
+    if missing:
+      raise RuntimeError(
+          f'document {doc_id} candidate {index} is missing {missing}.'
+      )
+  if not isinstance(document.get('metrics'), Mapping):
+    raise RuntimeError(f'document {doc_id} is missing metrics.')
 
 
 def _evaluate_shard(
@@ -683,30 +1142,53 @@ def _evaluate_shard(
     checkpoint_step: int,
     shard_id: int,
     local_root: Path,
+    step_manifest: Mapping[str, Any],
 ) -> None:
   task = getattr(args, 'task', 'chartqa')
   task_helpers = _task_module(task)
   prefix = _shard_prefix(args.gcs_output, checkpoint_step, shard_id)
-  if _gcs_exists(f'{prefix}/_SUCCESS'):
-    summary = json.loads(_download_text(f'{prefix}/summary.json'))
-    if _has_current_metric_semantics(summary, task):
-      logger.info(
-          '[step %d shard %d] already complete', checkpoint_step, shard_id
-      )
-      return
-    _rescore_completed_shard(
-        prefix=prefix,
-        local_root=local_root,
-        checkpoint_step=checkpoint_step,
-        shard_id=shard_id,
-        task=task,
-    )
-    return
+  evaluation_fingerprint = step_manifest['evaluation_fingerprint']
   doc_ids = task_helpers.shard_doc_ids(
       len(dataset), args.total_shards, shard_id
   )
   shard_dir = local_root / f'step_{checkpoint_step:04d}' / f'shard_{shard_id:05d}'
   shard_dir.mkdir(parents=True, exist_ok=True)
+  _ensure_remote_manifest(
+      manifest=step_manifest,
+      uri=f'{prefix}/eval_manifest.json',
+      local_path=shard_dir / 'eval_manifest.json',
+  )
+  if _success_matches(f'{prefix}/_SUCCESS', evaluation_fingerprint):
+    summary = json.loads(_download_text(f'{prefix}/summary.json'))
+    _validate_shard_summary(
+        summary,
+        args=args,
+        checkpoint_step=checkpoint_step,
+        shard_id=shard_id,
+        expected_doc_ids=doc_ids,
+        evaluation_fingerprint=evaluation_fingerprint,
+    )
+    stored_documents = [
+        json.loads(line)
+        for line in _download_text(f'{prefix}/results.jsonl').splitlines()
+        if line.strip()
+    ]
+    if len(stored_documents) != len(doc_ids):
+      raise RuntimeError(
+          f'shard {shard_id} result row count does not match ownership.'
+      )
+    for doc_id, document in zip(doc_ids, stored_documents):
+      _validate_document_result(
+          document,
+          args=args,
+          checkpoint_step=checkpoint_step,
+          doc_id=doc_id,
+          evaluation_fingerprint=evaluation_fingerprint,
+      )
+    logger.info(
+        '[step %d shard %d] already complete', checkpoint_step, shard_id
+    )
+    return
   results_path = shard_dir / 'results.jsonl'
   documents = []
   with results_path.open('w', encoding='utf-8') as f:
@@ -718,13 +1200,20 @@ def _evaluate_shard(
           item=dataset[doc_id],
           doc_id=doc_id,
           checkpoint_step=checkpoint_step,
+          candidate_seed_step=args.candidate_seed_step,
           num_candidates=args.num_candidates,
           image_size=args.image_size,
           candidate_batch_size=args.candidate_batch_size,
-          rollout_engine=args.rollout_engine,
-          sampling_seeds_supported=args.rollout_engine == 'vanilla',
           task=task,
           image_long_edge=args.image_long_edge,
+          evaluation_fingerprint=evaluation_fingerprint,
+      )
+      _validate_document_result(
+          document,
+          args=args,
+          checkpoint_step=checkpoint_step,
+          doc_id=doc_id,
+          evaluation_fingerprint=evaluation_fingerprint,
       )
       documents.append(document)
       f.write(json.dumps(document, ensure_ascii=False) + '\n')
@@ -733,13 +1222,15 @@ def _evaluate_shard(
   summary.update({
       'task': task,
       'metric_semantics': task_helpers.METRIC_SEMANTICS,
+      'evaluation_fingerprint': evaluation_fingerprint,
+      'evaluation_manifest': dict(step_manifest),
       'checkpoint_step': checkpoint_step,
       'shard_id': shard_id,
       'total_shards': args.total_shards,
       'num_candidates': args.num_candidates,
       'doc_ids': doc_ids,
       'rollout_config': {
-          'rollout_engine': args.rollout_engine,
+          'rollout_engine': 'vanilla',
           'max_tokens_to_generate': rollout_config.max_tokens_to_generate,
           'max_prompt_length': rollout_config.max_prompt_length,
           'temperature': rollout_config.temperature,
@@ -750,12 +1241,8 @@ def _evaluate_shard(
           'image_long_edge': args.image_long_edge,
           'rollout_batch_size': args.candidate_batch_size,
           'scalar_rollout_lanes': args.scalar_rollout_lanes,
-          'sampling_seeds_supported': args.rollout_engine == 'vanilla',
-          'vllm_hbm_utilization': (
-              args.vllm_hbm_utilization
-              if args.rollout_engine == 'vllm'
-              else None
-          ),
+          'sampling_seeds_supported': True,
+          'candidate_seed_step': args.candidate_seed_step,
       },
   })
   summary_path = shard_dir / 'summary.json'
@@ -763,8 +1250,9 @@ def _evaluate_shard(
   _upload_file(results_path, f'{prefix}/results.jsonl')
   _upload_file(summary_path, f'{prefix}/summary.json')
   success_path = shard_dir / '_SUCCESS'
-  success_path.write_text('ok\n', encoding='utf-8')
-  _upload_file(success_path, f'{prefix}/_SUCCESS')
+  _write_success(
+      success_path, f'{prefix}/_SUCCESS', evaluation_fingerprint
+  )
   logger.info(
       '[step %d shard %d] complete documents=%d completions=%d',
       checkpoint_step,
@@ -774,32 +1262,40 @@ def _evaluate_shard(
   )
 
 
-def _wait_and_merge(args, checkpoint_step: int, local_root: Path) -> None:
+def _wait_and_merge(
+    args,
+    checkpoint_step: int,
+    local_root: Path,
+    step_manifest: Mapping[str, Any],
+) -> None:
   task_helpers = _task_module(args.task)
+  evaluation_fingerprint = step_manifest['evaluation_fingerprint']
   deadline = time.monotonic() + args.merge_timeout_sec
   step_prefix = f'{args.gcs_output.rstrip("/")}/step_{checkpoint_step:04d}'
   while True:
-    marker_result = _run_gcloud(
-        ['ls', f'{step_prefix}/shard_*/_SUCCESS'], capture=True
-    )
-    complete = (
-        len([line for line in marker_result.stdout.splitlines() if line.strip()])
-        if marker_result.returncode == 0
-        else 0
-    )
+    complete = len(_gcs_list(f'{step_prefix}/shard_*/_SUCCESS'))
     summaries = []
     if complete == args.total_shards:
       for shard_id in range(args.total_shards):
-        uri = (
-            f'{_shard_prefix(args.gcs_output, checkpoint_step, shard_id)}'
-            '/summary.json'
+        prefix = _shard_prefix(args.gcs_output, checkpoint_step, shard_id)
+        if not _success_matches(
+            f'{prefix}/_SUCCESS', evaluation_fingerprint
+        ):
+          raise RuntimeError(f'shard {shard_id} marker disappeared.')
+        summary = json.loads(_download_text(f'{prefix}/summary.json'))
+        expected_ids = task_helpers.shard_doc_ids(
+            args.expected_num_documents, args.total_shards, shard_id
         )
-        summaries.append(json.loads(_download_text(uri)))
-      if all(
-          _has_current_metric_semantics(summary, args.task)
-          for summary in summaries
-      ):
-        break
+        _validate_shard_summary(
+            summary,
+            args=args,
+            checkpoint_step=checkpoint_step,
+            shard_id=shard_id,
+            expected_doc_ids=expected_ids,
+            evaluation_fingerprint=evaluation_fingerprint,
+        )
+        summaries.append(summary)
+      break
     if time.monotonic() >= deadline:
       raise TimeoutError(
           f'only {complete}/{args.total_shards} shards completed for '
@@ -817,6 +1313,8 @@ def _wait_and_merge(args, checkpoint_step: int, local_root: Path) -> None:
   merged.update({
       'task': args.task,
       'metric_semantics': task_helpers.METRIC_SEMANTICS,
+      'evaluation_fingerprint': evaluation_fingerprint,
+      'evaluation_manifest': dict(step_manifest),
       'checkpoint_step': checkpoint_step,
       'total_shards': args.total_shards,
       'num_candidates': args.num_candidates,
@@ -841,8 +1339,9 @@ def _wait_and_merge(args, checkpoint_step: int, local_root: Path) -> None:
   _json_dump(merged_path, merged)
   _upload_file(merged_path, f'{step_prefix}/merged_results.json')
   success_path = merged_path.with_name('_SUCCESS')
-  success_path.write_text('ok\n', encoding='utf-8')
-  _upload_file(success_path, f'{step_prefix}/_SUCCESS')
+  _write_success(
+      success_path, f'{step_prefix}/_SUCCESS', evaluation_fingerprint
+  )
   logger.info(
       '[step %d merge] complete documents=%d completions=%d',
       checkpoint_step,
@@ -856,6 +1355,12 @@ def _parse_args():
   parser.add_argument('--task', choices=('chartqa', 'docvqa'), default='chartqa')
   parser.add_argument('--checkpoint-dir', required=True)
   parser.add_argument('--checkpoint-steps', default='224,448,672,896,1120')
+  parser.add_argument(
+      '--candidate-seed-step',
+      type=int,
+      default=0,
+      help='Fixed seed namespace shared by paired checkpoint evaluations.',
+  )
   parser.add_argument(
       '--base-model-only',
       action='store_true',
@@ -902,6 +1407,25 @@ def _parse_args():
   parser.add_argument('--merge-on-worker-zero', action='store_true')
   parser.add_argument('--merge-timeout-sec', type=int, default=7 * 24 * 3600)
   parser.add_argument('--merge-poll-sec', type=int, default=60)
+  parser.add_argument(
+      '--source-revision',
+      default=os.environ.get('QWEN3VL_SOURCE_REVISION', 'unknown'),
+  )
+  parser.add_argument(
+      '--tpu-region',
+      default=os.environ.get('QWEN3VL_TPU_REGION'),
+      required='QWEN3VL_TPU_REGION' not in os.environ,
+  )
+  parser.add_argument(
+      '--input-bucket-uri',
+      default=os.environ.get('QWEN3VL_INPUT_BUCKET_URI'),
+      required='QWEN3VL_INPUT_BUCKET_URI' not in os.environ,
+  )
+  parser.add_argument(
+      '--jax-cache-uri',
+      default=os.environ.get('JAX_COMPILATION_CACHE_DIR'),
+      required='JAX_COMPILATION_CACHE_DIR' not in os.environ,
+  )
   return parser.parse_args()
 
 
@@ -921,6 +1445,10 @@ def main() -> None:
   args = _parse_args()
   steps = [int(x) for x in args.checkpoint_steps.split(',') if x]
   _validate_evaluation_steps(steps, args.base_model_only)
+  if args.rollout_engine != 'vanilla':
+    raise ValueError('vLLM pass@k is unsupported; use --rollout-engine=vanilla.')
+  if args.candidate_seed_step < 0:
+    raise ValueError('--candidate-seed-step must be non-negative.')
   if args.num_candidates < 1 or args.num_candidates > 64:
     raise ValueError('--num-candidates must be in [1, 64].')
   if args.candidate_batch_size < 1:
@@ -933,10 +1461,12 @@ def main() -> None:
     raise ValueError(
         '--scalar-rollout-lanes > 1 requires --candidate-batch-size=1.'
     )
-  if args.rollout_engine == 'vllm' and args.scalar_rollout_lanes != 1:
-    raise ValueError('--rollout-engine=vllm requires --scalar-rollout-lanes=1.')
-  if not 0 < args.vllm_hbm_utilization < 1:
-    raise ValueError('--vllm-hbm-utilization must be in (0, 1).')
+  if args.worker_count < 1:
+    raise ValueError('--worker-count must be positive.')
+  if not 0 <= args.worker_index < args.worker_count:
+    raise ValueError('--worker-index must be in [0, worker-count).')
+  if args.total_shards < 1:
+    raise ValueError('--total-shards must be positive.')
   if args.prompt_length + args.max_new_tokens > args.cache_size:
     raise ValueError('prompt length + max new tokens exceeds cache size.')
   if args.image_long_edge < 0:
@@ -944,6 +1474,27 @@ def main() -> None:
   shard_stop = args.shard_stop or args.total_shards
   if not 0 < shard_stop <= args.total_shards:
     raise ValueError('--shard-stop must be in (0, total-shards].')
+  if args.merge_on_worker_zero and shard_stop != args.total_shards:
+    raise ValueError(
+        '--merge-on-worker-zero requires --shard-stop=--total-shards.'
+    )
+  _validate_storage_regions(
+      tpu_region=args.tpu_region,
+      uris=(
+          args.gcs_output,
+          args.input_bucket_uri,
+          args.jax_cache_uri,
+          *(
+              value
+              for value in (
+                  args.checkpoint_dir,
+                  args.model_dir,
+                  args.dataset_files or '',
+              )
+              if value.startswith('gs://')
+          ),
+      ),
+  )
   local_root = Path(
       args.local_output
       or tempfile.mkdtemp(prefix=f'{args.task}_eval_rank{args.worker_index}_')
@@ -985,55 +1536,41 @@ def main() -> None:
         args.dataset_config or None,
         split=args.dataset_split,
     )
+  _validate_dataset_schema(dataset, args.task)
+  if args.total_shards > len(dataset):
+    raise ValueError(
+        f'--total-shards={args.total_shards} exceeds dataset size '
+        f'{len(dataset)}.'
+    )
   args.expected_num_documents = len(dataset)
+  run_manifest = _build_run_manifest(
+      args=args, dataset=dataset, model_dir=model_dir, steps=steps
+  )
+  _ensure_remote_manifest(
+      manifest=run_manifest,
+      uri=f'{args.gcs_output.rstrip("/")}/eval_manifest.json',
+      local_path=local_root / 'eval_manifest.json',
+  )
   config = getattr(model_lib.ModelConfig, f'qwen3vl_{args.model_size}')()
   config.remat_config = model_lib.RematConfig.NONE
-  mesh = (
-      _local_vllm_mesh()
-      if args.rollout_engine == 'vllm'
-      else _local_rollout_mesh(0)
-  )
+  mesh = _local_rollout_mesh(0)
   with mesh:
     model = params_lib.create_model_from_safe_tensors(
         model_dir, config, mesh=mesh, dtype=jnp.bfloat16
     )
   base_model_state = nnx.state(model, nnx.Param)
   _block_until_ready(base_model_state)
-  if args.rollout_engine == 'vllm':
-    # Import lazily so the vanilla evaluator remains usable in environments
-    # without vLLM. The TPU backend does not accept per-request seeds.
-    os.environ.setdefault('TUNIX_VLLM_USE_LOCAL_TPU_DEVICE_IDS', '1')
-    from tunix.rl.rollout import vllm_rollout  # pylint: disable=g-import-not-at-top
-
-    engine_config = _make_vllm_engine_config(args, model_dir)
-    logger.info(
-        '[vllm] initializing tp=%d dp=1 hbm=%.3f max_num_seqs=%d '
-        'max_num_batched_tokens=%d',
-        len(jax.local_devices()),
-        args.vllm_hbm_utilization,
-        args.vllm_max_num_seqs,
-        args.vllm_max_num_batched_tokens,
-    )
-    rollouts = [vllm_rollout.VllmRollout(
-        model,
-        processor.tokenizer,
-        cache_config_or_size=args.cache_size,
-        mesh=mesh,
-        rollout_config=engine_config,
-    )]
-    lane_devices = []
-  else:
-    lane_processors = [processor] + [
-        load_processor(model_dir)
-        for _ in range(args.scalar_rollout_lanes - 1)
-    ]
-    rollouts, lane_devices = _create_scalar_rollout_lanes(
-        model,
-        processor,
-        args.cache_size,
-        args.scalar_rollout_lanes,
-        lane_processors=lane_processors,
-    )
+  lane_processors = [processor] + [
+      load_processor(model_dir)
+      for _ in range(args.scalar_rollout_lanes - 1)
+  ]
+  rollouts, lane_devices = _create_scalar_rollout_lanes(
+      model,
+      processor,
+      args.cache_size,
+      args.scalar_rollout_lanes,
+      lane_processors=lane_processors,
+  )
   rollout_config = _make_rollout_config(args)
   manager = (
       None
@@ -1049,32 +1586,60 @@ def main() -> None:
   ]
   try:
     for step in steps:
-      step_success = f'{args.gcs_output.rstrip("/")}/step_{step:04d}/_SUCCESS'
-      if _gcs_exists(step_success):
-        step_prefix = f'{args.gcs_output.rstrip("/")}/step_{step:04d}'
-        merged = json.loads(_download_text(f'{step_prefix}/merged_results.json'))
-        if _has_current_metric_semantics(merged, args.task):
-          logger.info('[step %d] merged output already complete', step)
-          continue
-        logger.info(
-            '[step %d] completed output uses old metric semantics; rescoring',
-            step,
+      if args.base_model_only:
+        checkpoint_fingerprint = run_manifest['model_identity'][
+            'model_fingerprint'
+        ]
+        checkpoint_counters = None
+      else:
+        assert manager is not None
+        _validate_full_checkpoint(manager, step)
+        total_updates, rollout_step = _restore_checkpoint_counters(
+            manager, step
         )
+        checkpoint_counters = {
+            'total_updates': total_updates,
+            'rollout_step': rollout_step,
+        }
+        checkpoint_fingerprint = _checkpoint_metadata_fingerprint(
+            manager, step
+        )
+      step_manifest = _build_step_manifest(
+          run_manifest=run_manifest,
+          checkpoint_step=step,
+          checkpoint_fingerprint=checkpoint_fingerprint,
+          checkpoint_counters=checkpoint_counters,
+      )
+      step_prefix = f'{args.gcs_output.rstrip("/")}/step_{step:04d}'
+      _ensure_remote_manifest(
+          manifest=step_manifest,
+          uri=f'{step_prefix}/eval_manifest.json',
+          local_path=local_root / f'step_{step:04d}' / 'eval_manifest.json',
+      )
+      if _success_matches(
+          f'{step_prefix}/_SUCCESS',
+          step_manifest['evaluation_fingerprint'],
+      ):
+        merged = json.loads(_download_text(f'{step_prefix}/merged_results.json'))
+        if (
+            merged.get('evaluation_fingerprint')
+            != step_manifest['evaluation_fingerprint']
+        ):
+          raise RuntimeError(
+              f'merged output for step {step} has the wrong fingerprint.'
+          )
+        logger.info('[step %d] merged output already complete', step)
+        continue
       if args.base_model_only:
         logger.info('[step 0] evaluating untouched base-model safetensors')
         restored_state = base_model_state
       else:
-        logger.info(
-            '[step %d] restoring %s actor params', step, args.rollout_engine
-        )
+        logger.info('[step %d] restoring vanilla actor params', step)
         assert manager is not None
         restored_state = _restore_model_state(
             manager, step, nnx.state(model, nnx.Param)
         )
-      if args.rollout_engine == 'vllm':
-        rollouts[0].update_params(restored_state)
-      else:
-        _sync_scalar_rollout_lanes(rollouts, lane_devices, restored_state)
+      _sync_scalar_rollout_lanes(rollouts, lane_devices, restored_state)
       for shard_id in owned_shards:
         _evaluate_shard(
             args=args,
@@ -1085,9 +1650,10 @@ def main() -> None:
             checkpoint_step=step,
             shard_id=shard_id,
             local_root=local_root,
+            step_manifest=step_manifest,
         )
       if args.merge_on_worker_zero and args.worker_index == 0:
-        _wait_and_merge(args, step, local_root)
+        _wait_and_merge(args, step, local_root, step_manifest)
   finally:
     if manager is not None:
       manager.close()

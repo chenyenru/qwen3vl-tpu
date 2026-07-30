@@ -28,7 +28,6 @@ if [[ "$EVAL_TASK" == 'docvqa' ]]; then
   PROMPT_LENGTH="${PROMPT_LENGTH:-2048}"
   CACHE_SIZE="${CACHE_SIZE:-2304}"
   MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-128}"
-  VLLM_MAX_NUM_BATCHED_TOKENS="${VLLM_MAX_NUM_BATCHED_TOKENS:-16384}"
 else
   DATASET_ID="${DATASET_ID:-HuggingFaceM4/ChartQA}"
   DATASET_CONFIG="${DATASET_CONFIG:-}"
@@ -45,17 +44,16 @@ SHARD_STOP="${SHARD_STOP:-$TOTAL_SHARDS}"
 NUM_CANDIDATES="${NUM_CANDIDATES:-64}"
 CANDIDATE_BATCH_SIZE="${CANDIDATE_BATCH_SIZE:-1}"
 SCALAR_ROLLOUT_LANES="${SCALAR_ROLLOUT_LANES:-4}"
+CANDIDATE_SEED_STEP="${CANDIDATE_SEED_STEP:-0}"
 ROLLOUT_ENGINE="${ROLLOUT_ENGINE:-vanilla}"
-VLLM_HBM_UTILIZATION="${VLLM_HBM_UTILIZATION:-0.5}"
-VLLM_MAX_NUM_SEQS="${VLLM_MAX_NUM_SEQS:-16}"
-VLLM_MAX_NUM_BATCHED_TOKENS="${VLLM_MAX_NUM_BATCHED_TOKENS:-16384}"
 RUN_NAME="${RUN_NAME:-qwen3vl8b_grpo_${EVAL_TASK}_pass64_$(date -u +%Y%m%dT%H%M%SZ)}"
 GCS_OUTPUT="${GCS_OUTPUT:-gs://rebecca_central1/lmms_eval/$RUN_NAME}"
 LOCAL_OUTPUT="${LOCAL_OUTPUT:-/home/rebecca/lmms_eval/$RUN_NAME}"
 CHIPS_PER_PROCESS_BOUNDS="${CHIPS_PER_PROCESS_BOUNDS:-2,2,1}"
 MERGE_ON_WORKER_ZERO="${MERGE_ON_WORKER_ZERO:-1}"
-EVAL_MONITOR_ENABLED="${EVAL_MONITOR_ENABLED:-1}"
+EVAL_MONITOR_ENABLED="${EVAL_MONITOR_ENABLED:-0}"
 EVAL_MONITOR_INTERVAL="${EVAL_MONITOR_INTERVAL:-12}"
+EVAL_COORDINATION_INTERVAL="${EVAL_COORDINATION_INTERVAL:-10}"
 EVAL_HBM_KILL_PCT="${EVAL_HBM_KILL_PCT:-96}"
 EVAL_RAM_KILL_PCT="${EVAL_RAM_KILL_PCT:-93}"
 EVAL_CPU_KILL_PCT="${EVAL_CPU_KILL_PCT:-95}"
@@ -69,6 +67,27 @@ HF_HUB_CACHE="${HF_HUB_CACHE:-$HF_HOME/hub}"
 HF_DATASETS_CACHE="${HF_DATASETS_CACHE:-$REMOTE_HOME/hf_datasets_cache}"
 TPU_SSH_TARGET="${TPU_SSH_USER:-rebecca}@${TPU_NAME}"
 EVAL_ATTEMPT_ID="${EVAL_ATTEMPT_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
+EVAL_JAX_CACHE_URI="${EVAL_JAX_CACHE_URI:-${GCS_OUTPUT%%/lmms_eval/*}/jax_caches/qwen3vl_${EVAL_TASK}_eval}"
+TPU_REGION="${TPU_REGION:-${ZONE%-*}}"
+SOURCE_REVISION="${SOURCE_REVISION:-$(git -C "$REPO_DIR" rev-parse HEAD)}"
+
+if [[ "$ROLLOUT_ENGINE" != 'vanilla' ]]; then
+  echo '[vanilla-eval] vLLM is unsupported; set ROLLOUT_ENGINE=vanilla' >&2
+  exit 2
+fi
+if [[ ! "$CANDIDATE_SEED_STEP" =~ ^[0-9]+$ ]]; then
+  echo '[vanilla-eval] CANDIDATE_SEED_STEP must be a non-negative integer' >&2
+  exit 2
+fi
+if [[ "$EVAL_JAX_CACHE_URI" != gs://* ]]; then
+  echo '[vanilla-eval] EVAL_JAX_CACHE_URI must be a gs:// URI' >&2
+  exit 2
+fi
+if [[ "$EVAL_LAUNCH_VALIDATE_ONLY" != '1' ]] && \
+   [[ -n "$(git -C "$REPO_DIR" status --porcelain --untracked-files=normal)" ]]; then
+  echo '[vanilla-eval] tracked source is dirty; commit it before evaluation' >&2
+  exit 2
+fi
 
 mkdir -p "$LOCAL_OUTPUT"
 LAUNCHER_LOG="$LOCAL_OUTPUT/launcher.log"
@@ -84,15 +103,13 @@ trap 'rm -f "$LOCAL_TARBALL" "$LOCAL_REMOTE_SCRIPT"' EXIT
 echo "[vanilla-eval] task=$EVAL_TASK dataset=$DATASET_ID/$DATASET_CONFIG:$DATASET_SPLIT TPU=$TPU_NAME workers=$NUM_WORKERS target=$EVAL_WORKER_TARGET logical_workers=$EVAL_WORKER_COUNT index_offset=$EVAL_WORKER_INDEX_OFFSET steps=$CHECKPOINT_STEPS base_model=$EVALUATE_BASE_MODEL"
 echo "[vanilla-eval] checkpoints=$CHECKPOINT_DIR"
 echo "[vanilla-eval] engine=$ROLLOUT_ENGINE shards=$SHARD_STOP/$TOTAL_SHARDS candidates=$NUM_CANDIDATES candidate_batch_size=$CANDIDATE_BATCH_SIZE scalar_rollout_lanes=$SCALAR_ROLLOUT_LANES image_long_edge=$IMAGE_LONG_EDGE prompt=$PROMPT_LENGTH response=$MAX_NEW_TOKENS cache=$CACHE_SIZE"
+echo "[vanilla-eval] candidate_seed_step=$CANDIDATE_SEED_STEP source=$SOURCE_REVISION jax_cache=$EVAL_JAX_CACHE_URI"
 echo "[vanilla-eval] GCS=$GCS_OUTPUT"
 echo "[vanilla-eval] monitor=$EVAL_MONITOR_ENABLED interval=${EVAL_MONITOR_INTERVAL}s HBM_KILL=${EVAL_HBM_KILL_PCT}% RAM_KILL=${EVAL_RAM_KILL_PCT}% CPU_KILL=${EVAL_CPU_KILL_PCT}% stall=${EVAL_STALL_SECS}s"
 echo "[vanilla-eval] guard_attempt=$EVAL_ATTEMPT_ID guard_dir=$EVAL_GUARD_DIR"
 
-# Every retry gets a distinct guard directory. Reusing a STOP path can make a
-# fresh attempt observe a stale gcsfuse stat-cache entry even after worker 0
-# removes the old file. A breach during this invocation still causes all
-# per-worker watchdogs to stop their local evaluator within one interval.
-mkdir -p "$EVAL_GUARD_DIR"
+# The guard directory is created on TPU workers. The launch host may have a
+# different-region bucket mounted at the same local path.
 
 # Package only the source needed by the evaluator. This prevents stale worker
 # homes from silently running a different sampler implementation.
@@ -125,6 +142,7 @@ if ! flock -n 9; then
   echo "[vanilla-eval] duplicate invocation on \$HN; existing evaluator wins"
   exit 0
 fi
+mkdir -p '${EVAL_GUARD_DIR}'
 # libtpu can leave this sentinel behind after a clean evaluator exit. Remove
 # only a stale, unowned sentinel; never disturb a live TPU process.
 if [[ -e /tmp/libtpu_lockfile ]] && ! sudo fuser /tmp/libtpu_lockfile >/dev/null 2>&1; then
@@ -143,8 +161,7 @@ export HF_HOME='${HF_HOME}'
 export HF_HUB_CACHE='${HF_HUB_CACHE}'
 export HF_DATASETS_CACHE='${HF_DATASETS_CACHE}'
 export HF_HUB_DISABLE_TELEMETRY=1
-export JAX_COMPILATION_CACHE_DIR='gs://rebecca_central1/jax_caches/qwen3vl_${EVAL_TASK}_eval'
-export TUNIX_VLLM_USE_LOCAL_TPU_DEVICE_IDS=1
+export JAX_COMPILATION_CACHE_DIR='${EVAL_JAX_CACHE_URI}'
 MERGE_ARG=''
 if [[ '${MERGE_ON_WORKER_ZERO}' == '1' && "\$LOGICAL_WID" == '0' ]]; then
   MERGE_ARG='--merge-on-worker-zero'
@@ -161,6 +178,7 @@ set +e
   --task '${EVAL_TASK}' \
   --checkpoint-dir '${CHECKPOINT_DIR}' \
   --checkpoint-steps '${CHECKPOINT_STEPS}' \
+  --candidate-seed-step '${CANDIDATE_SEED_STEP}' \
   \$BASE_MODEL_ARG \
   --model-dir '${MODEL_PATH}' \
   --model-size 8b \
@@ -178,9 +196,10 @@ set +e
   --candidate-batch-size '${CANDIDATE_BATCH_SIZE}' \
   --scalar-rollout-lanes '${SCALAR_ROLLOUT_LANES}' \
   --rollout-engine '${ROLLOUT_ENGINE}' \
-  --vllm-hbm-utilization '${VLLM_HBM_UTILIZATION}' \
-  --vllm-max-num-seqs '${VLLM_MAX_NUM_SEQS}' \
-  --vllm-max-num-batched-tokens '${VLLM_MAX_NUM_BATCHED_TOKENS}' \
+  --source-revision '${SOURCE_REVISION}' \
+  --tpu-region '${TPU_REGION}' \
+  --input-bucket-uri '${GCS_BUCKET}' \
+  --jax-cache-uri '${EVAL_JAX_CACHE_URI}' \
   --max-new-tokens '${MAX_NEW_TOKENS}' \
   --prompt-length '${PROMPT_LENGTH}' \
   --cache-size '${CACHE_SIZE}' \
@@ -189,6 +208,23 @@ set +e
   \$MERGE_ARG \
   >"\$LOG" 2>&1 &
 EVAL_PID=\$!
+
+# Failure propagation is mandatory even when resource watchdogs are disabled.
+coordination_loop() {
+  local heartbeat='${EVAL_GUARD_DIR}/HEARTBEAT-'\$WID
+  while kill -0 "\$EVAL_PID" >/dev/null 2>&1; do
+    printf 'worker=%s time=%s\n' "\$WID" "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+      >"\$heartbeat"
+    if [[ -f '${SHARED_STOP_MARKER}' ]] || \
+       compgen -G '${EVAL_GUARD_DIR}/FAILURE-*' >/dev/null; then
+      kill -TERM "\$EVAL_PID" >/dev/null 2>&1 || true
+      return
+    fi
+    sleep '${EVAL_COORDINATION_INTERVAL}'
+  done
+}
+coordination_loop &
+COORD_PID=\$!
 
 if [[ '${EVAL_MONITOR_ENABLED}' == '1' ]]; then
   env \
@@ -211,11 +247,18 @@ fi
 
 wait "\$EVAL_PID"
 EVAL_STATUS=\$?
-if [[ "\$EVAL_STATUS" -ne 0 && ! -f '${SHARED_STOP_MARKER}' ]]; then
-  mkdir -p '${EVAL_GUARD_DIR}'
+wait "\$COORD_PID" >/dev/null 2>&1 || true
+if [[ "\$EVAL_STATUS" -ne 0 ]]; then
   printf 'worker=%s time=%s reason=evaluator exited status=%s\n' \
     "\$WID" "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\$EVAL_STATUS" \
+    >'${EVAL_GUARD_DIR}/FAILURE-'"\$WID"
+  printf 'worker=%s time=%s reason=peer failure\n' \
+    "\$WID" "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     >'${SHARED_STOP_MARKER}'
+else
+  printf 'worker=%s time=%s status=complete\n' \
+    "\$WID" "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    >'${EVAL_GUARD_DIR}/DONE-'"\$WID"
 fi
 if [[ -n "\$WD_PID" ]]; then
   wait "\$WD_PID"
@@ -265,6 +308,13 @@ gcloud alpha compute tpus tpu-vm scp "$LOCAL_TARBALL" \
 gcloud alpha compute tpus tpu-vm scp "$LOCAL_REMOTE_SCRIPT" \
   "$TPU_SSH_TARGET:$REMOTE_SCRIPT" --worker="$EVAL_WORKER_TARGET" --zone="$ZONE"
 
+tarball_sha256="$(sha256sum "$LOCAL_TARBALL" | awk '{print $1}')"
+launcher_sha256="$(sha256sum "$LOCAL_REMOTE_SCRIPT" | awk '{print $1}')"
+echo "[vanilla-eval] verifying source closure on every worker"
+gcloud alpha compute tpus tpu-vm ssh "$TPU_SSH_TARGET" --zone="$ZONE" \
+  --worker="$EVAL_WORKER_TARGET" --batch-size="$NUM_WORKERS" \
+  --command="printf '%s  %s\n%s  %s\n' '$tarball_sha256' '$REMOTE_TARBALL' '$launcher_sha256' '$REMOTE_SCRIPT' | sha256sum --check --strict"
+
 set +e
 gcloud alpha compute tpus tpu-vm ssh "$TPU_SSH_TARGET" --zone="$ZONE" \
   --worker="$EVAL_WORKER_TARGET" --batch-size="$NUM_WORKERS" \
@@ -275,9 +325,6 @@ set -e
 if [[ "$status" -ne 0 ]]; then
   # The shared marker normally coordinates this already. This final scoped
   # teardown catches SSH failures that prevent one worker from seeing it.
-  mkdir -p "$EVAL_GUARD_DIR"
-  printf 'worker=launcher time=%s reason=all-worker launcher status=%s\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$status" >"$SHARED_STOP_MARKER"
   gcloud alpha compute tpus tpu-vm ssh "$TPU_SSH_TARGET" --zone="$ZONE" \
     --worker="$EVAL_WORKER_TARGET" --batch-size="$NUM_WORKERS" \
     --command="pkill -TERM -f '[e]val_chartqa_vanilla_passk.py' >/dev/null 2>&1 || true" \

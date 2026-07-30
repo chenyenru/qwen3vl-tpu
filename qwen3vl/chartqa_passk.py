@@ -10,15 +10,20 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 from typing import Iterable, Sequence
 
+from math_verify import parse
 import numpy as np
 
 from qwen3vl.reward_fn import chartqa as chartqa_reward
 
 
 PASS_K_VALUES = (1, 3, 5, 10, 16, 32, 64)
-METRIC_SEMANTICS = 'codex_unbiased_v1'
+RELAXED_SCORER = 'chartqa_relaxed_lmms_v1'
+TRAIN_STRICT_SCORER = 'chartqa_strict_reward_v1'
+METRIC_SEMANTICS = 'chartqa_codex_unbiased_lmms_relaxed_v2'
+_RATIO_RE = re.compile(r'^\s*([^:]+?)\s*:\s*([^:]+?)\s*$')
 
 
 def shard_doc_ids(num_docs: int, total_shards: int, shard_id: int) -> list[int]:
@@ -90,22 +95,120 @@ def right_pad_completion_tokens(
 def score_completions(
     completions: Sequence[str], labels: Sequence[str]
 ) -> tuple[list[bool], list[bool]]:
-  """Returns canonical ChartQA (5%) and training-strict (1%) correctness."""
+  """Returns bundled lmms-eval relaxed and training-strict correctness."""
   repeated_labels = [list(labels)] * len(completions)
-  prompts = [''] * len(completions)
-  standard = chartqa_reward.check_answer(
-      prompts=prompts,
-      completions=list(completions),
-      label=repeated_labels,
-      rel_tol=0.05,
-  )
   strict = chartqa_reward.check_answer(
-      prompts=prompts,
+      prompts=[''] * len(completions),
       completions=list(completions),
       label=repeated_labels,
       rel_tol=0.01,
   )
-  return [bool(x) for x in standard], [bool(x) for x in strict]
+  relaxed = [
+      lmms_relaxed_correctness(
+          # The evaluator's response contract uses these exact answer tags.
+          chartqa_reward._extract_answer(completion),  # pylint: disable=protected-access
+          labels,
+      )
+      for completion in completions
+  ]
+  return relaxed, [bool(x) for x in strict]
+
+
+def _lmms_number(value: str) -> float | None:
+  """Ports the numeric parser pinned in bundled lmms-eval ChartQA."""
+
+  def parse_scalar(candidate: str) -> float | None:
+    try:
+      parsed = parse(candidate)
+    except Exception:  # math_verify intentionally accepts broad input.
+      return None
+    if not parsed:
+      return None
+    try:
+      return float(parsed[0])
+    except (TypeError, ValueError):
+      return None
+
+  raw = str(value).strip()
+  candidates = [raw] if raw else []
+  if raw.endswith(r'\%'):
+    candidates.append(raw[:-2].strip())
+  if raw.endswith('%'):
+    candidates.append(raw[:-1].strip())
+  for candidate in candidates:
+    parsed = parse_scalar(candidate)
+    if parsed is not None:
+      return parsed
+
+  ratio = _RATIO_RE.fullmatch(raw)
+  if ratio:
+    left = _lmms_number(ratio.group(1))
+    right = _lmms_number(ratio.group(2))
+    if left is not None and right not in (None, 0.0):
+      return left / right
+  return None
+
+
+def lmms_relaxed_correctness(
+    prediction: str | Sequence[str],
+    target: str | Sequence[str],
+    max_relative_change: float = 0.05,
+) -> bool:
+  """Matches the ChartQA scorer pinned in ``vendor/tpu-vero-eval``."""
+
+  def values(value) -> list[str]:
+    if value is None:
+      return []
+    if isinstance(value, (list, tuple, set)):
+      return [str(item).strip() for item in value if item is not None]
+    return [str(value).strip()]
+
+  def within(value: float, reference: float) -> bool:
+    if reference == 0.0:
+      return abs(value) <= max_relative_change
+    return abs(value - reference) / abs(reference) <= max_relative_change
+
+  for prediction_text in filter(None, values(prediction)):
+    if prediction_text.endswith('.'):
+      prediction_text = prediction_text[:-1]
+    prediction_text = prediction_text.strip()
+    prediction_is_percent = prediction_text.endswith('%')
+    prediction_number = _lmms_number(prediction_text)
+    for target_text in filter(None, values(target)):
+      target_is_percent = target_text.endswith('%')
+      target_number = _lmms_number(target_text)
+      if prediction_number is not None and target_number is not None:
+        if within(prediction_number, target_number):
+          return True
+        if prediction_is_percent and not target_is_percent:
+          if within(prediction_number * 100.0, target_number):
+            return True
+          if within(prediction_number / 100.0, target_number):
+            return True
+        if target_is_percent and not prediction_is_percent:
+          if within(prediction_number, target_number * 100.0):
+            return True
+          if within(prediction_number, target_number / 100.0):
+            return True
+        if (
+            not prediction_is_percent
+            and not target_is_percent
+            and target_number != 0.0
+            and 0 < prediction_number < 1
+            and within(prediction_number * 100.0, target_number)
+        ):
+          return True
+        if (
+            not prediction_is_percent
+            and not target_is_percent
+            and prediction_number != 0.0
+            and 0 < target_number < 1
+            and within(prediction_number, target_number * 100.0)
+        ):
+          return True
+      if prediction_text.lower() == target_text.lower():
+        return True
+  return False
 
 
 def calculate_pass_at_k(correct: Sequence[bool], k: int) -> float:
@@ -152,17 +255,23 @@ def document_metrics(
 
 
 def rescore_document(document: dict) -> dict:
-  """Recomputes a stored document's metrics from its candidate outcomes."""
+  """Recomputes outcomes and metrics from candidate text and references."""
   candidates = document.get('candidates', ())
   if not candidates:
     raise ValueError('stored document has no candidates to rescore.')
-  standard_correct = [
-      bool(candidate['standard_correct']) for candidate in candidates
-  ]
-  strict_correct = [
-      bool(candidate['train_strict_correct']) for candidate in candidates
-  ]
+  labels = document.get('labels') or document.get('answers') or ()
+  standard_correct, strict_correct = score_completions(
+      [candidate['text'] for candidate in candidates], labels
+  )
   rescored = dict(document)
+  rescored['candidates'] = []
+  for candidate, standard, strict in zip(
+      candidates, standard_correct, strict_correct
+  ):
+    candidate = dict(candidate)
+    candidate['standard_correct'] = standard
+    candidate['train_strict_correct'] = strict
+    rescored['candidates'].append(candidate)
   rescored['metrics'] = document_metrics(standard_correct, strict_correct)
   return rescored
 
