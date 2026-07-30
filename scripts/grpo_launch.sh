@@ -128,7 +128,11 @@ echo "[grpo] jax_cache_enabled=$JAX_ENABLE_COMPILATION_CACHE  jax_cache=$JAX_COM
 # local HBM/RAM. Worker 0 additionally coordinates the pod-wide silence guard
 # and pre-kill all-worker py-spy capture. Any guard breach tears down the
 # trainer on every worker.
-if [ "${QWEN3VL_START_GRPOMON:-1}" = "1" ]; then
+# Watchdogs are opt-in. Production runs execute on capacity owned by
+# persistent Jobman hold tasks, and a watchdog failure must not tear down a
+# healthy trainer. Set QWEN3VL_START_GRPOMON=1 explicitly for a supervised
+# debugging run that needs the guard stack.
+if [ "${QWEN3VL_START_GRPOMON:-0}" = "1" ]; then
   MONITOR_DIR="$LOCAL_LOG_DIR/grpomon"
   REMOTE_MONITOR_DIR="/tmp/qwen3vl_grpomon_${DATE_TIME_STR}_${RUN_SAFE}"
   mkdir -p "$MONITOR_DIR" "$HOME/.grpomon"
