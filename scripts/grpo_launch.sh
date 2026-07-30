@@ -23,7 +23,7 @@
 #   QWEN3VL_FORCED_VISION_HW=<positional entries>  (vanilla; set all three)
 #   QWEN3VL_TEMPERATURE=1.0           QWEN3VL_TOP_P=0.95          QWEN3VL_TOP_K=-1
 #   QWEN3VL_MESH_SHAPE=<NUM_WORKERS,CHIPS_PER_HOST>
-#   JAX_ENABLE_COMPILATION_CACHE=true  (set false for non-zero-base local meshes)
+#   JAX_ENABLE_COMPILATION_CACHE=false (required for multi-host vanilla)
 #   RUN_NAME=qwen3vl_<size>_chartqa_grpo
 #   QWEN3VL_RESUME_FROM=<ckpt mgr dir>  QWEN3VL_RESUME_FROM_STEP=<int>
 #   QWEN3VL_WANDB_REWIND=1  (explicitly truncate same-run history to resume step)
@@ -77,7 +77,7 @@ QWEN3VL_DISABLE_CHECKPOINTS="${QWEN3VL_DISABLE_CHECKPOINTS:-0}"
 QWEN3VL_SSH_BATCH_SIZE="${QWEN3VL_SSH_BATCH_SIZE:-$NUM_WORKERS}"
 RUN_NAME="${RUN_NAME:-qwen3vl_${QWEN3VL_MODEL_SIZE}_chartqa_grpo}"
 QWEN3VL_RUN_ID="${QWEN3VL_RUN_ID:-$RUN_NAME}"
-JAX_ENABLE_COMPILATION_CACHE="${JAX_ENABLE_COMPILATION_CACHE:-true}"
+JAX_ENABLE_COMPILATION_CACHE="${JAX_ENABLE_COMPILATION_CACHE:-false}"
 
 # ChartQA normalizes every sample to one fixed square image. Resolve fixed
 # vision caps for vanilla rollout unless the caller supplied explicit values.

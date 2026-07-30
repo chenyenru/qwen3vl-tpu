@@ -12,6 +12,7 @@ from concurrent import futures
 import dataclasses
 import glob
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -44,7 +45,8 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 EVAL_MANIFEST_SCHEMA_VERSION = 1
-CHECKPOINT_VALIDATION_SCHEMA_VERSION = 1
+CHECKPOINT_VALIDATION_SCHEMA_VERSION = 2
+CHECKPOINT_VALIDATION_METHOD = 'dense-zarr-and-optimizer-counters-v2'
 _FULL_STATE_ITEMS = frozenset({
     'model', 'optimizer', 'total_updates', 'rollout_step'
 })
@@ -150,7 +152,7 @@ def _build_step_manifest(
     run_manifest: Mapping[str, Any],
     checkpoint_step: int,
     checkpoint_fingerprint: str,
-    checkpoint_counters: Mapping[str, int] | None,
+    checkpoint_counters: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
   return _with_fingerprint({
       'manifest_schema_version': EVAL_MANIFEST_SCHEMA_VERSION,
@@ -263,12 +265,15 @@ def _ensure_remote_manifest(
     *, manifest: Mapping[str, Any], uri: str, local_path: Path
 ) -> None:
   """Creates one immutable manifest or validates the concurrent writer."""
+  # Always materialize the exact manifest requested by this process. The
+  # final TPU-side validator compares these files to GCS, including when a
+  # concurrent worker created the immutable remote object first.
+  _json_dump(local_path, manifest)
   if _gcs_exists(uri):
     _require_same_manifest(
         json.loads(_download_text(uri)), manifest, location=uri
     )
     return
-  _json_dump(local_path, manifest)
   try:
     _upload_file(local_path, uri, create_only=True)
   except RuntimeError:
@@ -561,7 +566,11 @@ def _checkpoint_content_fingerprint(
   if not keys:
     raise RuntimeError(f'checkpoint {step_root} contains no payload keys.')
   required_prefixes = (
-      b'model.', b'optimizer.', b'total_updates', b'rollout_step'
+      b'model.',
+      b'optimizer.',
+      b'optimizer.step.value/',
+      b'total_updates/',
+      b'rollout_step/',
   )
   missing = [
       prefix.decode('ascii')
@@ -571,6 +580,104 @@ def _checkpoint_content_fingerprint(
   if missing:
     raise RuntimeError(
         f'checkpoint {step_root} payload is missing key prefixes: {missing}.'
+    )
+  key_set = set(keys)
+  try:
+    item_metadata = json.loads(
+        (step_root / 'default' / '_METADATA').read_text()
+    )
+  except (OSError, TypeError, ValueError) as error:
+    raise RuntimeError(
+        f'checkpoint {step_root} has invalid Orbax item metadata.'
+    ) from error
+  tree_metadata = item_metadata.get('tree_metadata')
+  if not isinstance(tree_metadata, Mapping) or not tree_metadata:
+    raise RuntimeError(
+        f'checkpoint {step_root} has no Orbax tree metadata.'
+    )
+  declared_arrays: set[bytes] = set()
+  for row in tree_metadata.values():
+    keys_metadata = (
+        row.get('key_metadata') if isinstance(row, Mapping) else None
+    )
+    if not isinstance(keys_metadata, list) or not keys_metadata:
+      raise RuntimeError(
+          f'checkpoint {step_root} contains invalid Orbax leaf metadata.'
+      )
+    try:
+      name = '.'.join(str(item['key']) for item in keys_metadata)
+    except (KeyError, TypeError) as error:
+      raise RuntimeError(
+          f'checkpoint {step_root} contains invalid Orbax leaf keys.'
+      ) from error
+    declared_arrays.add(name.encode('utf-8') + b'/.zarray')
+  zarray_keys = {key for key in keys if key.endswith(b'/.zarray')}
+  if not zarray_keys:
+    raise RuntimeError(f'checkpoint {step_root} contains no Zarr arrays.')
+  missing_arrays = sorted(declared_arrays - zarray_keys)
+  extra_arrays = sorted(zarray_keys - declared_arrays)
+  if missing_arrays or extra_arrays:
+    raise RuntimeError(
+        f'checkpoint {step_root} Zarr arrays do not match Orbax metadata: '
+        f'missing={[item.decode(errors="replace") for item in missing_arrays[:20]]} '
+        f'extra={[item.decode(errors="replace") for item in extra_arrays[:20]]}.'
+    )
+  optimizer_arrays = 0
+  missing_chunks: list[str] = []
+  for metadata_key in sorted(zarray_keys):
+    try:
+      metadata = json.loads(kvstore.read(metadata_key).result().value)
+      shape = metadata['shape']
+      chunks = metadata['chunks']
+      separator = metadata.get('dimension_separator', '.')
+    except Exception as error:
+      raise RuntimeError(
+          f'checkpoint {step_root} has invalid Zarr metadata '
+          f'{metadata_key!r}.'
+      ) from error
+    if (
+        not isinstance(shape, list)
+        or not isinstance(chunks, list)
+        or len(shape) != len(chunks)
+        or any(type(size) is not int or size < 0 for size in shape)
+        or any(type(size) is not int or size < 1 for size in chunks)
+        or separator not in ('.', '/')
+        or metadata.get('fill_value') is not None
+    ):
+      raise RuntimeError(
+          f'checkpoint {step_root} has unsupported Zarr layout '
+          f'{metadata_key!r}.'
+      )
+    prefix = metadata_key[:-len(b'.zarray')]
+    if prefix.startswith(b'optimizer.'):
+      optimizer_arrays += 1
+    coordinates = (
+        [()]
+        if not shape
+        else itertools.product(
+            *(range((size + chunk - 1) // chunk)
+              for size, chunk in zip(shape, chunks))
+        )
+    )
+    for coordinate in coordinates:
+      chunk_name = (
+          '0' if not coordinate else separator.join(map(str, coordinate))
+      )
+      chunk_key = prefix + chunk_name.encode('ascii')
+      if chunk_key not in key_set:
+        missing_chunks.append(chunk_key.decode('utf-8', errors='replace'))
+        if len(missing_chunks) >= 20:
+          break
+    if len(missing_chunks) >= 20:
+      break
+  if not optimizer_arrays:
+    raise RuntimeError(
+        f'checkpoint {step_root} contains no optimizer Zarr arrays.'
+    )
+  if missing_chunks:
+    raise RuntimeError(
+        f'checkpoint {step_root} is missing declared Zarr chunks: '
+        f'{missing_chunks}.'
     )
 
   def hash_value(key: bytes) -> tuple[bytes, str, int]:
@@ -625,6 +732,7 @@ def _validated_checkpoint_marker(
 ) -> str:
   expected = {
       'schema_version': CHECKPOINT_VALIDATION_SCHEMA_VERSION,
+      'validation_method': CHECKPOINT_VALIDATION_METHOD,
       'checkpoint_uri': checkpoint_uri,
       'checkpoint_step': step,
       'storage_fingerprint': storage_fingerprint,
@@ -674,6 +782,8 @@ def _resolve_checkpoint_fingerprint(
   )
   cache_key = hashlib.sha256(
       _canonical_json({
+          'schema_version': CHECKPOINT_VALIDATION_SCHEMA_VERSION,
+          'validation_method': CHECKPOINT_VALIDATION_METHOD,
           'checkpoint_uri': checkpoint_uri,
           'storage_fingerprint': storage_fingerprint,
       }).encode('utf-8')
@@ -728,6 +838,7 @@ def _resolve_checkpoint_fingerprint(
     ).hexdigest()
     marker = {
         'schema_version': CHECKPOINT_VALIDATION_SCHEMA_VERSION,
+        'validation_method': CHECKPOINT_VALIDATION_METHOD,
         'checkpoint_uri': checkpoint_uri,
         'checkpoint_step': step,
         'storage_fingerprint': storage_fingerprint,
@@ -968,21 +1079,103 @@ def _validate_full_checkpoint(
 
 def _restore_checkpoint_counters(
     manager: ocp.CheckpointManager, step: int
-) -> tuple[int, int]:
-  target = {
-      'total_updates': np.asarray(0, dtype=np.int64),
-      'rollout_step': np.asarray(0, dtype=np.int64),
-  }
-  restore_args = ocp.checkpoint_utils.construct_restore_args(target=target)
-  restored = manager.restore(
-      step,
-      args=ocp.args.PyTreeRestore(
-          item=target, restore_args=restore_args, partial_restore=True
-      ),
+) -> dict[str, Any]:
+  """Reads and validates saved update counters, including Optax state."""
+  item_path = Path(str(manager.directory)) / str(step) / 'default'
+  metadata_path = item_path / '_METADATA'
+  try:
+    metadata = json.loads(metadata_path.read_text())
+  except (OSError, TypeError, ValueError) as error:
+    raise RuntimeError(
+        f'checkpoint {manager.directory}/{step} has invalid Orbax metadata.'
+    ) from error
+  tree_metadata = metadata.get('tree_metadata')
+  if not isinstance(tree_metadata, Mapping):
+    raise RuntimeError(
+        f'checkpoint {manager.directory}/{step} has no Orbax tree metadata.'
+    )
+  leaves: set[tuple[str, ...]] = set()
+  for row in tree_metadata.values():
+    keys = row.get('key_metadata') if isinstance(row, Mapping) else None
+    if not isinstance(keys, list) or not keys:
+      raise RuntimeError('Orbax tree metadata contains an invalid leaf.')
+    try:
+      leaves.add(tuple(str(key['key']) for key in keys))
+    except (KeyError, TypeError) as error:
+      raise RuntimeError('Orbax tree metadata contains an invalid key.') from error
+  optimizer_step_leaf = ('optimizer', 'step', 'value')
+  optimizer_count_leaves = sorted(
+      leaf
+      for leaf in leaves
+      if len(leaf) >= 4
+      and leaf[0] == 'optimizer'
+      and leaf[-2:] == ('count', 'value')
   )
-  total_updates = int(np.asarray(restored['total_updates']))
-  rollout_step = int(np.asarray(restored['rollout_step']))
-  return _validate_counter_values(step, total_updates, rollout_step)
+  required = {
+      ('total_updates',),
+      ('rollout_step',),
+      optimizer_step_leaf,
+  }
+  missing = sorted(required - leaves)
+  if missing:
+    raise RuntimeError(
+        f'checkpoint {manager.directory}/{step} is missing counter leaves: '
+        f'{missing}.'
+    )
+  if not optimizer_count_leaves:
+    raise RuntimeError(
+        f'checkpoint {manager.directory}/{step} has no optimizer count leaves.'
+    )
+  use_zarr3 = bool(metadata.get('use_zarr3', False))
+  total_updates = _read_checkpoint_scalar(
+      item_path, ('total_updates',), use_zarr3=use_zarr3
+  )
+  rollout_step = _read_checkpoint_scalar(
+      item_path, ('rollout_step',), use_zarr3=use_zarr3
+  )
+  optimizer_step = _read_checkpoint_scalar(
+      item_path, optimizer_step_leaf, use_zarr3=use_zarr3
+  )
+  optimizer_counts = {
+      '.'.join(leaf): _read_checkpoint_scalar(
+          item_path, leaf, use_zarr3=use_zarr3
+      )
+      for leaf in optimizer_count_leaves
+  }
+  return _validate_counter_values(
+      step,
+      total_updates,
+      rollout_step,
+      optimizer_step,
+      optimizer_counts,
+  )
+
+
+def _read_checkpoint_scalar(
+    item_path: Path, leaf: tuple[str, ...], *, use_zarr3: bool
+) -> int:
+  """Reads one integer scalar from a finalized Orbax OCDBT item."""
+  name = '.'.join(leaf)
+  spec = {
+      'driver': 'zarr3' if use_zarr3 else 'zarr',
+      'kvstore': {
+          'driver': 'ocdbt',
+          'base': {'driver': 'file', 'path': str(item_path) + os.sep},
+          'path': name,
+      },
+  }
+  try:
+    value = np.asarray(ts.open(spec, open=True).result().read().result())
+  except Exception as error:
+    raise RuntimeError(
+        f'checkpoint scalar {name!r} is unreadable in {item_path}.'
+    ) from error
+  if value.shape != () or value.dtype.kind not in 'iu':
+    raise RuntimeError(
+        f'checkpoint scalar {name!r} must be an integer scalar; '
+        f'got shape={value.shape}, dtype={value.dtype}.'
+    )
+  return int(value)
 
 
 def _restore_model_state(
@@ -992,11 +1185,10 @@ def _restore_model_state(
 ):
   """Restores an actor only after validating full checkpoint state/counters."""
   _validate_full_checkpoint(manager, step)
-  target = {
-      'model': abstract_model_state,
-      'total_updates': np.asarray(0, dtype=np.int64),
-      'rollout_step': np.asarray(0, dtype=np.int64),
-  }
+  # Counter and optimizer integrity is checked separately with direct OCDBT
+  # reads before this potentially large restore.
+  _restore_checkpoint_counters(manager, step)
+  target = {'model': abstract_model_state}
   restore_args = ocp.checkpoint_utils.construct_restore_args(target=target)
   restored = manager.restore(
       step,
@@ -1006,20 +1198,17 @@ def _restore_model_state(
           partial_restore=True,
       ),
   )
-  total_updates = int(np.asarray(restored['total_updates']))
-  rollout_step = int(np.asarray(restored['rollout_step']))
-  _validate_counter_values(step, total_updates, rollout_step)
-  logger.info(
-      '[step %d] full checkpoint validated rollout_step=%d',
-      step,
-      rollout_step,
-  )
+  logger.info('[step %d] full checkpoint and optimizer counters validated', step)
   return restored['model']
 
 
 def _validate_counter_values(
-    step: int, total_updates: int, rollout_step: int
-) -> tuple[int, int]:
+    step: int,
+    total_updates: int,
+    rollout_step: int,
+    optimizer_step: int,
+    optimizer_counts: Mapping[str, int],
+) -> dict[str, Any]:
   if total_updates != step:
     raise RuntimeError(
         f'checkpoint directory step {step} contains '
@@ -1029,7 +1218,27 @@ def _validate_counter_values(
     raise RuntimeError(
         f'checkpoint step {step} has invalid rollout_step={rollout_step}.'
     )
-  return total_updates, rollout_step
+  if optimizer_step != total_updates:
+    raise RuntimeError(
+        f'checkpoint step {step} has optimizer_step={optimizer_step}, '
+        f'but total_updates={total_updates}.'
+    )
+  mismatched_counts = {
+      name: value
+      for name, value in optimizer_counts.items()
+      if value != total_updates
+  }
+  if not optimizer_counts or mismatched_counts:
+    raise RuntimeError(
+        f'checkpoint step {step} has invalid optimizer counts: '
+        f'{mismatched_counts or optimizer_counts}.'
+    )
+  return {
+      'total_updates': total_updates,
+      'rollout_step': rollout_step,
+      'optimizer_step': optimizer_step,
+      'optimizer_counts': dict(sorted(optimizer_counts.items())),
+  }
 
 
 def _block_until_ready(tree) -> None:
@@ -1908,11 +2117,31 @@ def _wait_and_merge(
   evaluation_fingerprint = step_manifest['evaluation_fingerprint']
   deadline = time.monotonic() + args.merge_timeout_sec
   step_prefix = f'{args.gcs_output.rstrip("/")}/step_{checkpoint_step:04d}'
+  marker_pattern = re.compile(
+      rf'^{re.escape(step_prefix)}/shard_(\d{{5}})/_SUCCESS$'
+  )
+  expected_shards = set(range(args.total_shards))
   while True:
-    complete = len(_gcs_list(f'{step_prefix}/shard_*/_SUCCESS'))
+    listed = _gcs_list(f'{step_prefix}/shard_*/_SUCCESS')
+    present_shards: set[int] = set()
+    malformed = []
+    for uri in listed:
+      match = marker_pattern.fullmatch(uri)
+      if match is None:
+        malformed.append(uri)
+      else:
+        present_shards.add(int(match.group(1)))
+    extra = sorted(present_shards - expected_shards)
+    if malformed or extra or len(present_shards) != len(listed):
+      raise RuntimeError(
+          f'unexpected shard success markers for checkpoint '
+          f'{checkpoint_step}: malformed={malformed[:20]} extra={extra[:20]}.'
+      )
+    missing = expected_shards - present_shards
+    complete = len(present_shards)
     summaries = []
     shard_artifacts = []
-    if complete == args.total_shards:
+    if not missing:
       for shard_id in range(args.total_shards):
         expected_ids = task_helpers.shard_doc_ids(
             args.expected_num_documents, args.total_shards, shard_id
@@ -2260,13 +2489,7 @@ def main() -> None:
       else:
         assert manager is not None
         _validate_full_checkpoint(manager, step)
-        total_updates, rollout_step = _restore_checkpoint_counters(
-            manager, step
-        )
-        checkpoint_counters = {
-            'total_updates': total_updates,
-            'rollout_step': rollout_step,
-        }
+        checkpoint_counters = _restore_checkpoint_counters(manager, step)
         checkpoint_fingerprint = _resolve_checkpoint_fingerprint(
             manager=manager,
             step=step,

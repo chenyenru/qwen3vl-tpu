@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -39,18 +40,56 @@ class PassKOutputValidatorTest(unittest.TestCase):
   def _artifacts(self):
     root = 'gs://output/run'
     run = _manifest({
+        'manifest_schema_version': 1,
+        'manifest_kind': 'run',
         'task': 'chartqa',
         'metric_semantics': validator.chartqa_passk.METRIC_SEMANTICS,
-        'source': {'git_revision': 'abc'},
-        'dataset_identity': {'num_documents': 1},
+        'scorers': {
+            'relaxed': validator.chartqa_passk.RELAXED_SCORER,
+            'training_strict': validator.chartqa_passk.TRAIN_STRICT_SCORER,
+        },
+        'source': {
+            'git_revision': 'abc',
+            'runtime_fingerprint': 'a' * 64,
+        },
+        'dataset_identity': {
+            'dataset': 'HuggingFaceM4/ChartQA',
+            'dataset_config': None,
+            'dataset_split': 'test',
+            'dataset_files': '/mnt/input/test-*.parquet',
+            'dataset_fingerprint': 'dataset-fingerprint',
+            'dataset_files_fingerprint': 'b' * 64,
+            'num_documents': 1,
+            'features': "{'image': Image(), 'query': Value('string')}",
+        },
+        'model_identity': {
+            'model_dir': '/mnt/input/model',
+            'model_size': '8b',
+            'model_fingerprint': 'c' * 64,
+        },
+        'checkpoint_identity': {
+            'checkpoint_dir': '/mnt/input/checkpoints',
+            'checkpoint_steps': [7],
+            'kind': 'full-state',
+        },
         'sampling': {
+            'backend': 'vanilla',
             'candidate_seed_step': 0,
             'num_candidates': 1,
+            'candidate_batch_size': 1,
+            'scalar_rollout_lanes': 1,
             'max_new_tokens': 8,
+            'prompt_length': 16,
+            'cache_size': 32,
+            'image_size': 64,
+            'image_long_edge': 0,
+            'temperature': 1.0,
+            'top_p': 0.95,
         },
         'sharding': {
             'total_shards': 1,
             'shard_stop': 1,
+            'worker_count': 1,
         },
         'storage': {
             'gcs_output': root,
@@ -61,8 +100,20 @@ class PassKOutputValidatorTest(unittest.TestCase):
         },
     })
     step = _manifest({
+        'manifest_schema_version': 1,
+        'manifest_kind': 'checkpoint',
         'run_fingerprint': run['evaluation_fingerprint'],
         'checkpoint_step': 7,
+        'checkpoint_fingerprint': 'd' * 64,
+        'checkpoint_counters': {
+            'total_updates': 7,
+            'rollout_step': 4,
+            'optimizer_step': 7,
+            'optimizer_counts': {
+                'optimizer.opt_state.0.count.value': 7,
+                'optimizer.opt_state.2.count.value': 7,
+            },
+        },
     })
     seed = validator.chartqa_passk.candidate_seed(0, 0, 0)
     document = {
@@ -153,9 +204,6 @@ class PassKOutputValidatorTest(unittest.TestCase):
         source_revision='abc',
         expected_shards=None,
     )
-    bucket = types.SimpleNamespace(
-        returncode=0, stdout='us-central1\n', stderr=''
-    )
     mount = types.SimpleNamespace(
         returncode=0,
         stdout='fuse.gcsfuse input /mnt/input\n',
@@ -168,7 +216,19 @@ class PassKOutputValidatorTest(unittest.TestCase):
         mock.patch.object(
             validator, '_read', side_effect=lambda uri: artifacts[uri]
         ),
-        mock.patch.object(validator, '_gcloud', return_value=bucket),
+        mock.patch.object(
+            validator,
+            '_gcloud',
+            side_effect=lambda command: types.SimpleNamespace(
+                returncode=0,
+                stdout=(
+                    'gs://output/run/step_0007/shard_00000/_SUCCESS\n'
+                    if command[0] == 'ls'
+                    else 'us-central1\n'
+                ),
+                stderr='',
+            ),
+        ),
         mock.patch.object(validator.subprocess, 'run', return_value=mount),
     ):
       validator.validate(args)
@@ -193,6 +253,92 @@ class PassKOutputValidatorTest(unittest.TestCase):
     with mock.patch.object(validator, '_gcloud', return_value=denied):
       with self.assertRaisesRegex(RuntimeError, 'permission denied'):
         validator._exists('gs://bucket/private')
+
+  def test_schema_backend_and_checkpoint_counters_fail_closed(self):
+    artifacts = self._artifacts()
+    run = json.loads(artifacts['gs://output/run/eval_manifest.json'])
+    step = json.loads(
+        artifacts['gs://output/run/step_0007/eval_manifest.json']
+    )
+    args = types.SimpleNamespace(
+        gcs_output='gs://output/run',
+        step=7,
+        task='chartqa',
+        source_revision='abc',
+        expected_shards=None,
+    )
+    with mock.patch.object(validator, '_validate_regions'):
+      changed = dict(run)
+      changed['manifest_schema_version'] = 0
+      with self.assertRaisesRegex(RuntimeError, 'schema'):
+        validator._validate_run_manifest(
+            changed, args=args, root='gs://output/run'
+        )
+      changed = json.loads(json.dumps(run))
+      changed['sampling']['backend'] = 'vllm'
+      with self.assertRaisesRegex(RuntimeError, 'vanilla'):
+        validator._validate_run_manifest(
+            changed, args=args, root='gs://output/run'
+        )
+    changed_step = json.loads(json.dumps(step))
+    changed_step['checkpoint_counters']['optimizer_step'] = 6
+    with self.assertRaisesRegex(RuntimeError, 'counters'):
+      validator._validate_step_manifest(
+          changed_step, run=run, requested_step=7
+      )
+
+  def test_base_checkpoint_manifest_preserves_step_zero_semantics(self):
+    artifacts = self._artifacts()
+    run = json.loads(artifacts['gs://output/run/eval_manifest.json'])
+    run['checkpoint_identity'] = {
+        'checkpoint_dir': '/mnt/input/model',
+        'checkpoint_steps': [0],
+        'kind': 'base',
+    }
+    run = _manifest({
+        key: value
+        for key, value in run.items()
+        if key != 'evaluation_fingerprint'
+    })
+    step = _manifest({
+        'manifest_schema_version': 1,
+        'manifest_kind': 'checkpoint',
+        'run_fingerprint': run['evaluation_fingerprint'],
+        'checkpoint_step': 0,
+        'checkpoint_fingerprint': run['model_identity']['model_fingerprint'],
+        'checkpoint_counters': None,
+    })
+    validator._validate_step_manifest(step, run=run, requested_step=0)
+    step['checkpoint_counters'] = {'total_updates': 0}
+    with self.assertRaisesRegex(RuntimeError, 'base-model'):
+      validator._validate_step_manifest(step, run=run, requested_step=0)
+
+  def test_local_expected_manifest_is_fingerprint_checked(self):
+    artifacts = self._artifacts()
+    run = json.loads(artifacts['gs://output/run/eval_manifest.json'])
+    with tempfile.TemporaryDirectory() as directory:
+      path = Path(directory) / 'manifest.json'
+      path.write_text(json.dumps(run))
+      self.assertEqual(validator._local_manifest(str(path)), run)
+      run['sampling']['num_candidates'] = 2
+      path.write_text(json.dumps(run))
+      with self.assertRaisesRegex(RuntimeError, 'fingerprint'):
+        validator._local_manifest(str(path))
+
+  def test_unexpected_shard_marker_is_rejected(self):
+    output = types.SimpleNamespace(
+        returncode=0,
+        stdout=(
+            'gs://output/run/step_0007/shard_00000/_SUCCESS\n'
+            'gs://output/run/step_0007/shard_00001/_SUCCESS\n'
+        ),
+        stderr='',
+    )
+    with mock.patch.object(validator, '_gcloud', return_value=output):
+      with self.assertRaisesRegex(RuntimeError, 'unexpected shard'):
+        validator._validate_shard_marker_set(
+            'gs://output/run', step=7, expected_count=1
+        )
 
   def test_document_validation_recomputes_candidate_scoring(self):
     artifacts = self._artifacts()

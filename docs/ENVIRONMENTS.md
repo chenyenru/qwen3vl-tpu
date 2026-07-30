@@ -14,12 +14,13 @@ The venv name is historical. It does not mean vLLM is supported.
 ## Build
 
 ```bash
-git submodule update --init --recursive
+git submodule update --init vendor/tunix vendor/tpu-vero-eval
 bash scripts/setup_env.sh
 ```
 
 `setup_env.sh` is the source of truth for package installation. Exact
-submodule revisions come from the superproject Git commit.
+submodule revisions come from the superproject Git commit. vLLM and
+tpu-inference are neither initialized nor installed by the supported setup.
 
 ## Verify
 

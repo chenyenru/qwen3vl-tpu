@@ -11,6 +11,7 @@ import types
 import unittest
 from unittest import mock
 
+import numpy as np
 import tensorstore as ts
 
 
@@ -22,6 +23,51 @@ _SPEC = importlib.util.spec_from_file_location(
 evaluator = importlib.util.module_from_spec(_SPEC)
 assert _SPEC.loader is not None
 _SPEC.loader.exec_module(evaluator)
+
+
+def _write_checkpoint_arrays(
+    default: Path,
+    *,
+    optimizer_state: int = 3,
+    optimizer_step: int = 7,
+    optimizer_count: int = 7,
+    omit: frozenset[str] = frozenset(),
+) -> None:
+  arrays = {
+      'model.weight': (1, '<i8'),
+      'optimizer.state': (optimizer_state, '<i8'),
+      'optimizer.step.value': (optimizer_step, '<u4'),
+      'optimizer.opt_state.0.count.value': (optimizer_count, '<i4'),
+      'optimizer.opt_state.2.count.value': (optimizer_count, '<i4'),
+      'total_updates': (7, '<i8'),
+      'rollout_step': (4, '<i8'),
+  }
+  tree_metadata = {}
+  for index, (name, (value, dtype)) in enumerate(arrays.items()):
+    keys = name.split('.')
+    tree_metadata[str(index)] = {
+        'key_metadata': [
+            {'key': key, 'key_type': 2} for key in keys
+        ],
+        'value_metadata': {'value_type': 'np.ndarray'},
+    }
+    if name in omit:
+      continue
+    store = ts.open({
+        'driver': 'zarr',
+        'kvstore': {
+            'driver': 'ocdbt',
+            'base': {'driver': 'file', 'path': str(default) + '/'},
+            'path': name,
+        },
+        'metadata': {'shape': [], 'chunks': [], 'dtype': dtype},
+    }, create=True, open=True).result()
+    store.write(np.asarray(value, dtype=np.dtype(dtype))).result()
+  (default / '_METADATA').write_text(json.dumps({
+      'tree_metadata': tree_metadata,
+      'use_ocdbt': True,
+      'use_zarr3': False,
+  }))
 
 
 class PassKHardeningTest(unittest.TestCase):
@@ -71,21 +117,10 @@ TOTAL: 2 objects, 4 bytes
       default = root / '7' / 'default'
       default.mkdir(parents=True)
       (root / '7' / '_CHECKPOINT_METADATA').write_text('{}')
-      (default / '_METADATA').write_text('{}')
-      store = ts.KvStore.open({
-          'driver': 'ocdbt',
-          'base': {'driver': 'file', 'path': str(default)},
-      }).result()
-      for key, value in (
-          (b'model.weight', b'model'),
-          (b'optimizer.state', b'optimizer'),
-          (b'total_updates', b'7'),
-          (b'rollout_step', b'4'),
-      ):
-        store.write(key, value).result()
+      _write_checkpoint_arrays(default)
       manager = types.SimpleNamespace(directory=root)
       first = evaluator._checkpoint_content_fingerprint(manager, 7)
-      store.write(b'optimizer.state', b'OPTIMIZER').result()
+      _write_checkpoint_arrays(default, optimizer_state=9)
       second = evaluator._checkpoint_content_fingerprint(manager, 7)
       self.assertNotEqual(first, second)
 
@@ -95,13 +130,15 @@ TOTAL: 2 objects, 4 bytes
       default = root / '7' / 'default'
       default.mkdir(parents=True)
       (root / '7' / '_CHECKPOINT_METADATA').write_text('{}')
-      (default / '_METADATA').write_text('{}')
-      store = ts.KvStore.open({
-          'driver': 'ocdbt',
-          'base': {'driver': 'file', 'path': str(default)},
-      }).result()
-      for key in (b'model.weight', b'total_updates', b'rollout_step'):
-        store.write(key, b'value').result()
+      _write_checkpoint_arrays(
+          default,
+          omit=frozenset({
+              'optimizer.state',
+              'optimizer.step.value',
+              'optimizer.opt_state.0.count.value',
+              'optimizer.opt_state.2.count.value',
+          }),
+      )
       manager = types.SimpleNamespace(directory=root)
       with self.assertRaisesRegex(RuntimeError, 'optimizer'):
         evaluator._checkpoint_content_fingerprint(manager, 7)
@@ -112,19 +149,7 @@ TOTAL: 2 objects, 4 bytes
       default = root / '7' / 'default'
       default.mkdir(parents=True)
       (root / '7' / '_CHECKPOINT_METADATA').write_text('{}')
-      (default / '_METADATA').write_text('{}')
-      store = ts.KvStore.open({
-          'driver': 'ocdbt',
-          'base': {'driver': 'file', 'path': str(default)},
-      }).result()
-      for key, value in (
-          (b'model.weight', b'model' * 1000),
-          (b'optimizer.state', b'optimizer' * 1000),
-          (b'total_updates', b'7'),
-          (b'rollout_step', b'4'),
-      ):
-        store.write(key, value).result()
-      del store
+      _write_checkpoint_arrays(default)
       payloads = sorted(
           (
               path for path in default.rglob('*')
@@ -136,8 +161,31 @@ TOTAL: 2 objects, 4 bytes
       self.assertTrue(payloads)
       payloads[0].write_bytes(payloads[0].read_bytes()[:3])
       manager = types.SimpleNamespace(directory=root)
-      with self.assertRaisesRegex(RuntimeError, 'unreadable'):
+      with self.assertRaisesRegex(
+          RuntimeError, 'unreadable|OCDBT|invalid Zarr metadata'
+      ):
         evaluator._checkpoint_content_fingerprint(manager, 7)
+
+  def test_checkpoint_counters_read_optimizer_step_and_all_counts(self):
+    with tempfile.TemporaryDirectory() as directory:
+      root = Path(directory)
+      default = root / '7' / 'default'
+      default.mkdir(parents=True)
+      (root / '7' / '_CHECKPOINT_METADATA').write_text('{}')
+      _write_checkpoint_arrays(default)
+      manager = types.SimpleNamespace(directory=root)
+      counters = evaluator._restore_checkpoint_counters(manager, 7)
+      self.assertEqual(counters['optimizer_step'], 7)
+      self.assertEqual(
+          counters['optimizer_counts'],
+          {
+              'optimizer.opt_state.0.count.value': 7,
+              'optimizer.opt_state.2.count.value': 7,
+          },
+      )
+      _write_checkpoint_arrays(default, optimizer_count=6)
+      with self.assertRaisesRegex(RuntimeError, 'optimizer counts'):
+        evaluator._restore_checkpoint_counters(manager, 7)
 
   def test_result_validation_recomputes_scoring_and_token_counts(self):
     args = types.SimpleNamespace(
@@ -234,12 +282,29 @@ TOTAL: 2 objects, 4 bytes
   def test_launchers_have_manifest_checks_and_mandatory_coordination(self):
     launcher = (_ROOT / 'scripts/run_eval_chartqa_vanilla_passk.sh').read_text()
     post = (_ROOT / 'scripts/run_eval_after_grpo.sh').read_text()
+    self.assertIn('validate_passk_output.py', launcher)
     for script in (launcher, post):
-      self.assertIn('validate_passk_output.py', script)
       self.assertNotIn('gcloud storage ls', script)
     self.assertIn('QWEN3VL_EVAL_PREFLIGHT_ONLY', launcher)
     self.assertIn('stale peer heartbeat', launcher)
     self.assertIn('conflicting evaluator lock', launcher)
+    self.assertIn('exact duplicate waiting for owner', launcher)
+    self.assertIn("kill -KILL", launcher)
+    self.assertIn('evaluator_pid_matches()', launcher)
+    self.assertGreaterEqual(launcher.count('terminate_evaluator'), 4)
+    self.assertNotIn("pkill -TERM -f '[e]val_chartqa", launcher)
+    self.assertIn('guard directory must be under', launcher)
+    self.assertIn('SEEN_REGION_BUCKETS', launcher)
+    self.assertLess(
+        launcher.index('gcloud storage buckets describe'),
+        launcher.index("mkdir -p '${EVAL_GUARD_DIR}'"),
+    )
+    self.assertIn('--expected-run-manifest', launcher)
+    self.assertIn('--worker="$EVAL_FINAL_VALIDATION_WORKER"', launcher)
+    self.assertIn('REPO_DIR="${REPO_DIR:-$REPO_TOP}"', launcher)
+    self.assertEqual(post.count('REPO_DIR="$REPO_TOP"'), 2)
+    self.assertEqual(post.count('SOURCE_REVISION="$SOURCE_REVISION"'), 2)
+    self.assertNotIn('gs://rebecca_central1', post)
 
 
 if __name__ == '__main__':

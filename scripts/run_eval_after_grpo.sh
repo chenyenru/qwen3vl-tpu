@@ -23,7 +23,7 @@ NUM_CANDIDATES="${NUM_CANDIDATES:-64}"
 SMOKE_SHARDS="${SMOKE_SHARDS:-8}"
 SMOKE_CANDIDATES="${SMOKE_CANDIDATES:-2}"
 EVAL_RUN_NAME="${EVAL_RUN_NAME:-${TRAIN_RUN_NAME}_final_u${FINAL_CHECKPOINT_STEP}_chartqa_pass${NUM_CANDIDATES}}"
-GCS_OUTPUT="${GCS_OUTPUT:-gs://rebecca_central1/lmms_eval/$EVAL_RUN_NAME}"
+GCS_OUTPUT="${GCS_OUTPUT:-${GCS_BUCKET%/}/lmms_eval/$EVAL_RUN_NAME}"
 LOCAL_OUTPUT="${LOCAL_OUTPUT:-/home/rebecca/lmms_eval/$EVAL_RUN_NAME}"
 HF_HOME="${HF_HOME:-$BUCKET_MOUNT/hf_cache}"
 HF_HUB_CACHE="${HF_HUB_CACHE:-$HF_HOME/hub}"
@@ -52,27 +52,10 @@ echo "[post-eval] TPU=$TPU_NAME zone=$ZONE workers=$NUM_WORKERS"
 echo "[post-eval] final checkpoint=$FINAL_CHECKPOINT_DIR"
 echo "[post-eval] output=$GCS_OUTPUT"
 
-set +e
-"$VENV_PYTHON" "$REPO_TOP/scripts/validate_passk_output.py" \
-  --gcs-output "$GCS_OUTPUT" \
-  --step "$FINAL_CHECKPOINT_STEP" \
-  --task chartqa \
-  --source-revision "$SOURCE_REVISION"
-existing_status=$?
-set -e
-if [[ "$existing_status" -eq 0 ]]; then
-  echo "[post-eval] final evaluation already complete: $GCS_OUTPUT"
-  exit 0
-fi
-if [[ "$existing_status" -ne 3 ]]; then
-  echo '[post-eval] existing evaluation output is invalid' >&2
-  exit "$existing_status"
-fi
-
 # Query every worker in one fan-out. Exact one-word status lines make the
 # aggregate output countable even though gcloud interleaves worker output.
 remote_complete="GRPO smoke complete. Checkpoints in $CHECKPOINT_DIR"
-remote_status_cmd="if pgrep -af '^/home/rebecca/\\.venvs/qwen3vl-grpo-vllm/bin/python -m qwen3vl[.]grpo$' >/dev/null; then echo TRAINING; elif grep -Fq '$remote_complete' '$TRAIN_LOG'; then echo COMPLETE; else echo FAILED; fi"
+remote_status_cmd="active=0; for cmdline in /proc/[0-9]*/cmdline; do mapfile -d '' -t argv <\"\$cmdline\" 2>/dev/null || continue; if [[ \"\${argv[0]:-}\" == '$VENV_PYTHON' && \"\${argv[1]:-}\" == '-m' && \"\${argv[2]:-}\" == 'qwen3vl.grpo' ]]; then active=1; break; fi; done; if (( active )); then echo TRAINING; elif grep -Fq '$remote_complete' '$TRAIN_LOG' && [[ -f '$FINAL_CHECKPOINT_MARKER' ]]; then echo COMPLETE; else echo FAILED; fi"
 
 while true; do
   set +e
@@ -105,10 +88,6 @@ while true; do
     echo "[post-eval] refusing evaluation: training did not complete successfully on every worker" >&2
     exit 5
   fi
-  if [[ ! -f "$FINAL_CHECKPOINT_MARKER" ]]; then
-    echo "[post-eval] refusing evaluation: finalized checkpoint marker is missing: $FINAL_CHECKPOINT_MARKER" >&2
-    exit 6
-  fi
   break
 done
 
@@ -118,6 +97,8 @@ echo "[post-eval] training complete and checkpoint finalized; starting evaluatio
 # completed smoke is cheap and avoids unsafe marker counting.
 echo "[post-eval] running all-worker smoke: shards=$SMOKE_SHARDS candidates=$SMOKE_CANDIDATES"
 env \
+  REPO_DIR="$REPO_TOP" \
+  SOURCE_REVISION="$SOURCE_REVISION" \
   TPU_NAME="$TPU_NAME" \
   ZONE="$ZONE" \
   TPU_SSH_USER="${TPU_SSH_USER:-rebecca}" \
@@ -140,16 +121,12 @@ env \
   LOCAL_OUTPUT="${LOCAL_OUTPUT}_smoke" \
   bash "$REPO_TOP/scripts/run_eval_chartqa_vanilla_passk.sh"
 
-"$VENV_PYTHON" "$REPO_TOP/scripts/validate_passk_output.py" \
-  --gcs-output "$SMOKE_GCS_OUTPUT" \
-  --step "$FINAL_CHECKPOINT_STEP" \
-  --task chartqa \
-  --source-revision "$SOURCE_REVISION" \
-  --expected-shards "$SMOKE_SHARDS"
 echo "[post-eval] smoke passed: $SMOKE_SHARDS/$SMOKE_SHARDS shards"
 
 echo "[post-eval] running full ChartQA pass@${NUM_CANDIDATES}: shards=$TOTAL_SHARDS"
 env \
+  REPO_DIR="$REPO_TOP" \
+  SOURCE_REVISION="$SOURCE_REVISION" \
   TPU_NAME="$TPU_NAME" \
   ZONE="$ZONE" \
   TPU_SSH_USER="${TPU_SSH_USER:-rebecca}" \
@@ -172,9 +149,4 @@ env \
   LOCAL_OUTPUT="$LOCAL_OUTPUT" \
   bash "$REPO_TOP/scripts/run_eval_chartqa_vanilla_passk.sh"
 
-"$VENV_PYTHON" "$REPO_TOP/scripts/validate_passk_output.py" \
-  --gcs-output "$GCS_OUTPUT" \
-  --step "$FINAL_CHECKPOINT_STEP" \
-  --task chartqa \
-  --source-revision "$SOURCE_REVISION"
 echo "[post-eval] complete at $(date -u +%Y-%m-%dT%H:%M:%SZ): $GCS_OUTPUT"

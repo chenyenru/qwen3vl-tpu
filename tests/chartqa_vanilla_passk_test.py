@@ -398,21 +398,30 @@ class VanillaEvaluatorContractTest(unittest.TestCase):
           self.restore_args = args
           return {
               'model': {'weight': np.asarray([3.0, 4.0])},
-              'total_updates': np.asarray(7),
-              'rollout_step': np.asarray(4),
           }
 
       manager = _FakeManager()
-      restored = evaluator._restore_model_state(
-          manager,
-          7,
-          {'weight': np.zeros(2, dtype=np.float32)},
-      )
+      with mock.patch.object(
+          evaluator,
+          '_restore_checkpoint_counters',
+          return_value={
+              'total_updates': 7,
+              'rollout_step': 4,
+              'optimizer_step': 7,
+              'optimizer_counts': {'optimizer.opt_state.0.count.value': 7},
+          },
+      ) as validate_counters:
+        restored = evaluator._restore_model_state(
+            manager,
+            7,
+            {'weight': np.zeros(2, dtype=np.float32)},
+        )
+      validate_counters.assert_called_once_with(manager, 7)
       self.assertEqual(manager.metadata_step, 7)
       self.assertEqual(manager.restore_step, 7)
       self.assertEqual(
           set(manager.restore_args.item),
-          {'model', 'total_updates', 'rollout_step'},
+          {'model'},
       )
       self.assertTrue(manager.restore_args.partial_restore)
       self.assertEqual(set(restored), {'weight'})
@@ -434,9 +443,17 @@ class VanillaEvaluatorContractTest(unittest.TestCase):
       with self.assertRaisesRegex(RuntimeError, 'missing items.*optimizer'):
         evaluator._validate_full_checkpoint(manager, 7)
       with self.assertRaisesRegex(RuntimeError, 'total_updates=6'):
-        evaluator._validate_counter_values(7, 6, 4)
+        evaluator._validate_counter_values(
+            7, 6, 4, 6, {'optimizer.opt_state.0.count.value': 6}
+        )
       with self.assertRaisesRegex(RuntimeError, 'invalid rollout_step=8'):
-        evaluator._validate_counter_values(7, 7, 8)
+        evaluator._validate_counter_values(
+            7, 7, 8, 7, {'optimizer.opt_state.0.count.value': 7}
+        )
+      with self.assertRaisesRegex(RuntimeError, 'optimizer_step=6'):
+        evaluator._validate_counter_values(
+            7, 7, 4, 6, {'optimizer.opt_state.0.count.value': 7}
+        )
 
   def test_document_schema_rejects_wrong_seed_identity(self):
     args = types.SimpleNamespace(
@@ -842,6 +859,16 @@ class VanillaEvaluatorContractTest(unittest.TestCase):
     self.assertIn("--scalar-rollout-lanes '${SCALAR_ROLLOUT_LANES}'", launcher)
     self.assertIn('ROLLOUT_ENGINE="${ROLLOUT_ENGINE:-vanilla}"', launcher)
     self.assertIn('vLLM is unsupported', launcher)
+    self.assertNotIn('qwen3vl8b_vero_gpu256', launcher)
+    self.assertNotIn('gs://rebecca_central1', launcher)
+    self.assertIn(
+        'trained evaluation requires explicit CHECKPOINT_DIR and CHECKPOINT_STEPS',
+        launcher,
+    )
+    self.assertIn(
+        'GCS_OUTPUT="${GCS_OUTPUT:-${GCS_BUCKET%/}/lmms_eval/$RUN_NAME}"',
+        launcher,
+    )
     self.assertIn('CANDIDATE_SEED_STEP="${CANDIDATE_SEED_STEP:-0}"', launcher)
     self.assertIn("--candidate-seed-step '${CANDIDATE_SEED_STEP}'", launcher)
     self.assertIn('coordination_loop', launcher)
@@ -850,13 +877,23 @@ class VanillaEvaluatorContractTest(unittest.TestCase):
     self.assertNotIn('TUNIX_VLLM_USE_LOCAL_TPU_DEVICE_IDS', launcher)
     self.assertIn("--rollout-engine '${ROLLOUT_ENGINE}'", launcher)
     self.assertIn('EVALUATE_BASE_MODEL="${EVALUATE_BASE_MODEL:-0}"', launcher)
+    self.assertIn(
+        'base-model evaluation requires CHECKPOINT_STEPS=0', launcher
+    )
     self.assertIn("BASE_MODEL_ARG='--base-model-only'", launcher)
     self.assertIn(r'\$BASE_MODEL_ARG', launcher)
     self.assertIn('! sudo fuser /tmp/libtpu_lockfile', launcher)
     self.assertIn('sudo rm -f /tmp/libtpu_lockfile', launcher)
     self.assertIn('EVAL_WORKER_TARGET="${EVAL_WORKER_TARGET:-all}"', launcher)
-    self.assertIn('EVAL_WORKER_COUNT="${EVAL_WORKER_COUNT:-$NUM_WORKERS}"', launcher)
-    self.assertIn('EVAL_WORKER_INDEX_OFFSET="${EVAL_WORKER_INDEX_OFFSET:-0}"', launcher)
+    self.assertIn('default_eval_worker_count="$NUM_WORKERS"', launcher)
+    self.assertIn(
+        'EVAL_WORKER_COUNT="${EVAL_WORKER_COUNT:-$default_eval_worker_count}"',
+        launcher,
+    )
+    self.assertIn(
+        'EVAL_WORKER_INDEX_OFFSET="${EVAL_WORKER_INDEX_OFFSET:-$default_eval_worker_offset}"',
+        launcher,
+    )
     self.assertIn('LOGICAL_WID=', launcher)
     self.assertIn(r'--worker-index "\$LOGICAL_WID"', launcher)
     self.assertIn("--worker-count '${EVAL_WORKER_COUNT}'", launcher)

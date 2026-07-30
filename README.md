@@ -16,8 +16,9 @@ correctness evidence for this branch.
 ## Quickstart
 
 ```bash
-git clone --recurse-submodules git@github.com:chenyenru/qwen3vl-tpu.git
+git clone git@github.com:chenyenru/qwen3vl-tpu.git
 cd qwen3vl-tpu
+git submodule update --init vendor/tunix vendor/tpu-vero-eval
 cp config.example.sh config.sh
 $EDITOR config.sh
 export REPO_REF="$(git rev-parse HEAD)"
@@ -52,8 +53,8 @@ vendor/    pinned framework submodules
 docs/      operational guides and archived notes
 ```
 
-Submodule pins are exact. Update them deliberately and verify the full runtime
-source closure on every TPU worker before launch.
+The Tunix runtime pin is exact. `tpu-vero-eval` supplies a scorer contract
+fixture. The retained vLLM submodules are not part of vanilla setup or gates.
 
 ## Jobman
 

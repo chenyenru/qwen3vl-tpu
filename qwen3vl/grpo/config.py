@@ -26,8 +26,6 @@ REMOVED_ENV_VARS = frozenset({
 SUPPORTED_LOSS_AGG_MODES = frozenset({
     'token-mean',
     'sequence-mean-token-mean',
-    'sequence-mean-token-scale',
-    'sequence-mean-token-sum-norm',
 })
 
 

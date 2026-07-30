@@ -92,6 +92,7 @@ run/W&B metadata are under `QWEN3VL_CKPT_DIR`.
 | W&B identity mismatch | Remove the conflicting override; use source metadata |
 | W&B resume mode is not online | Resume online, or disable W&B for the continuation |
 | W&B is ahead of checkpoint | Stop, or explicitly opt into rewind |
+| Persistent JAX cache is enabled | Keep `JAX_ENABLE_COMPILATION_CACHE=false` for multihost vanilla |
 | HBM pressure | Reduce generations, rollout batch size, or sequence limits |
 
 Next: [vanilla pass@k](05-passk-eval.md).

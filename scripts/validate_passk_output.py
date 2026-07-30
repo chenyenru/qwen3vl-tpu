@@ -22,6 +22,8 @@ from qwen3vl import docvqa_passk  # pylint: disable=wrong-import-position
 
 
 _NOT_FOUND = ('matched no objects', 'no urls matched', 'status=404')
+_MANIFEST_SCHEMA_VERSION = 1
+_SHA256 = re.compile(r'^[0-9a-f]{64}$')
 
 
 class IncompleteOutput(RuntimeError):
@@ -50,6 +52,18 @@ def _exists(uri: str) -> bool:
   )
 
 
+def _list(uri: str) -> list[str]:
+  result = _gcloud(['ls', uri])
+  if result.returncode == 0:
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+  diagnostic = f'{result.stdout}\n{result.stderr}'.lower()
+  if any(pattern in diagnostic for pattern in _NOT_FOUND):
+    return []
+  raise RuntimeError(
+      f'cannot list {uri}: {result.stderr.strip() or result.stdout.strip()}'
+  )
+
+
 def _read(uri: str) -> bytes:
   result = subprocess.run(
       ['gcloud', 'storage', 'cat', uri],
@@ -75,8 +89,9 @@ def _json(uri: str) -> tuple[dict[str, Any], bytes]:
   return value, content
 
 
-def _manifest(uri: str) -> dict[str, Any]:
-  value, _ = _json(uri)
+def _checked_manifest(
+    value: dict[str, Any], *, location: str
+) -> dict[str, Any]:
   fingerprint = value.get('evaluation_fingerprint')
   unsigned = dict(value)
   unsigned.pop('evaluation_fingerprint', None)
@@ -86,8 +101,339 @@ def _manifest(uri: str) -> dict[str, Any]:
       ).encode()
   ).hexdigest()
   if fingerprint != actual:
-    raise RuntimeError(f'{uri} has an invalid evaluation fingerprint.')
+    raise RuntimeError(f'{location} has an invalid evaluation fingerprint.')
   return value
+
+
+def _manifest(uri: str) -> dict[str, Any]:
+  value, _ = _json(uri)
+  return _checked_manifest(value, location=uri)
+
+
+def _local_manifest(path: str) -> dict[str, Any]:
+  location = Path(path)
+  try:
+    value = json.loads(location.read_bytes())
+  except (OSError, TypeError, ValueError) as error:
+    raise RuntimeError(f'{location} is not a readable JSON manifest.') from error
+  if not isinstance(value, dict):
+    raise RuntimeError(f'{location} must contain a JSON object.')
+  return _checked_manifest(value, location=str(location))
+
+
+def _mapping(value: Any, *, location: str) -> Mapping[str, Any]:
+  if not isinstance(value, Mapping):
+    raise RuntimeError(f'{location} must be an object.')
+  return value
+
+
+def _integer(value: Any, *, location: str, minimum: int = 0) -> int:
+  if type(value) is not int or value < minimum:
+    raise RuntimeError(
+        f'{location} must be an integer greater than or equal to {minimum}.'
+    )
+  return value
+
+
+def _string(value: Any, *, location: str) -> str:
+  if not isinstance(value, str) or not value:
+    raise RuntimeError(f'{location} must be a non-empty string.')
+  return value
+
+
+def _sha256(value: Any, *, location: str) -> str:
+  if not isinstance(value, str) or not _SHA256.fullmatch(value):
+    raise RuntimeError(f'{location} must be a lowercase SHA-256 digest.')
+  return value
+
+
+def _arg(args, name: str) -> Any:
+  return getattr(args, name, None)
+
+
+def _expect(actual: Any, expected: Any, *, location: str) -> None:
+  if expected is not None and actual != expected:
+    raise RuntimeError(
+        f'{location}={actual!r} does not match requested {expected!r}.'
+    )
+
+
+def _validate_run_manifest(
+    run: Mapping[str, Any], *, args, root: str
+) -> None:
+  if (
+      run.get('manifest_schema_version') != _MANIFEST_SCHEMA_VERSION
+      or run.get('manifest_kind') != 'run'
+  ):
+    raise RuntimeError('run manifest has an unsupported schema or kind.')
+  task = run.get('task')
+  if task != args.task:
+    raise RuntimeError('run manifest task does not match the request.')
+  helpers = _task_helpers(task)
+  expected_scorers = (
+      {
+          'relaxed': chartqa_passk.RELAXED_SCORER,
+          'training_strict': chartqa_passk.TRAIN_STRICT_SCORER,
+      }
+      if task == 'chartqa'
+      else {'anls': 'docvqa_thresholded_anls_v1'}
+  )
+  if (
+      run.get('metric_semantics') != helpers.METRIC_SEMANTICS
+      or run.get('scorers') != expected_scorers
+  ):
+    raise RuntimeError('run manifest scorer semantics are unsupported.')
+
+  dataset = _mapping(
+      run.get('dataset_identity'), location='dataset_identity'
+  )
+  for key in ('dataset', 'dataset_split', 'dataset_fingerprint', 'features'):
+    _string(dataset.get(key), location=f'dataset_identity.{key}')
+  dataset_config = dataset.get('dataset_config')
+  dataset_files = dataset.get('dataset_files')
+  if dataset_config is not None and not isinstance(dataset_config, str):
+    raise RuntimeError('dataset_identity.dataset_config is invalid.')
+  if dataset_files is not None and not isinstance(dataset_files, str):
+    raise RuntimeError('dataset_identity.dataset_files is invalid.')
+  files_fingerprint = dataset.get('dataset_files_fingerprint')
+  if dataset_files is None:
+    if files_fingerprint is not None:
+      raise RuntimeError('dataset files fingerprint exists without files.')
+  else:
+    _sha256(
+        files_fingerprint,
+        location='dataset_identity.dataset_files_fingerprint',
+    )
+  _integer(
+      dataset.get('num_documents'),
+      location='dataset_identity.num_documents',
+      minimum=1,
+  )
+  _expect(
+      dataset.get('dataset'), _arg(args, 'dataset'), location='dataset'
+  )
+  expected_config = _arg(args, 'dataset_config')
+  if expected_config == '':
+    expected_config = None
+  _expect(
+      dataset_config, expected_config, location='dataset_config'
+  )
+  _expect(
+      dataset.get('dataset_split'),
+      _arg(args, 'dataset_split'),
+      location='dataset_split',
+  )
+  expected_files = _arg(args, 'dataset_files')
+  if expected_files == '':
+    expected_files = None
+  _expect(dataset_files, expected_files, location='dataset_files')
+
+  model = _mapping(run.get('model_identity'), location='model_identity')
+  model_dir = Path(
+      _string(model.get('model_dir'), location='model_identity.model_dir')
+  )
+  if not model_dir.is_absolute():
+    raise RuntimeError('model_identity.model_dir must be absolute.')
+  _string(model.get('model_size'), location='model_identity.model_size')
+  _sha256(
+      model.get('model_fingerprint'),
+      location='model_identity.model_fingerprint',
+  )
+  expected_model_dir = _arg(args, 'model_dir')
+  if expected_model_dir is not None:
+    _expect(
+        model_dir,
+        Path(expected_model_dir).resolve(),
+        location='model_identity.model_dir',
+    )
+  _expect(
+      model.get('model_fingerprint'),
+      _arg(args, 'model_fingerprint'),
+      location='model_identity.model_fingerprint',
+  )
+
+  checkpoint = _mapping(
+      run.get('checkpoint_identity'), location='checkpoint_identity'
+  )
+  checkpoint_dir = Path(
+      _string(
+          checkpoint.get('checkpoint_dir'),
+          location='checkpoint_identity.checkpoint_dir',
+      )
+  )
+  if not checkpoint_dir.is_absolute():
+    raise RuntimeError('checkpoint_identity.checkpoint_dir must be absolute.')
+  steps = checkpoint.get('checkpoint_steps')
+  if (
+      not isinstance(steps, list)
+      or not steps
+      or any(type(item) is not int for item in steps)
+      or len(steps) != len(set(steps))
+      or args.step not in steps
+  ):
+    raise RuntimeError('checkpoint_identity.checkpoint_steps is invalid.')
+  kind = checkpoint.get('kind')
+  if kind == 'base':
+    if steps != [0]:
+      raise RuntimeError('base evaluation must contain only checkpoint step 0.')
+  elif kind == 'full-state':
+    if any(item < 1 for item in steps):
+      raise RuntimeError('full-state checkpoint steps must be positive.')
+  else:
+    raise RuntimeError('checkpoint_identity.kind is unsupported.')
+  expected_checkpoint_dir = _arg(args, 'checkpoint_dir')
+  if expected_checkpoint_dir is not None:
+    _expect(
+        checkpoint_dir,
+        Path(expected_checkpoint_dir).resolve(),
+        location='checkpoint_identity.checkpoint_dir',
+    )
+
+  sampling = _mapping(run.get('sampling'), location='sampling')
+  if sampling.get('backend') != 'vanilla':
+    raise RuntimeError('only the vanilla sampling backend is supported.')
+  integer_sampling = {
+      'candidate_seed_step': 0,
+      'num_candidates': 1,
+      'candidate_batch_size': 1,
+      'scalar_rollout_lanes': 1,
+      'max_new_tokens': 1,
+      'prompt_length': 1,
+      'cache_size': 1,
+      'image_size': 1,
+      'image_long_edge': 0,
+  }
+  for key, minimum in integer_sampling.items():
+    _integer(
+        sampling.get(key), location=f'sampling.{key}', minimum=minimum
+    )
+  for key in ('temperature', 'top_p'):
+    value = sampling.get(key)
+    if type(value) not in (int, float) or not math.isfinite(value):
+      raise RuntimeError(f'sampling.{key} must be finite.')
+  if sampling['temperature'] <= 0 or not 0 < sampling['top_p'] <= 1:
+    raise RuntimeError('sampling temperature/top_p is invalid.')
+  if sampling['candidate_batch_size'] > sampling['num_candidates']:
+    raise RuntimeError('candidate_batch_size exceeds num_candidates.')
+  expected_sampling = {
+      'candidate_seed_step': _arg(args, 'candidate_seed_step'),
+      'num_candidates': _arg(args, 'num_candidates'),
+      'candidate_batch_size': _arg(args, 'candidate_batch_size'),
+      'scalar_rollout_lanes': _arg(args, 'scalar_rollout_lanes'),
+      'max_new_tokens': _arg(args, 'max_new_tokens'),
+      'prompt_length': _arg(args, 'prompt_length'),
+      'cache_size': _arg(args, 'cache_size'),
+      'image_size': _arg(args, 'image_size'),
+      'image_long_edge': _arg(args, 'image_long_edge'),
+  }
+  for key, expected in expected_sampling.items():
+    _expect(sampling.get(key), expected, location=f'sampling.{key}')
+
+  sharding = _mapping(run.get('sharding'), location='sharding')
+  total_shards = _integer(
+      sharding.get('total_shards'),
+      location='sharding.total_shards',
+      minimum=1,
+  )
+  shard_stop = _integer(
+      sharding.get('shard_stop'), location='sharding.shard_stop', minimum=1
+  )
+  worker_count = _integer(
+      sharding.get('worker_count'),
+      location='sharding.worker_count',
+      minimum=1,
+  )
+  if shard_stop > total_shards:
+    raise RuntimeError('sharding.shard_stop exceeds total_shards.')
+  _expect(
+      total_shards, _arg(args, 'total_shards'), location='total_shards'
+  )
+  _expect(shard_stop, _arg(args, 'shard_stop'), location='shard_stop')
+  _expect(
+      worker_count, _arg(args, 'worker_count'), location='worker_count'
+  )
+
+  source = _mapping(run.get('source'), location='source')
+  _string(source.get('git_revision'), location='source.git_revision')
+  _sha256(
+      source.get('runtime_fingerprint'),
+      location='source.runtime_fingerprint',
+  )
+  _expect(
+      source.get('git_revision'),
+      args.source_revision,
+      location='source.git_revision',
+  )
+  _expect(
+      source.get('runtime_fingerprint'),
+      _arg(args, 'runtime_fingerprint'),
+      location='source.runtime_fingerprint',
+  )
+  storage = _mapping(run.get('storage'), location='storage')
+  _expect(
+      storage.get('tpu_region'),
+      _arg(args, 'tpu_region'),
+      location='storage.tpu_region',
+  )
+  _validate_regions(run, root)
+
+
+def _validate_step_manifest(
+    step: Mapping[str, Any], *, run: Mapping[str, Any], requested_step: int
+) -> None:
+  if (
+      step.get('manifest_schema_version') != _MANIFEST_SCHEMA_VERSION
+      or step.get('manifest_kind') != 'checkpoint'
+      or step.get('run_fingerprint') != run.get('evaluation_fingerprint')
+      or step.get('checkpoint_step') != requested_step
+  ):
+    raise RuntimeError('run and checkpoint manifests are incompatible.')
+  checkpoint = run['checkpoint_identity']
+  fingerprint = step.get('checkpoint_fingerprint')
+  counters = step.get('checkpoint_counters')
+  if checkpoint['kind'] == 'base':
+    if (
+        requested_step != 0
+        or counters is not None
+        or fingerprint != run['model_identity']['model_fingerprint']
+    ):
+      raise RuntimeError('base-model checkpoint manifest is invalid.')
+    return
+  _sha256(fingerprint, location='checkpoint_fingerprint')
+  counters = _mapping(counters, location='checkpoint_counters')
+  total_updates = _integer(
+      counters.get('total_updates'),
+      location='checkpoint_counters.total_updates',
+      minimum=1,
+  )
+  rollout_step = _integer(
+      counters.get('rollout_step'),
+      location='checkpoint_counters.rollout_step',
+      minimum=1,
+  )
+  optimizer_step = _integer(
+      counters.get('optimizer_step'),
+      location='checkpoint_counters.optimizer_step',
+      minimum=1,
+  )
+  optimizer_counts = _mapping(
+      counters.get('optimizer_counts'),
+      location='checkpoint_counters.optimizer_counts',
+  )
+  if (
+      total_updates != requested_step
+      or optimizer_step != requested_step
+      or rollout_step > total_updates
+      or not optimizer_counts
+      or any(
+          not isinstance(name, str)
+          or not name.startswith('optimizer.')
+          or type(value) is not int
+          or value != requested_step
+          for name, value in optimizer_counts.items()
+      )
+  ):
+    raise RuntimeError('checkpoint counters do not match the requested step.')
 
 
 def _bucket(uri: str) -> str:
@@ -328,31 +674,70 @@ def _validate_shard(
   }
 
 
+def _validate_shard_marker_set(
+    root: str, step: int, expected_count: int
+) -> None:
+  prefix = f'{root}/step_{step:04d}'
+  pattern = re.compile(
+      rf'^{re.escape(prefix)}/shard_(\d{{5}})/_SUCCESS$'
+  )
+  listed = _list(f'{prefix}/shard_*/_SUCCESS')
+  shard_ids: list[int] = []
+  malformed = []
+  for uri in listed:
+    match = pattern.fullmatch(uri)
+    if match is None:
+      malformed.append(uri)
+    else:
+      shard_ids.append(int(match.group(1)))
+  expected = set(range(expected_count))
+  actual = set(shard_ids)
+  extra = sorted(actual - expected)
+  if malformed or extra or len(shard_ids) != len(actual):
+    raise RuntimeError(
+        'unexpected shard success markers: '
+        f'malformed={malformed[:20]} extra={extra[:20]}.'
+    )
+
+
 def validate(args) -> None:
   root = args.gcs_output.rstrip('/')
   if not _exists(f'{root}/eval_manifest.json'):
     raise IncompleteOutput(f'missing run manifest: {root}/eval_manifest.json')
   run = _manifest(f'{root}/eval_manifest.json')
-  _validate_regions(run, root)
+  expected_run_path = _arg(args, 'expected_run_manifest')
+  expected_step_path = _arg(args, 'expected_step_manifest')
+  if bool(expected_run_path) != bool(expected_step_path):
+    raise RuntimeError(
+        '--expected-run-manifest and --expected-step-manifest are required '
+        'together.'
+    )
+  if expected_run_path:
+    expected_run = _local_manifest(expected_run_path)
+    if run != expected_run:
+      raise RuntimeError(
+          'stored run manifest does not match the current evaluator request.'
+      )
+  _validate_run_manifest(run, args=args, root=root)
   step_prefix = f'{root}/step_{args.step:04d}'
   if not _exists(f'{step_prefix}/eval_manifest.json'):
     raise IncompleteOutput(
         f'missing checkpoint manifest: {step_prefix}/eval_manifest.json'
     )
   step = _manifest(f'{step_prefix}/eval_manifest.json')
-  if (
-      step.get('run_fingerprint') != run.get('evaluation_fingerprint')
-      or step.get('checkpoint_step') != args.step
-      or run.get('task') != args.task
-  ):
-    raise RuntimeError('run and checkpoint manifests are incompatible.')
-  if args.source_revision and (
-      run.get('source', {}).get('git_revision') != args.source_revision
-  ):
-    raise RuntimeError('output source revision does not match this launcher.')
-  for section in ('dataset_identity', 'sampling', 'sharding'):
-    if not isinstance(run.get(section), Mapping):
-      raise RuntimeError(f'run manifest is missing {section}.')
+  if expected_step_path:
+    expected_step = _local_manifest(expected_step_path)
+    if step != expected_step:
+      raise RuntimeError(
+          'stored checkpoint manifest does not match the current evaluator '
+          'request.'
+      )
+  _validate_step_manifest(step, run=run, requested_step=args.step)
+  _expect(
+      step.get('checkpoint_fingerprint'),
+      _arg(args, 'checkpoint_fingerprint'),
+      location='checkpoint_fingerprint',
+  )
   try:
     num_documents = int(run['dataset_identity']['num_documents'])
     num_candidates = int(run['sampling']['num_candidates'])
@@ -367,6 +752,7 @@ def validate(args) -> None:
   ):
     raise RuntimeError('run manifest has impossible evaluation dimensions.')
   fingerprint = step['evaluation_fingerprint']
+  _validate_shard_marker_set(root, args.step, shard_stop)
 
   if args.expected_shards is not None:
     if args.expected_shards != shard_stop:
@@ -423,6 +809,30 @@ def _parse_args():
   parser.add_argument('--task', choices=('chartqa', 'docvqa'), required=True)
   parser.add_argument('--source-revision')
   parser.add_argument('--expected-shards', type=int)
+  parser.add_argument('--expected-run-manifest')
+  parser.add_argument('--expected-step-manifest')
+  parser.add_argument('--dataset')
+  parser.add_argument('--dataset-config')
+  parser.add_argument('--dataset-split')
+  parser.add_argument('--dataset-files')
+  parser.add_argument('--model-dir')
+  parser.add_argument('--model-fingerprint')
+  parser.add_argument('--checkpoint-dir')
+  parser.add_argument('--checkpoint-fingerprint')
+  parser.add_argument('--candidate-seed-step', type=int)
+  parser.add_argument('--num-candidates', type=int)
+  parser.add_argument('--candidate-batch-size', type=int)
+  parser.add_argument('--scalar-rollout-lanes', type=int)
+  parser.add_argument('--max-new-tokens', type=int)
+  parser.add_argument('--prompt-length', type=int)
+  parser.add_argument('--cache-size', type=int)
+  parser.add_argument('--image-size', type=int)
+  parser.add_argument('--image-long-edge', type=int)
+  parser.add_argument('--total-shards', type=int)
+  parser.add_argument('--shard-stop', type=int)
+  parser.add_argument('--worker-count', type=int)
+  parser.add_argument('--runtime-fingerprint')
+  parser.add_argument('--tpu-region')
   return parser.parse_args()
 
 

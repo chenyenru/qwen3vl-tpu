@@ -23,6 +23,16 @@ import numpy as np
 REPORT_PREFIX = 'QWEN3VL_PREFLIGHT_JSON='
 COLLECTIVE_PREFIX = 'QWEN3VL_PREFLIGHT_COLLECTIVE='
 FINGERPRINT_PREFIX = 'QWEN3VL_PREFLIGHT_FINGERPRINT='
+REQUIRED_DISTRIBUTION_VERSIONS = {
+    # Resume/rewind behavior and Run.step semantics are verified against this
+    # SDK version. Drift here can silently fork or overlap training history.
+    'wandb': '0.28.0',
+}
+RUNTIME_SUBMODULES = {
+    # Vanilla training imports Tunix. The retained vLLM and tpu-inference
+    # submodules are provenance-only and must not block this acceptance gate.
+    'vendor/tunix': ('tunix/',),
+}
 
 
 def _run(repo: Path, *command: str) -> str:
@@ -102,21 +112,37 @@ def _submodule_runtime_identity(
 
 def _source_identity(repo: Path) -> dict[str, Any]:
   status = _run(
-      repo, 'git', 'status', '--porcelain=v1', '--untracked-files=all'
+      repo,
+      'git',
+      'status',
+      '--porcelain=v1',
+      '--untracked-files=all',
+      '--ignore-submodules=all',
   )
   if status:
     raise RuntimeError(
         'Repository is not clean; production source must be committed:\n'
         f'{status[:4000]}'
     )
-  submodules = _run(repo, 'git', 'submodule', 'status', '--recursive')
-  bad_submodules = [
-      line for line in submodules.splitlines()
-      if line[:1] in ('-', '+', 'U')
-  ]
-  if bad_submodules:
-    raise RuntimeError(
-        f'Submodules are missing or do not match the gitlinks: {bad_submodules}'
+  submodule_status = []
+  runtime_submodules = {}
+  for relative_path, runtime_prefixes in RUNTIME_SUBMODULES.items():
+    line = _run(
+        repo, 'git', 'submodule', 'status', '--', relative_path
+    )
+    if not line or line[:1] in ('-', '+', 'U'):
+      raise RuntimeError(
+          'Required vanilla runtime submodule is missing or does not match '
+          f'the gitlink: {line or relative_path}'
+      )
+    submodule_status.append(line)
+    path = repo / relative_path
+    if not path.is_dir():
+      raise RuntimeError(
+          f'Required vanilla runtime submodule is missing: {path}'
+      )
+    runtime_submodules[relative_path] = _submodule_runtime_identity(
+        path, runtime_prefixes
     )
   tracked = _run(repo, 'git', 'ls-files').splitlines()
   closure = [
@@ -139,15 +165,12 @@ def _source_identity(repo: Path) -> dict[str, Any]:
     digest.update(b'\0')
     digest.update(_sha256(repo / name).encode())
     digest.update(b'\0')
-  tunix_path = repo / 'vendor' / 'tunix'
-  if not tunix_path.is_dir():
-    raise RuntimeError(f'Pinned Tunix submodule is missing: {tunix_path}')
   return {
       'git_head': _run(repo, 'git', 'rev-parse', 'HEAD'),
       'source_closure_sha256': digest.hexdigest(),
       'source_file_count': len(closure),
-      'submodules': submodules.splitlines(),
-      'tunix': _submodule_runtime_identity(tunix_path, ('tunix/',)),
+      'submodules': submodule_status,
+      'tunix': runtime_submodules['vendor/tunix'],
   }
 
 
@@ -159,7 +182,7 @@ def _import_identity(repo: Path) -> dict[str, Any]:
   for name in (
       'datasets', 'flax', 'jax', 'libtpu', 'numpy', 'optax',
       'orbax.checkpoint', 'safetensors', 'tensorstore', 'transformers',
-      'tunix', 'qwen3vl',
+      'tunix', 'wandb', 'qwen3vl', 'qwen3vl.grpo.__main__',
   ):
     module = importlib.import_module(name)
     result[name] = {
@@ -171,8 +194,16 @@ def _import_identity(repo: Path) -> dict[str, Any]:
       for name in (
           'datasets', 'flax', 'jax', 'jaxlib', 'libtpu', 'optax',
           'orbax-checkpoint', 'safetensors', 'tensorstore', 'transformers',
+          'wandb',
       )
   }
+  for distribution, expected in REQUIRED_DISTRIBUTION_VERSIONS.items():
+    actual = result['distributions'].get(distribution)
+    if actual != expected:
+      raise RuntimeError(
+          f'Unsupported {distribution} version {actual!r}; expected '
+          f'{expected!r}.'
+      )
   libtpu_library = Path(result['libtpu']['path']).parent / 'libtpu.so'
   if not libtpu_library.is_file():
     raise RuntimeError(f'libtpu shared library is missing: {libtpu_library}')
@@ -180,6 +211,7 @@ def _import_identity(repo: Path) -> dict[str, Any]:
   result['libtpu']['library_sha256'] = _sha256(libtpu_library)
   expected_roots = {
       'qwen3vl': (repo / 'qwen3vl').resolve(),
+      'qwen3vl.grpo.__main__': (repo / 'qwen3vl').resolve(),
       'tunix': (repo / 'vendor' / 'tunix' / 'tunix').resolve(),
   }
   for name, expected_root in expected_roots.items():

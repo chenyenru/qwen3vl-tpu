@@ -208,6 +208,19 @@ def test_zero_learning_rate_is_allowed_only_for_logprob_parity() -> None:
     config_lib.TrainerConfig.from_env({'QWEN3VL_LR': '0'})
 
 
+@pytest.mark.parametrize(
+    'mode',
+    ['sequence-mean-token-scale', 'sequence-mean-token-sum-norm'],
+)
+def test_unsupported_loss_aggregation_modes_fail_during_config(
+    mode: str,
+) -> None:
+  with pytest.raises(ValueError, match='Unsupported loss aggregation mode'):
+    config_lib.TrainerConfig.from_env({
+        'QWEN3VL_LOSS_AGG_MODE': mode,
+    })
+
+
 def test_forced_vision_padding_caps_are_atomic() -> None:
   config = config_lib.TrainerConfig.from_env({
       'QWEN3VL_FORCED_VISION_LENGTH': '4096',
@@ -322,7 +335,12 @@ def test_launchers_and_watchdogs_match_only_new_entrypoint() -> None:
       in chartqa_launcher
   )
   assert "python -m qwen3vl\\.grpo$" in watchdog
-  assert "python -m qwen3vl[.]grpo$" in post_eval
+  assert '/proc/[0-9]*/cmdline' in post_eval
+  assert '\\${argv[0]:-}' in post_eval
+  assert "'$VENV_PYTHON'" in post_eval
+  assert '\\${argv[2]:-}' in post_eval
+  assert "'qwen3vl.grpo'" in post_eval
+  assert 'qwen3vl-grpo-vllm' not in post_eval
   for name in config_lib.REMOVED_ENV_VARS:
     assert name not in launcher
   assert 'grpo_example' not in launcher + watchdog + post_eval
@@ -331,6 +349,10 @@ def test_launchers_and_watchdogs_match_only_new_entrypoint() -> None:
   assert 'WANDB_KEY_EXPORT' not in launcher
   assert 'WANDB_RUN_ID="${WANDB_RUN_ID:-$RUN_NAME}"' not in chartqa_launcher
   assert 'WANDB_RESUME="${WANDB_RESUME:-allow}"' not in chartqa_launcher
+  assert (
+      'JAX_ENABLE_COMPILATION_CACHE="${JAX_ENABLE_COMPILATION_CACHE:-false}"'
+      in launcher
+  )
   assert 'grpo_multihost_preflight.py --emit' in launcher
   assert 'grpo_multihost_preflight.py --collective' in launcher
   assert launcher.index('grpo_multihost_preflight.py --emit') < launcher.index(

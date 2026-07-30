@@ -6,7 +6,7 @@
 - `gcloud` authentication and SSH access to every worker.
 - A GCS bucket in the same region as the TPU.
 - The bucket mounted with gcsfuse on every worker.
-- A clean, exact repository SHA with initialized submodules.
+- A clean, exact repository SHA with the Tunix submodule initialized.
 - Model and dataset files staged on every worker.
 
 ```bash
@@ -14,7 +14,7 @@ cp config.example.sh config.sh
 $EDITOR config.sh
 source ./config.sh
 export REPO_REF="$(git rev-parse HEAD)"
-git submodule update --init --recursive
+git submodule update --init vendor/tunix vendor/tpu-vero-eval
 bash scripts/setup_env.sh
 bash scripts/00_download_model.sh
 bash scripts/01_stage_model.sh
@@ -77,7 +77,7 @@ The checked-in launcher runs the repository preflight before training.
 | Bucket region differs from TPU | Use a same-region bucket; do not mirror data |
 | gcsfuse path is empty after reboot | Remount it on that worker |
 | Source hashes differ | Redeploy the exact committed SHA to every worker |
-| Submodule is empty | Run `git submodule update --init --recursive` |
+| Tunix submodule is empty | Run `git submodule update --init vendor/tunix` |
 | One worker fails the collective probe | Do not launch; repair or replace it |
 
 Next: [vanilla GRPO](03-rl-vanilla.md) or
