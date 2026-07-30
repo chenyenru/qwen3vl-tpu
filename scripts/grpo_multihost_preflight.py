@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib
+import importlib.metadata
 import json
 import os
 from pathlib import Path
@@ -152,14 +153,26 @@ def _import_identity(repo: Path) -> dict[str, Any]:
       'python_version': '.'.join(map(str, sys.version_info[:3])),
   }
   for name in (
-      'datasets', 'jax', 'flax', 'optax', 'orbax.checkpoint', 'tunix',
-      'qwen3vl',
+      'datasets', 'flax', 'jax', 'libtpu', 'numpy', 'optax',
+      'orbax.checkpoint', 'safetensors', 'transformers', 'tunix', 'qwen3vl',
   ):
     module = importlib.import_module(name)
     result[name] = {
         'path': os.path.realpath(module.__file__ or ''),
         'version': getattr(module, '__version__', None),
     }
+  result['distributions'] = {
+      name: importlib.metadata.version(name)
+      for name in (
+          'datasets', 'flax', 'jax', 'jaxlib', 'libtpu', 'optax',
+          'orbax-checkpoint', 'safetensors', 'transformers',
+      )
+  }
+  libtpu_library = Path(result['libtpu']['path']).parent / 'libtpu.so'
+  if not libtpu_library.is_file():
+    raise RuntimeError(f'libtpu shared library is missing: {libtpu_library}')
+  result['libtpu']['library_size'] = libtpu_library.stat().st_size
+  result['libtpu']['library_sha256'] = _sha256(libtpu_library)
   expected_roots = {
       'qwen3vl': (repo / 'qwen3vl').resolve(),
       'tunix': (repo / 'vendor' / 'tunix' / 'tunix').resolve(),
@@ -233,6 +246,14 @@ def _model_identity(model_dir: Path) -> dict[str, Any]:
   weights = sorted(model_dir.glob('*.safetensors'))
   if not weights:
     raise RuntimeError(f'No safetensors weights found under {model_dir}')
+  metadata_files = [
+      path
+      for path in model_dir.iterdir()
+      if path.is_file()
+      and path.suffix.lower() in (
+          '.json', '.jinja', '.model', '.py', '.tiktoken', '.txt'
+      )
+  ]
   return {
       'path': str(model_dir),
       'config_sha256': _sha256(required),
@@ -249,6 +270,7 @@ def _model_identity(model_dir: Path) -> dict[str, Any]:
           }
           for path in weights
       ],
+      'metadata': _file_set_identity(model_dir, metadata_files),
   }
 
 
