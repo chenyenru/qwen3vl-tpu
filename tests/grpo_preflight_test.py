@@ -166,6 +166,64 @@ def test_dataset_artifact_change_changes_fingerprint(tmp_path: Path) -> None:
   )
 
 
+def test_transport_report_compacts_large_file_inventories() -> None:
+  files = [
+      {
+          'name': f'default/ocdbt.process_0/d/{index:08d}',
+          'size': 2_000_000_000,
+          'sha256': f'{index:064x}',
+      }
+      for index in range(1_000)
+  ]
+  report = {
+      'schema_version': 2,
+      'host': 'worker-0',
+      'fingerprint': 'f' * 64,
+      'runtime_fingerprint': 'r' * 64,
+      'checks': {'wandb_auth': {'configured': True, 'required': True}},
+      'comparable': {
+          'source': {'git_head': 'a' * 40},
+          'checkpoint': {
+              'payload': {
+                  'file_count': len(files),
+                  'sha256': 'c' * 64,
+                  'files': files,
+              },
+          },
+      },
+      'errors': [],
+  }
+
+  encoded = preflight.encode_transport_report(report)
+  decoded = json.loads(encoded.removeprefix(preflight.REPORT_PREFIX))
+
+  assert preflight.MAX_TRANSPORT_REPORT_BYTES < 32 * 1024
+  assert len(encoded.encode()) <= preflight.MAX_TRANSPORT_REPORT_BYTES
+  assert decoded['fingerprint'] == report['fingerprint']
+  assert decoded['runtime_fingerprint'] == report['runtime_fingerprint']
+  assert decoded['comparable']['checkpoint']['payload'] == {
+      'file_count': 1_000,
+      'sha256': 'c' * 64,
+  }
+  assert 'files' in report['comparable']['checkpoint']['payload']
+
+
+def test_transport_report_rejects_oversized_compacted_payload() -> None:
+  report = {
+      'errors': ['x' * preflight.MAX_TRANSPORT_REPORT_BYTES],
+  }
+  with pytest.raises(RuntimeError, match='safe SSH transport limit'):
+    preflight.encode_transport_report(report)
+
+
+def test_compare_reports_rejects_truncated_json_cleanly(tmp_path: Path) -> None:
+  reports = tmp_path / 'workers.log'
+  reports.write_text(preflight.REPORT_PREFIX + '{"host":"worker-0"')
+
+  with pytest.raises(RuntimeError, match='truncated or invalid JSON'):
+    preflight.compare_reports(reports, expected_workers=1)
+
+
 def _fake_checkpoint(root: Path, *, process_count: int = 2) -> Path:
   checkpoint = root / 'checkpoints'
   checkpoint.mkdir()

@@ -25,6 +25,9 @@ import numpy as np
 REPORT_PREFIX = 'QWEN3VL_PREFLIGHT_JSON='
 COLLECTIVE_PREFIX = 'QWEN3VL_PREFLIGHT_COLLECTIVE='
 FINGERPRINT_PREFIX = 'QWEN3VL_PREFLIGHT_FINGERPRINT='
+# TPU-VM SSH can truncate or interleave very long output lines. Keep each
+# worker's single-line report comfortably below that transport boundary.
+MAX_TRANSPORT_REPORT_BYTES = 24 * 1024
 REQUIRED_DISTRIBUTION_VERSIONS = {
     # Resume/rewind behavior and Run.step semantics are verified against this
     # SDK version. Drift here can silently fork or overlap training history.
@@ -82,6 +85,38 @@ def _file_set_identity(root: Path, files: list[Path]) -> dict[str, Any]:
       'sha256': digest.hexdigest(),
       'files': rows,
   }
+
+
+def _compact_transport_value(value: Any) -> Any:
+  """Drop verbose file inventories after their aggregate hash is computed."""
+  if isinstance(value, dict):
+    is_file_identity = (
+        isinstance(value.get('files'), list)
+        and isinstance(value.get('file_count'), int)
+        and isinstance(value.get('sha256'), str)
+    )
+    return {
+        key: _compact_transport_value(item)
+        for key, item in value.items()
+        if not (is_file_identity and key == 'files')
+    }
+  if isinstance(value, list):
+    return [_compact_transport_value(item) for item in value]
+  return value
+
+
+def encode_transport_report(report: dict[str, Any]) -> str:
+  """Encode one bounded report without weakening its full fingerprints."""
+  compact = _compact_transport_value(report)
+  payload = json.dumps(
+      compact, sort_keys=True, separators=(',', ':'), allow_nan=False
+  )
+  encoded = REPORT_PREFIX + payload
+  if len(encoded.encode()) > MAX_TRANSPORT_REPORT_BYTES:
+    raise RuntimeError(
+        'Compacted preflight report exceeds the safe SSH transport limit.'
+    )
+  return encoded
 
 
 def _submodule_runtime_identity(
@@ -910,7 +945,12 @@ def compare_reports(path: Path, expected_workers: int) -> None:
   for line in path.read_text(encoding='utf-8').splitlines():
     marker = line.find(REPORT_PREFIX)
     if marker >= 0:
-      reports.append(json.loads(line[marker + len(REPORT_PREFIX):]))
+      try:
+        reports.append(json.loads(line[marker + len(REPORT_PREFIX):]))
+      except json.JSONDecodeError:
+        raise RuntimeError(
+            'Worker preflight report is truncated or invalid JSON.'
+        ) from None
   if len(reports) != expected_workers:
     raise RuntimeError(
         f'Expected {expected_workers} worker reports, found {len(reports)}.'
@@ -1037,10 +1077,7 @@ def main() -> None:
   missing = [name for name in required if getattr(args, name) is None]
   if missing:
     raise SystemExit(f'--emit is missing required arguments: {missing}')
-  print(
-      REPORT_PREFIX
-      + json.dumps(build_report(args), sort_keys=True, allow_nan=False)
-  )
+  print(encode_transport_report(build_report(args)))
 
 
 if __name__ == '__main__':
