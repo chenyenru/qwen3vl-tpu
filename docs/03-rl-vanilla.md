@@ -7,8 +7,8 @@ Supported GRPO uses the pure-JAX vanilla rollout.
 - Complete [multihost setup and safety checks](00-prerequisites.md).
 - Stage the Qwen3-VL model and training dataset locally on every worker.
 - Keep a persistent Jobman hold running for the TPU.
-- When using W&B, authenticate through worker 0's `~/.netrc`. Do not export an
-  API key in the launch shell.
+- For online W&B, authenticate every worker through `~/.netrc`. Do not export
+  an API key in the launch shell.
 
 ## Command
 

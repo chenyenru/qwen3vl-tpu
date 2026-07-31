@@ -482,6 +482,7 @@ def test_launcher_never_embeds_wandb_api_key_in_remote_payload(
   capture = tmp_path / 'gcloud.txt'
   payload = tmp_path / 'payload.sh'
   secret = 'sentinel-wandb-secret-never-log'
+  identity_secret = '/tmp/sentinel-wandb-identity-token-never-log'
   result = subprocess.run(
       ['bash', str(launcher)],
       check=True,
@@ -494,12 +495,14 @@ def test_launcher_never_embeds_wandb_api_key_in_remote_payload(
           'GCLOUD_CAPTURE': str(capture),
           'GCLOUD_PAYLOAD': str(payload),
           'WANDB_API_KEY': secret,
+          'WANDB_IDENTITY_TOKEN_FILE': identity_secret,
           'WANDB_PROJECT': 'project with space',
           'WANDB_ENTITY': 'entity',
           'WANDB_MODE': 'online',
           'WANDB_RUN_ID': 'fixed-run-id',
           'WANDB_RESUME': 'must',
           'QWEN3VL_ROLLOUT_ENGINE': 'vanilla',
+          'QWEN3VL_WANDB': '1',
           'QWEN3VL_START_GRPOMON': '0',
           'QWEN3VL_CKPT_DIR': str(tmp_path / 'checkpoints'),
           'JAX_COMPILATION_CACHE_DIR': str(tmp_path / 'jax-cache'),
@@ -511,9 +514,11 @@ def test_launcher_never_embeds_wandb_api_key_in_remote_payload(
       result.stdout + result.stderr + capture.read_text() + payload.read_text()
   )
   assert secret not in generated
+  assert identity_secret not in generated
   assert 'WANDB_API_KEY=<unset>' in capture.read_text()
+  assert '--require-wandb-auth' in capture.read_text()
   payload_text = payload.read_text()
-  assert 'unset WANDB_API_KEY' in payload_text
+  assert 'unset WANDB_API_KEY WANDB_IDENTITY_TOKEN_FILE' in payload_text
   assert (
       'unset WANDB_PROJECT WANDB_ENTITY WANDB_MODE WANDB_RUN_ID WANDB_RESUME'
       in payload_text

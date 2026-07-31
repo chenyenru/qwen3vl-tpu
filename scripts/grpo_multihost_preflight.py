@@ -8,6 +8,7 @@ import hashlib
 import importlib
 import importlib.metadata
 import json
+import netrc
 import os
 from pathlib import Path
 import socket
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 from typing import Any
+from urllib.parse import urlsplit
 
 import numpy as np
 
@@ -221,6 +223,55 @@ def _import_identity(repo: Path) -> dict[str, Any]:
           f'{name} imports from {imported}, expected checkout {expected_root}.'
       )
   return result
+
+
+def _wandb_auth_identity(required: bool) -> dict[str, bool]:
+  """Verify secret-safe W&B authentication on every possible primary host."""
+  if not required:
+    return {'required': False, 'configured': False}
+  netrc_path = Path(
+      os.environ.get('NETRC', str(Path.home() / '.netrc'))
+  ).expanduser()
+  try:
+    netrc_stat = netrc_path.stat()
+  except OSError:
+    raise RuntimeError(
+        'W&B online mode requires a readable credential file on every '
+        'worker.'
+    ) from None
+  mode = stat.S_IMODE(netrc_stat.st_mode)
+  if (
+      not netrc_path.is_file()
+      or netrc_path.is_symlink()
+      or netrc_stat.st_uid != os.getuid()
+      or not mode & stat.S_IRUSR
+      or mode & 0o077
+  ):
+    raise RuntimeError(
+        'W&B credential files must be regular, owned by the worker user, '
+        'owner-readable, and inaccessible to group and other users.'
+    )
+  try:
+    from wandb.sdk.lib import wbauth
+    base_url = os.environ.get('WANDB_BASE_URL', 'https://api.wandb.ai')
+    machine = urlsplit(base_url).netloc
+    credentials = netrc.netrc(str(netrc_path)).authenticators(machine)
+    password = credentials[2] if credentials else None
+    if password:
+      # Validate the format without logging or returning the credential.
+      wbauth.AuthApiKey(host=base_url, api_key=password)
+    configured = bool(password)
+  except Exception:
+    raise RuntimeError(
+        'Could not resolve valid W&B authentication from this worker.'
+    ) from None
+  if not configured:
+    raise RuntimeError(
+        'W&B online mode requires authentication on every worker because '
+        'JAX process 0 is not tied to TPU VM worker 0. Configure a non-env '
+        'credential such as ~/.netrc on every worker.'
+    )
+  return {'required': True, 'configured': True}
 
 
 def _dataset_identity(
@@ -788,6 +839,11 @@ def build_report(args: argparse.Namespace) -> dict[str, Any]:
   errors = []
   if not dataset_cache.is_dir():
     errors.append(f'dataset cache is missing: {dataset_cache}')
+  checks = {
+      # Operational readiness must not alter the immutable training/source
+      # fingerprint. A continuation may intentionally disable W&B.
+      'wandb_auth': _wandb_auth_identity(args.require_wandb_auth),
+  }
   comparable: dict[str, Any] = {
       'source': _source_identity(repo),
       'imports': _import_identity(repo),
@@ -843,6 +899,7 @@ def build_report(args: argparse.Namespace) -> dict[str, Any]:
       'runtime_fingerprint': hashlib.sha256(
           runtime_canonical.encode()
       ).hexdigest(),
+      'checks': checks,
       'comparable': comparable,
       'errors': errors,
   }
@@ -952,6 +1009,7 @@ def parser() -> argparse.ArgumentParser:
   result.add_argument('--checkpoint-dir', type=Path)
   result.add_argument('--checkpoint-step', type=int)
   result.add_argument('--checkpoint-destination', type=Path)
+  result.add_argument('--require-wandb-auth', action='store_true')
   return result
 
 

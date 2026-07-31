@@ -32,6 +32,81 @@ def test_preflight_pins_wandb_resume_semantics_and_imports_entrypoint() -> None:
   assert "'--ignore-submodules=all'" in source
 
 
+def test_wandb_auth_identity_reads_netrc_without_serializing_key(
+    tmp_path: Path, monkeypatch
+) -> None:
+  secret = 'a' * 40
+  netrc = tmp_path / 'wandb.netrc'
+  netrc.write_text(
+      'machine api.wandb.ai login test-user password ' + secret + '\n'
+  )
+  netrc.chmod(0o600)
+  monkeypatch.setenv('NETRC', str(netrc))
+  monkeypatch.delenv('WANDB_API_KEY', raising=False)
+
+  identity = preflight._wandb_auth_identity(required=True)
+
+  assert identity == {'required': True, 'configured': True}
+  assert secret not in json.dumps(identity)
+  assert preflight._wandb_auth_identity(required=False) == {
+      'required': False,
+      'configured': False,
+  }
+
+
+def test_wandb_auth_identity_rejects_unsafe_or_invalid_netrc(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+  netrc = tmp_path / 'wandb.netrc'
+  netrc.write_text(
+      'machine api.wandb.ai login test-user password invalid-secret\n'
+  )
+  netrc.chmod(0o600)
+  monkeypatch.setenv('NETRC', str(netrc))
+
+  with pytest.raises(RuntimeError, match='valid W&B authentication') as error:
+    preflight._wandb_auth_identity(required=True)
+  assert 'invalid-secret' not in str(error.value)
+
+  parse_secret = 'never-log-malformed-netrc-secret'
+  netrc.write_text(
+      'machine api.wandb.ai login test-user password '
+      + parse_secret
+      + ' unexpected-token\n'
+  )
+  with pytest.raises(RuntimeError, match='valid W&B authentication') as error:
+    preflight._wandb_auth_identity(required=True)
+  captured = capsys.readouterr()
+  assert parse_secret not in str(error.value)
+  assert parse_secret not in captured.out
+  assert parse_secret not in captured.err
+
+  netrc.write_text(
+      'machine api.wandb.ai login test-user password ' + ('b' * 40) + '\n'
+  )
+  netrc.chmod(0o644)
+  with pytest.raises(RuntimeError, match='inaccessible'):
+    preflight._wandb_auth_identity(required=True)
+
+  netrc.unlink()
+  with pytest.raises(RuntimeError, match='every worker'):
+    preflight._wandb_auth_identity(required=True)
+
+
+def test_wandb_auth_check_is_not_part_of_runtime_fingerprint() -> None:
+  source = _SCRIPT.read_text()
+  checks = source.index("'checks': checks")
+  comparable = source.index("'comparable': comparable")
+  assert checks < comparable
+  build_report = source[source.index('def build_report'):source.index(
+      'def compare_reports'
+  )]
+  comparable_block = build_report[
+      build_report.index('comparable:'):build_report.index('canonical =')
+  ]
+  assert "'wandb_auth'" not in comparable_block
+
+
 def _git(repo: Path, *args: str) -> None:
   subprocess.run(
       ['git', *args],

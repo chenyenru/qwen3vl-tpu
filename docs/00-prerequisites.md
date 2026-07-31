@@ -8,6 +8,8 @@
 - The bucket mounted with gcsfuse on every worker.
 - A clean, exact repository SHA with the Tunix submodule initialized.
 - Model and dataset files staged on every worker.
+- For online W&B, an owner-only W&B credential file on every worker
+  (`~/.netrc` by default). JAX process 0 is not tied to TPU VM worker 0.
 
 ```bash
 cp config.example.sh config.sh
@@ -61,6 +63,8 @@ manifest on every worker. A missing file, dirty checkout, import mismatch, or
 checksum mismatch blocks launch.
 
 The checked-in launcher runs the repository preflight before training.
+It checks W&B authentication without printing or forwarding the API key.
+Environment API keys and identity-token files are not forwarded.
 
 ## Expected result
 

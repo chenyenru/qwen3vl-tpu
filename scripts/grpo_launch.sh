@@ -37,8 +37,12 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/config.sh"
 # that worker's ~/.netrc; no gcloud, preflight, monitor, or trainer command
 # may inherit a credential from the launch shell.
 if [ -n "${WANDB_API_KEY:-}" ]; then
-  echo "[grpo] WANDB_API_KEY is not forwarded; using worker-0 ~/.netrc"
+  echo "[grpo] WANDB_API_KEY is not forwarded; using worker credential files"
   unset WANDB_API_KEY
+fi
+if [ -n "${WANDB_IDENTITY_TOKEN_FILE:-}" ]; then
+  echo "[grpo] WANDB_IDENTITY_TOKEN_FILE is not forwarded"
+  unset WANDB_IDENTITY_TOKEN_FILE
 fi
 
 ENGINE="${QWEN3VL_ROLLOUT_ENGINE:-vanilla}"
@@ -150,7 +154,14 @@ PREFLIGHT_RESUME_ARGS=""
 if [ -n "${QWEN3VL_RESUME_FROM:-}" ]; then
   PREFLIGHT_RESUME_ARGS="--checkpoint-dir '${QWEN3VL_RESUME_FROM}' --checkpoint-step '${QWEN3VL_RESUME_FROM_STEP:-}'"
 fi
+PREFLIGHT_WANDB_ARGS=""
+case "${QWEN3VL_WANDB:-0}:${WANDB_MODE:-online}" in
+  1:online|true:online|True:online|1:shared|true:shared|True:shared)
+    PREFLIGHT_WANDB_ARGS="--require-wandb-auth"
+    ;;
+esac
 PREFLIGHT_CMD="set -euo pipefail; cd '${REPO_DIR}'; \
+  unset WANDB_API_KEY WANDB_IDENTITY_TOKEN_FILE; \
   export HF_HUB_OFFLINE=1; export HF_DATASETS_OFFLINE=1; \
   '${VENV_PYTHON}' scripts/grpo_multihost_preflight.py --emit \
   --repo '${REPO_DIR}' --model-dir '${QWEN3VL_MODEL_DIR}' \
@@ -161,7 +172,8 @@ PREFLIGHT_CMD="set -euo pipefail; cd '${REPO_DIR}'; \
   --dataset-split '${QWEN3VL_DATASET_SPLIT}' \
   --dataset-cache '${HF_DATASETS_CACHE}' \
   --process-count '${NUM_WORKERS}' --chips-per-host '${CHIPS_PER_HOST}' \
-  --mesh-shape '${QWEN3VL_MESH_SHAPE}' ${PREFLIGHT_RESUME_ARGS}"
+  --mesh-shape '${QWEN3VL_MESH_SHAPE}' ${PREFLIGHT_RESUME_ARGS} \
+  ${PREFLIGHT_WANDB_ARGS}"
 PREFLIGHT_SHELL="$(printf 'bash -lc %q' "$PREFLIGHT_CMD")"
 PREFLIGHT_REPORT="$LOCAL_LOG_DIR/preflight_workers.log"
 echo "[preflight] comparing source, environment, model, data, checkpoint, topology, and mounts"
@@ -368,7 +380,7 @@ for name in \
 done
 REMOTE_CMD="set -uo pipefail; \
   unset QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE; \
-  unset WANDB_API_KEY; \
+  unset WANDB_API_KEY WANDB_IDENTITY_TOKEN_FILE; \
   unset WANDB_PROJECT WANDB_ENTITY WANDB_MODE WANDB_RUN_ID WANDB_RESUME; \
   if [ ! -r '${QWEN3VL_MODEL_DIR}/config.json' ]; then echo '[grpo] model config preflight failed: ${QWEN3VL_MODEL_DIR}' >&2; exit 2; fi; \
   if [ ! -r '${QWEN3VL_MODEL_DIR}/model.safetensors.index.json' ] && [ ! -r '${QWEN3VL_MODEL_DIR}/model.safetensors' ]; then echo '[grpo] model weights preflight failed: ${QWEN3VL_MODEL_DIR}' >&2; exit 2; fi; \
