@@ -354,9 +354,22 @@ for name in \
     echo "[grpo] ${name}=${!name}"
   fi
 done
+WANDB_OPTIONAL_EXPORTS=""
+for name in \
+  WANDB_PROJECT \
+  WANDB_ENTITY \
+  WANDB_MODE \
+  WANDB_RUN_ID \
+  WANDB_RESUME; do
+  if [ -n "${!name:-}" ]; then
+    printf -v WANDB_QUOTED_VALUE '%q' "${!name}"
+    WANDB_OPTIONAL_EXPORTS="${WANDB_OPTIONAL_EXPORTS} export ${name}=${WANDB_QUOTED_VALUE};"
+  fi
+done
 REMOTE_CMD="set -uo pipefail; \
   unset QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE; \
   unset WANDB_API_KEY; \
+  unset WANDB_PROJECT WANDB_ENTITY WANDB_MODE WANDB_RUN_ID WANDB_RESUME; \
   if [ ! -r '${QWEN3VL_MODEL_DIR}/config.json' ]; then echo '[grpo] model config preflight failed: ${QWEN3VL_MODEL_DIR}' >&2; exit 2; fi; \
   if [ ! -r '${QWEN3VL_MODEL_DIR}/model.safetensors.index.json' ] && [ ! -r '${QWEN3VL_MODEL_DIR}/model.safetensors' ]; then echo '[grpo] model weights preflight failed: ${QWEN3VL_MODEL_DIR}' >&2; exit 2; fi; \
   export TUNIX_JAX_DISTRIBUTED_AUTO_INIT=1; \
@@ -402,11 +415,7 @@ REMOTE_CMD="set -uo pipefail; \
   export QWEN3VL_WANDB='${QWEN3VL_WANDB:-0}'; \
   export QWEN3VL_WANDB_ENTROPY_EVERY_N_ROLLOUTS='${QWEN3VL_WANDB_ENTROPY_EVERY_N_ROLLOUTS:-10}'; \
   export QWEN3VL_WANDB_REWIND='${QWEN3VL_WANDB_REWIND:-0}'; \
-  export WANDB_PROJECT='${WANDB_PROJECT:-}'; \
-  export WANDB_ENTITY='${WANDB_ENTITY:-}'; \
-  export WANDB_MODE='${WANDB_MODE:-}'; \
-  export WANDB_RUN_ID='${WANDB_RUN_ID:-}'; \
-  export WANDB_RESUME='${WANDB_RESUME:-}'; \
+  ${WANDB_OPTIONAL_EXPORTS} \
   export RUN_NAME='${RUN_NAME:-qwen3vl-grpo}'; \
   export QWEN3VL_RUN_ID='${QWEN3VL_RUN_ID}'; \
   export QWEN3VL_RUN_SAFE='${RUN_SAFE}'; \

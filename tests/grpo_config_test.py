@@ -344,7 +344,19 @@ def test_launchers_and_watchdogs_match_only_new_entrypoint() -> None:
   for name in config_lib.REMOVED_ENV_VARS:
     assert name not in launcher
   assert 'grpo_example' not in launcher + watchdog + post_eval
-  assert "export WANDB_RESUME='${WANDB_RESUME:-}';" in launcher
+  assert (
+      'unset WANDB_PROJECT WANDB_ENTITY WANDB_MODE WANDB_RUN_ID WANDB_RESUME;'
+      in launcher
+  )
+  assert 'WANDB_OPTIONAL_EXPORTS' in launcher
+  for name in (
+      'WANDB_PROJECT',
+      'WANDB_ENTITY',
+      'WANDB_MODE',
+      'WANDB_RUN_ID',
+      'WANDB_RESUME',
+  ):
+    assert f"export {name}='${{{name}:-}}';" not in launcher
   assert "export QWEN3VL_WANDB_REWIND=" in launcher
   assert 'WANDB_KEY_EXPORT' not in launcher
   assert 'WANDB_RUN_ID="${WANDB_RUN_ID:-$RUN_NAME}"' not in chartqa_launcher
@@ -482,6 +494,11 @@ def test_launcher_never_embeds_wandb_api_key_in_remote_payload(
           'GCLOUD_CAPTURE': str(capture),
           'GCLOUD_PAYLOAD': str(payload),
           'WANDB_API_KEY': secret,
+          'WANDB_PROJECT': 'project with space',
+          'WANDB_ENTITY': 'entity',
+          'WANDB_MODE': 'online',
+          'WANDB_RUN_ID': 'fixed-run-id',
+          'WANDB_RESUME': 'must',
           'QWEN3VL_ROLLOUT_ENGINE': 'vanilla',
           'QWEN3VL_START_GRPOMON': '0',
           'QWEN3VL_CKPT_DIR': str(tmp_path / 'checkpoints'),
@@ -495,7 +512,25 @@ def test_launcher_never_embeds_wandb_api_key_in_remote_payload(
   )
   assert secret not in generated
   assert 'WANDB_API_KEY=<unset>' in capture.read_text()
-  assert 'unset WANDB_API_KEY' in payload.read_text()
+  payload_text = payload.read_text()
+  assert 'unset WANDB_API_KEY' in payload_text
+  assert (
+      'unset WANDB_PROJECT WANDB_ENTITY WANDB_MODE WANDB_RUN_ID WANDB_RESUME'
+      in payload_text
+  )
+  for name in (
+      'WANDB_PROJECT',
+      'WANDB_ENTITY',
+      'WANDB_MODE',
+      'WANDB_RUN_ID',
+      'WANDB_RESUME',
+  ):
+    assert f"export {name}=''" not in payload_text
+  assert r'export WANDB_PROJECT=project\ with\ space;' in payload_text
+  assert 'export WANDB_ENTITY=entity;' in payload_text
+  assert 'export WANDB_MODE=online;' in payload_text
+  assert 'export WANDB_RUN_ID=fixed-run-id;' in payload_text
+  assert 'export WANDB_RESUME=must;' in payload_text
 
 
 def test_post_rollout_barrier_precedes_first_global_collective() -> None:
