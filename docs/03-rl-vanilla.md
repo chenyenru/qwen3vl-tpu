@@ -33,6 +33,24 @@ fail-closed preflight before model loading.
 [Launcher defaults](../scripts/grpo_launch.sh) and the
 [configuration contract](../qwen3vl/grpo/config.py) are the source of truth.
 
+The former semantics switch, completion-count mini-batch alias, `MultiSteps`
+gradient-accumulation knob, and partial-resume controls have been removed;
+setting one of those legacy environment variables is an error.
+
+ChartQA reward mixing uses one literal alpha:
+
+```text
+answer contribution = (1 - alpha) * binary_answer_score
+format contribution = alpha * binary_format_score
+total reward = answer contribution + format contribution
+```
+
+Set alpha with `QWEN3VL_REWARD_ALPHA` in `[0,1]`. For example, `0.2` gives
+an exact 80% answer / 20% format mixture. The former
+`QWEN3VL_FORMAT_REWARD` control is rejected because it multiplied a scorer
+whose native positive value was already `0.1`, making its effective scale
+ambiguous.
+
 ### Resume
 
 ```bash

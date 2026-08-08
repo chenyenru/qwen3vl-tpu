@@ -602,7 +602,9 @@ def initialize_wandb(
           ),
           'replicate_prompts': config.replicate_prompts,
           'checkpoint_every_n_optimizer_steps': config.ckpt_every_n_steps,
-          'format_reward_weight': config.format_reward_weight,
+          'reward_alpha': config.reward_alpha,
+          'answer_reward_weight': 1.0 - config.reward_alpha,
+          'format_reward_weight': config.reward_alpha,
           'max_new_tokens': config.max_new_tokens,
           'max_seq_len': config.max_seq_len,
           'train_seq_len_buckets': list(config.train_seq_len_buckets),
@@ -1139,6 +1141,7 @@ def _put_summary(out: dict[str, float], prefix: str, values: Any) -> None:
 def aggregate_rollout_metrics(
     *,
     rewards: Any,
+    raw_answer_rewards: Any,
     answer_rewards: Any,
     raw_format_rewards: Any,
     weighted_format_rewards: Any,
@@ -1152,6 +1155,7 @@ def aggregate_rollout_metrics(
   """Create canonical Tunix/TRL rollout metrics from global host data."""
   out: dict[str, float] = {}
   _put_summary(out, 'reward', rewards)
+  _put_summary(out, 'reward/answer_raw', raw_answer_rewards)
   _put_summary(out, 'reward/answer', answer_rewards)
   _put_summary(out, 'reward/format_raw', raw_format_rewards)
   _put_summary(out, 'reward/format_weighted', weighted_format_rewards)
@@ -1205,6 +1209,9 @@ def aggregate_rollout_metrics(
     out[f'actor_critic/score/{suffix}'] = out[f'reward/{suffix}']
     out[f'actor_critic/rewards/answer/{suffix}'] = out[
         f'reward/answer/{suffix}'
+    ]
+    out[f'actor_critic/rewards/answer_raw/{suffix}'] = out[
+        f'reward/answer_raw/{suffix}'
     ]
     out[f'actor_critic/rewards/format/{suffix}'] = out[
         f'reward/format_weighted/{suffix}'

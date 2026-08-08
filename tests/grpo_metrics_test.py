@@ -12,6 +12,7 @@ from qwen3vl.grpo import training
 def test_global_rollout_aggregation_and_cumulative_timing() -> None:
   metrics = tracking.aggregate_rollout_metrics(
       rewards=[0.0, 1.0, 2.0, 3.0],
+      raw_answer_rewards=[0.0, 1.0, 1.0, 1.0],
       answer_rewards=[0.0, 1.0, 1.0, 2.0],
       raw_format_rewards=[0.0, 1.0, 1.0, 1.0],
       weighted_format_rewards=[0.0, 0.1, 0.1, 0.1],
@@ -35,11 +36,13 @@ def test_global_rollout_aggregation_and_cumulative_timing() -> None:
   assert metrics['timing/total_step_sec'] == 10.0
   assert metrics['throughput/completion_tokens_per_sec'] == 2.0
   assert metrics['actor_critic/score/mean'] == metrics['reward/mean']
+  assert metrics['reward/answer_raw/mean'] == 0.75
 
 
 def test_no_terminated_completions_is_well_defined() -> None:
   metrics = tracking.aggregate_rollout_metrics(
-      rewards=[0.0, 0.0], answer_rewards=[0.0, 0.0],
+      rewards=[0.0, 0.0], raw_answer_rewards=[0.0, 0.0],
+      answer_rewards=[0.0, 0.0],
       raw_format_rewards=[0.0, 0.0], weighted_format_rewards=[0.0, 0.0],
       advantages=[0.0, 0.0], group_reward_stds=[0.0],
       completion_lengths=[8, 8], terminated=[False, False],

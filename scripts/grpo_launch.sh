@@ -16,6 +16,7 @@
 #   QWEN3VL_TRAIN_SEQ_LEN_BUCKETS=auto|1024,1536,...,<MAX_SEQ_LEN>
 #   QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE=6144,17152  (diagnostic-only)
 #   QWEN3VL_MAX_STEPS=4               QWEN3VL_LR=1e-6             QWEN3VL_GRAD_CLIP=0
+#   QWEN3VL_REWARD_ALPHA=0.2          (answer=1-alpha, format=alpha)
 #   QWEN3VL_DISABLE_CHECKPOINTS=0      (smoke wrapper forces this to 1)
 #   QWEN3VL_WANDB_ENTROPY_EVERY_N_ROLLOUTS=10  (0 disables sampled entropy)
 #   QWEN3VL_OVERFIT=0                 QWEN3VL_MAX_NEW_TOKENS=128  QWEN3VL_MAX_IMAGE_SIZE=512
@@ -74,7 +75,12 @@ QWEN3VL_CLIP_EPS_LOW="${QWEN3VL_CLIP_EPS_LOW:-0.2}"
 QWEN3VL_CLIP_EPS_HIGH="${QWEN3VL_CLIP_EPS_HIGH:-$QWEN3VL_CLIP_EPS_LOW}"
 QWEN3VL_KL_COEFF="${QWEN3VL_KL_COEFF:-0.04}"
 QWEN3VL_LOSS_AGG_MODE="${QWEN3VL_LOSS_AGG_MODE:-sequence-mean-token-mean}"
-QWEN3VL_FORMAT_REWARD="${QWEN3VL_FORMAT_REWARD:-0.1}"
+legacy_format_reward_var=QWEN3VL_FORMAT_"REWARD"
+if [[ -v $legacy_format_reward_var ]]; then
+  echo "[grpo] the legacy format-reward control was removed; set QWEN3VL_REWARD_ALPHA in [0,1]" >&2
+  exit 2
+fi
+QWEN3VL_REWARD_ALPHA="${QWEN3VL_REWARD_ALPHA:-0.2}"
 QWEN3VL_MAX_STEPS="${QWEN3VL_MAX_STEPS:-4}"
 QWEN3VL_CKPT_EVERY_N_STEPS="${QWEN3VL_CKPT_EVERY_N_STEPS:-2}"
 QWEN3VL_DISABLE_CHECKPOINTS="${QWEN3VL_DISABLE_CHECKPOINTS:-0}"
@@ -128,7 +134,7 @@ echo "[grpo] semantics=tunix-v1  iterations=$QWEN3VL_NUM_ITERATIONS  loss_agg=$Q
 echo "[grpo] N_prompts=$QWEN3VL_NUM_PROMPTS  G=$QWEN3VL_NUM_GENERATIONS  steps=$QWEN3VL_MAX_STEPS  lr=$QWEN3VL_LR  clip=$QWEN3VL_GRAD_CLIP  overfit=${QWEN3VL_OVERFIT:-0}"
 echo "[grpo] forced_vision_padding length=${QWEN3VL_FORCED_VISION_LENGTH:-off} windows=${QWEN3VL_FORCED_VISION_WINDOWS:-off} hw=${QWEN3VL_FORCED_VISION_HW:-off}"
 echo "[grpo] lr_warmup_steps=${QWEN3VL_LR_WARMUP_STEPS:-0}  kl_coeff=$QWEN3VL_KL_COEFF  clip_eps=[$QWEN3VL_CLIP_EPS_LOW,$QWEN3VL_CLIP_EPS_HIGH]  train_micro_batch_global=${QWEN3VL_TRAIN_MICRO_BATCH_SIZE:-all-prompts}"
-echo "[grpo] format_reward_weight=$QWEN3VL_FORMAT_REWARD  run_id=$QWEN3VL_RUN_ID  wandb_id=${WANDB_RUN_ID:-auto}  wandb_resume=${WANDB_RESUME:-auto-safe}"
+echo "[grpo] reward_alpha=$QWEN3VL_REWARD_ALPHA  answer_weight=1-alpha  format_weight=alpha  run_id=$QWEN3VL_RUN_ID  wandb_id=${WANDB_RUN_ID:-auto}  wandb_resume=${WANDB_RESUME:-auto-safe}"
 echo "[grpo] ckpt=$QWEN3VL_CKPT_DIR"
 echo "[grpo] checkpointing_disabled=$QWEN3VL_DISABLE_CHECKPOINTS"
 echo "[grpo] ssh_batch_size=$QWEN3VL_SSH_BATCH_SIZE"
@@ -408,7 +414,7 @@ REMOTE_CMD="set -uo pipefail; \
   export QWEN3VL_CLIP_EPS_HIGH='${QWEN3VL_CLIP_EPS_HIGH}'; \
   export QWEN3VL_KL_COEFF='${QWEN3VL_KL_COEFF}'; \
   export QWEN3VL_LOSS_AGG_MODE='${QWEN3VL_LOSS_AGG_MODE}'; \
-  export QWEN3VL_FORMAT_REWARD='${QWEN3VL_FORMAT_REWARD}'; \
+  export QWEN3VL_REWARD_ALPHA='${QWEN3VL_REWARD_ALPHA}'; \
   export QWEN3VL_LR_WARMUP_STEPS='${QWEN3VL_LR_WARMUP_STEPS:-0}'; \
   export QWEN3VL_MAX_STEPS='${QWEN3VL_MAX_STEPS}'; \
   export QWEN3VL_CKPT_EVERY_N_STEPS='${QWEN3VL_CKPT_EVERY_N_STEPS}'; \

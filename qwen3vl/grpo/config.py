@@ -16,6 +16,7 @@ DEFAULT_SYSTEM_PROMPT = (
 )
 
 REMOVED_ENV_VARS = frozenset({
+    'QWEN3VL_FORMAT_REWARD',
     'QWEN3VL_GRPO_SEMANTICS',
     'QWEN3VL_MINI_BATCH_SIZE',
     'QWEN3VL_GRAD_ACCUM_STEPS',
@@ -175,7 +176,7 @@ class TrainerConfig:
   clip_eps_high: float
   kl_coeff: float
   loss_agg_mode: str
-  format_reward_weight: float
+  reward_alpha: float
   train_micro_batch_size: int | None
   completion_micro_batch_size: int
   data_shuffle_seed: int | None
@@ -305,7 +306,7 @@ class TrainerConfig:
         clip_eps_high=clip_high,
         kl_coeff=float(env.get('QWEN3VL_KL_COEFF', '0.04')),
         loss_agg_mode=loss_agg_mode,
-        format_reward_weight=float(env.get('QWEN3VL_FORMAT_REWARD', '0.1')),
+        reward_alpha=float(env.get('QWEN3VL_REWARD_ALPHA', '0.2')),
         train_micro_batch_size=_optional_int(
             env, 'QWEN3VL_TRAIN_MICRO_BATCH_SIZE'
         ),
@@ -476,8 +477,8 @@ class TrainerConfig:
           'for log-probability parity diagnostics); grad clip and warmup must '
           'be non-negative.'
       )
-    if self.format_reward_weight < 0:
-      raise ValueError('QWEN3VL_FORMAT_REWARD must be non-negative.')
+    if not 0 <= self.reward_alpha <= 1:
+      raise ValueError('QWEN3VL_REWARD_ALPHA must be between 0 and 1.')
     if self.loss_agg_mode not in SUPPORTED_LOSS_AGG_MODES:
       raise ValueError(
           f'Unsupported loss aggregation mode: {self.loss_agg_mode!r}.'

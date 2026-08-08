@@ -27,6 +27,7 @@ def test_defaults_are_fixed_tunix_v1() -> None:
   assert config.clip_eps_high == 0.2
   assert config.kl_coeff == 0.04
   assert config.loss_agg_mode == 'sequence-mean-token-mean'
+  assert config.reward_alpha == 0.2
   assert not config.gradient_diagnostics_enabled
   assert not config.replicate_prompts
   assert not config.vllm_global_mesh
@@ -38,6 +39,18 @@ def test_defaults_are_fixed_tunix_v1() -> None:
   assert not config.wandb_entity_explicit
   assert config.wandb_mode == 'online'
   assert not config.wandb_mode_explicit
+
+
+def test_reward_alpha_parses_and_is_bounded() -> None:
+  config = config_lib.TrainerConfig.from_env({
+      'QWEN3VL_REWARD_ALPHA': '0.2',
+  })
+  assert config.reward_alpha == 0.2
+  for value in ('-0.01', '1.01'):
+    with pytest.raises(ValueError, match='between 0 and 1'):
+      config_lib.TrainerConfig.from_env({
+          'QWEN3VL_REWARD_ALPHA': value,
+      })
 
 
 def test_sequence_length_buckets_parse_auto_and_explicit() -> None:

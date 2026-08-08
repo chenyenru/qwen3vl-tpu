@@ -71,7 +71,7 @@ CLIP_EPS_LOW = CONFIG.clip_eps_low
 CLIP_EPS_HIGH = CONFIG.clip_eps_high
 KL_COEFF = CONFIG.kl_coeff
 LOSS_AGG_MODE = CONFIG.loss_agg_mode
-FORMAT_REWARD_WEIGHT = CONFIG.format_reward_weight
+REWARD_ALPHA = CONFIG.reward_alpha
 TRAIN_MICRO_BATCH_SIZE = CONFIG.train_micro_batch_size
 COMPLETION_MICRO_BATCH_SIZE = CONFIG.completion_micro_batch_size
 DATA_SHUFFLE_SEED = CONFIG.data_shuffle_seed
@@ -575,7 +575,9 @@ def main():
           'learning_rate': CONFIG.learning_rate,
           'grad_clip': CONFIG.grad_clip,
           'lr_warmup_steps': CONFIG.lr_warmup_steps,
-          'format_reward_weight': FORMAT_REWARD_WEIGHT,
+          'reward_alpha': REWARD_ALPHA,
+          'answer_reward_weight': 1.0 - REWARD_ALPHA,
+          'format_reward_weight': REWARD_ALPHA,
           'step_interpretation': 'optimizer-updates',
       },
       mutable={
@@ -857,9 +859,10 @@ def main():
           ROLLOUT_PROMPT_LEN,
       )
 
-    # 4. Score. Keep the answer reward at its native scale and apply the
-    # configurable weight to the format reward contribution.
+    # 4. Score. Alpha is a convex mixture of unit-scale binary rewards:
+    # answer=(1-alpha)*answer_score and format=alpha*format_score.
     (
+        raw_answer_rewards,
         answer_rewards,
         raw_format_rewards,
         format_rewards,
@@ -868,13 +871,17 @@ def main():
         questions,
         rollout_out.text,
         labels,
-        FORMAT_REWARD_WEIGHT,
+        REWARD_ALPHA,
     )
     if step == 1 and is_primary:
       logger.info(
-          '[reward] raw_format_unique=%s format_reward_weight=%.4g',
+          '[reward] raw_answer_unique=%s raw_format_unique=%s alpha=%.4g '
+          'answer_weight=%.4g format_weight=%.4g',
+          np.unique(raw_answer_rewards).tolist(),
           np.unique(raw_format_rewards).tolist(),
-          FORMAT_REWARD_WEIGHT,
+          REWARD_ALPHA,
+          1.0 - REWARD_ALPHA,
+          REWARD_ALPHA,
       )
     completion_lengths = np.asarray(
         [len(tokens) for tokens in rollout_out.tokens], dtype=np.float32
@@ -903,7 +910,9 @@ def main():
         batch,
         prompt_strs,
         rollout_out.text,
+        raw_answer_rewards,
         answer_rewards,
+        raw_format_rewards,
         format_rewards,
         rewards,
     )
@@ -1447,6 +1456,7 @@ def main():
               tracking.pack_train_records(local_train_records)
           ),
           'rewards': jnp.asarray(rewards),
+          'raw_answer_rewards': jnp.asarray(raw_answer_rewards),
           'answer_rewards': jnp.asarray(answer_rewards),
           'raw_format_rewards': jnp.asarray(raw_format_rewards),
           'weighted_format_rewards': jnp.asarray(format_rewards),
@@ -1510,6 +1520,9 @@ def main():
     if WANDB_ENABLED and is_primary and wandb is not None:
       rollout_metrics = tracking.aggregate_rollout_metrics(
           rewards=np.asarray(gathered_metrics['rewards']).reshape(-1),
+          raw_answer_rewards=np.asarray(
+              gathered_metrics['raw_answer_rewards']
+          ).reshape(-1),
           answer_rewards=np.asarray(
               gathered_metrics['answer_rewards']
           ).reshape(-1),

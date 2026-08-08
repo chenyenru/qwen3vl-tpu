@@ -54,6 +54,31 @@ def test_load_hf_dataset_uses_load_from_disk_for_saved_dataset(
   assert data_lib._load_hf_dataset(str(tmp_path), 'train') is expected
 
 
+def test_reward_alpha_is_literal_answer_format_mixture() -> None:
+  (
+      raw_answer,
+      weighted_answer,
+      raw_format,
+      weighted_format,
+      total,
+  ) = data_lib.score_completions(
+      ['q'] * 4,
+      [
+          '<think>reason</think><answer>5</answer>',
+          '<think>reason</think><answer>wrong</answer>',
+          '5',
+          'wrong',
+      ],
+      [['5']] * 4,
+      reward_alpha=0.2,
+  )
+  np.testing.assert_array_equal(raw_answer, [1.0, 0.0, 1.0, 0.0])
+  np.testing.assert_allclose(weighted_answer, [0.8, 0.0, 0.8, 0.0])
+  np.testing.assert_array_equal(raw_format, [1.0, 1.0, 0.0, 0.0])
+  np.testing.assert_allclose(weighted_format, [0.2, 0.2, 0.0, 0.0])
+  np.testing.assert_allclose(total, [1.0, 0.2, 0.8, 0.0])
+
+
 def test_compute_advantages_matches_tunix() -> None:
   rewards = np.array([0.0, 0.5, 1.0, 1.5, 3.0, 3.0, 5.0, 7.0])
   np.testing.assert_allclose(

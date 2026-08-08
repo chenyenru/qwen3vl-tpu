@@ -117,21 +117,27 @@ def score_completions(
     questions: Sequence[str],
     completions: Sequence[str],
     labels: Sequence[Sequence[str]],
-    format_reward_weight: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-  """Return answer, raw-format, weighted-format, and combined rewards."""
-  answer_rewards = np.asarray(
+    reward_alpha: float,
+) -> tuple[
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+]:
+  """Return raw/weighted answer, raw/weighted format, and total rewards."""
+  raw_answer_rewards = np.asarray(
       chartqa_reward.check_answer(
-          prompts=questions, completions=completions, label=labels
+          prompts=questions, completions=completions, label=labels, r=1.0
       ),
       dtype=np.float32,
   )
   raw_format_rewards = np.asarray(
-      chartqa_reward.check_format(prompts=questions, completions=completions),
+      chartqa_reward.check_format(
+          prompts=questions, completions=completions, r=1.0
+      ),
       dtype=np.float32,
   )
-  format_rewards = format_reward_weight * raw_format_rewards
+  answer_rewards = (1.0 - reward_alpha) * raw_answer_rewards
+  format_rewards = reward_alpha * raw_format_rewards
   return (
+      raw_answer_rewards,
       answer_rewards,
       raw_format_rewards,
       format_rewards,
@@ -145,7 +151,9 @@ def dump_step_samples(
     batch: list[dict[str, Any]],
     prompt_texts: list[str],
     completions: list[str],
+    raw_answer_rewards: np.ndarray,
     answer_rewards: np.ndarray,
+    raw_format_rewards: np.ndarray,
     format_rewards: np.ndarray,
     rewards: np.ndarray,
 ) -> None:
@@ -165,7 +173,9 @@ def dump_step_samples(
           {
               'generation_index': generation_index,
               'text': completions[index],
+              'answer_reward_raw': float(raw_answer_rewards[index]),
               'answer_reward': float(answer_rewards[index]),
+              'format_reward_raw': float(raw_format_rewards[index]),
               'format_reward': float(format_rewards[index]),
               'reward': float(rewards[index]),
           }
