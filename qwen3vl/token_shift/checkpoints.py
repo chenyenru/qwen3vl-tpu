@@ -9,7 +9,70 @@ from typing import Any, Mapping
 
 from flax import nnx
 import jax
+from jax._src import distributed as jax_distributed
 import orbax.checkpoint as ocp
+
+
+def initialize_distributed(
+    expected_process_count: int,
+    *,
+    timeout_seconds: int = 600,
+) -> int:
+  """Initialize PJRT before Orbax and return its canonical process index."""
+  if not jax.distributed.is_initialized():
+    jax.distributed.initialize(initialization_timeout=timeout_seconds)
+  observed_count = jax.process_count()
+  observed_index = jax.process_index()
+  if observed_count != expected_process_count:
+    raise ValueError(
+        'JAX distributed process count differs from the requested shard count: '
+        f'{observed_count} != {expected_process_count}.'
+    )
+  if not 0 <= observed_index < observed_count:
+    raise ValueError(f'invalid JAX process index {observed_index}/{observed_count}.')
+  return observed_index
+
+
+def finalize_distributed(
+    barrier_key: str,
+    *,
+    timeout_seconds: int = 1800,
+) -> None:
+  """Wait on the host coordination service, then shut JAX down together.
+
+  A device collective is deliberately not used here: workers score independent
+  trajectories and can finish many minutes apart. Dispatching a cross-host
+  device collective while a straggler is still executing host-local inference
+  can wedge its TPU queue. The coordination-service barrier is host-only and
+  makes every process enter JAX's shutdown barrier at approximately the same
+  time.
+  """
+  if not jax.distributed.is_initialized():
+    return
+  wait_at_host_barrier(barrier_key, timeout_seconds=timeout_seconds)
+  jax.distributed.shutdown()
+
+
+def wait_at_host_barrier(
+    barrier_key: str,
+    *,
+    timeout_seconds: int = 1800,
+) -> None:
+  """Synchronize distributed hosts without dispatching a TPU collective.
+
+  This is required between host-local eager inference and a subsequent device
+  collective. A fast host must not enqueue that collective while a slow host
+  still has local inference in flight, or the slow host's TPU queue can wedge
+  behind the pending collective.
+  """
+  if not jax.distributed.is_initialized() or jax.process_count() <= 1:
+    return
+  client = jax_distributed.global_state.client
+  if client is None:
+    raise RuntimeError(
+        f'distributed client is unavailable before barrier {barrier_key!r}.'
+    )
+  client.wait_at_barrier(barrier_key, timeout_seconds * 1000)
 
 
 def _sha256_file(path: Path) -> str:

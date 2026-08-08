@@ -6,13 +6,14 @@ import hashlib
 import json
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import pyarrow
 
 from qwen3vl.token_shift.metrics import DEFAULT_TOP_KS
 
@@ -20,6 +21,7 @@ from qwen3vl.token_shift.metrics import DEFAULT_TOP_KS
 PAPER_URL = 'https://arxiv.org/html/2603.22446'
 BASE_ACCURACY = 92 / 389
 GRPO_ACCURACY = 149 / 389
+EVOLUTION_STEPS = (10, 20, 30, 40)
 
 
 def _sha256(path: Path) -> str:
@@ -301,6 +303,7 @@ This is a descriptive same-prefix analysis following [Sparse but Critical]({PAPE
 - Fraction of positions with truncated `JS > 0.1`: `{high_js:.2%}`.
 - Top-1 identity changed at `{tokens['top1_changed'].mean():.2%}` of positions.
 - Mean response length: `{trajectories['response_length'].mean():.1f}` tokens; median `{trajectories['response_length'].median():.0f}`.
+- Base-vs-itself identity-control maximum JS: `{input_manifest['base_vs_base_js_max']:.3g}`; independent base-copy TPU/BF16 control maximum: `{input_manifest['independent_base_copy_js_max']:.3g}`.
 
 The CSV tables contain token- and sequence-balanced position summaries, entropy bins, top-k overlap, exact base ranks for GRPO's top three tokens, base-probability promotion CDF inputs, correctness splits, question-type splits, and token-identity summaries. The raw per-token table remains the authoritative analysis source.
 """
@@ -326,6 +329,11 @@ The CSV tables contain token- and sequence-balanced position summaries, entropy 
       'tokens': int(len(tokens)),
       'base_accuracy': BASE_ACCURACY,
       'grpo_accuracy': GRPO_ACCURACY,
+      'report_dependencies': {
+          'matplotlib': matplotlib.__version__,
+          'pandas': pd.__version__,
+          'pyarrow': pyarrow.__version__,
+      },
       'input_token_parquet': str(token_parquet),
       'input_token_parquet_sha256': _sha256(token_parquet),
       'input_manifest': input_manifest,
@@ -334,6 +342,231 @@ The CSV tables contain token- and sequence-balanced position summaries, entropy 
       },
   }
   manifest_path = output_dir / 'audit_manifest.json'
+  manifest_path.write_text(
+      json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + '\n',
+      encoding='utf-8',
+  )
+  return manifest
+
+
+def _validate_evolution_inputs(
+    checkpoint_parquets: Mapping[int, Path],
+    merge_manifests: Mapping[int, Mapping[str, Any]],
+) -> dict[int, pd.DataFrame]:
+  if tuple(sorted(checkpoint_parquets)) != EVOLUTION_STEPS:
+    raise ValueError(f'evolution requires checkpoints {EVOLUTION_STEPS}.')
+  if tuple(sorted(merge_manifests)) != EVOLUTION_STEPS:
+    raise ValueError(f'evolution requires manifests {EVOLUTION_STEPS}.')
+  frames = {}
+  alignment_columns = [
+      'doc_id', 'source_id', 'trajectory_id', 'position', 'response_length',
+      'token_id', 'prompt_image_sha256', 'question_type', 'full_correct',
+  ]
+  reference_alignment = None
+  trajectory_hashes = set()
+  model_identities = set()
+  for step in EVOLUTION_STEPS:
+    manifest = merge_manifests[step]
+    if int(manifest.get('checkpoint_step', -1)) != step:
+      raise ValueError(f'checkpoint {step} has a mismatched merge manifest.')
+    if int(manifest.get('documents', -1)) != 389:
+      raise ValueError(f'checkpoint {step} does not cover 389 documents.')
+    trajectory_hashes.add(str(manifest.get('trajectory_input_sha256')))
+    model_identities.add(json.dumps(
+        manifest.get('model_identity'), sort_keys=True
+    ))
+    frame = pd.read_parquet(checkpoint_parquets[step]).sort_values(
+        ['doc_id', 'position'], kind='stable'
+    ).reset_index(drop=True)
+    missing = sorted(set(alignment_columns + [
+        'checkpoint_step', 'js_full', 'js_truncated', 'base_entropy',
+        'grpo_entropy', 'top1_changed', 'nucleus_covered',
+    ]) - set(frame.columns))
+    if missing:
+      raise ValueError(f'checkpoint {step} is missing columns: {missing}.')
+    if frame['doc_id'].nunique() != 389:
+      raise ValueError(f'checkpoint {step} token rows omit documents.')
+    if set(frame['checkpoint_step'].unique().tolist()) != {step}:
+      raise ValueError(f'checkpoint {step} token rows have wrong step labels.')
+    if not frame['nucleus_covered'].all():
+      raise ValueError(f'checkpoint {step} has an uncovered top-p nucleus.')
+    numeric = frame.select_dtypes(include=[np.number])
+    if not np.isfinite(numeric.to_numpy(dtype=np.float64)).all():
+      raise ValueError(f'checkpoint {step} has a non-finite token metric.')
+    alignment = frame[alignment_columns]
+    if reference_alignment is None:
+      reference_alignment = alignment
+    elif not reference_alignment.equals(alignment):
+      raise ValueError(
+          f'checkpoint {step} is not aligned to the same exact trajectories.'
+      )
+    frames[step] = frame
+  if len(trajectory_hashes) != 1 or len(model_identities) != 1:
+    raise ValueError('evolution inputs do not share trajectory/model identity.')
+  return frames
+
+
+def _evolution_summary(frames: Mapping[int, pd.DataFrame]) -> pd.DataFrame:
+  reference_high = frames[40]['js_truncated'].to_numpy(dtype=np.float64) > 0.1
+  rows = []
+  for step in EVOLUTION_STEPS:
+    frame = frames[step]
+    truncated = frame['js_truncated'].to_numpy(dtype=np.float64)
+    full = frame['js_full'].to_numpy(dtype=np.float64)
+    high = truncated > 0.1
+    intersection = int(np.sum(high & reference_high))
+    union = int(np.sum(high | reference_high))
+    high_count = int(np.sum(high))
+    reference_count = int(np.sum(reference_high))
+    rows.append({
+        'checkpoint_step': step,
+        'tokens': len(frame),
+        'js_full_mean': float(np.mean(full)),
+        'js_full_p95': float(np.quantile(full, 0.95)),
+        'js_truncated_mean': float(np.mean(truncated)),
+        'js_truncated_p50': float(np.quantile(truncated, 0.50)),
+        'js_truncated_p90': float(np.quantile(truncated, 0.90)),
+        'js_truncated_p95': float(np.quantile(truncated, 0.95)),
+        'js_truncated_p99': float(np.quantile(truncated, 0.99)),
+        'js_gt_0_1_count': high_count,
+        'js_gt_0_1_fraction': float(np.mean(high)),
+        'top1_changed_fraction': float(frame['top1_changed'].mean()),
+        'high_js_intersection_with_step40': intersection,
+        'high_js_union_with_step40': union,
+        'high_js_jaccard_with_step40': intersection / union if union else 1.0,
+        'step40_high_js_coverage': (
+            intersection / reference_count if reference_count else 1.0
+        ),
+        'current_high_js_retained_at_step40': (
+            intersection / high_count if high_count else 1.0
+        ),
+    })
+  return pd.DataFrame(rows)
+
+
+def _plot_evolution(
+    summary: pd.DataFrame,
+    png_path: Path,
+    pdf_path: Path,
+) -> None:
+  figure, axes = plt.subplots(1, 3, figsize=(15, 4.5), constrained_layout=True)
+  steps = summary['checkpoint_step']
+  for percentile in ('p90', 'p95', 'p99'):
+    axes[0].plot(
+        steps, summary[f'js_truncated_{percentile}'], marker='o',
+        label=percentile,
+    )
+  axes[0].set(
+      title='Truncated-JS percentile evolution', xlabel='Checkpoint update',
+      ylabel='JS (nats)', xticks=EVOLUTION_STEPS,
+  )
+  axes[0].legend()
+  axes[1].plot(
+      steps, summary['js_gt_0_1_fraction'], marker='o', color='#3366aa'
+  )
+  axes[1].set(
+      title='Sparse high-shift positions', xlabel='Checkpoint update',
+      ylabel='Fraction with JS > 0.1', xticks=EVOLUTION_STEPS, ylim=(0, None),
+  )
+  axes[2].bar(
+      steps.astype(str), summary['high_js_jaccard_with_step40'],
+      color='#55a868',
+  )
+  axes[2].set(
+      title='Overlap with checkpoint 40', xlabel='Checkpoint update',
+      ylabel='Jaccard of JS > 0.1 positions', ylim=(0, 1.05),
+  )
+  figure.suptitle(
+      'ChartQAPro LR 3e-5 checkpoint evolution on checkpoint-40 trajectories',
+      fontsize=14,
+  )
+  metadata = {
+      'Title': 'ChartQAPro token-shift checkpoint evolution',
+      'Author': 'qwen3vl-token-shift',
+      'CreationDate': None,
+      'ModDate': None,
+  }
+  figure.savefig(png_path, dpi=180, metadata={'Software': 'qwen3vl-token-shift'})
+  figure.savefig(pdf_path, metadata=metadata)
+  plt.close(figure)
+
+
+def build_checkpoint_evolution_report(
+    checkpoint_parquets: Mapping[int, Path],
+    output_dir: Path,
+    *,
+    merge_manifests: Mapping[int, Mapping[str, Any]],
+) -> dict[str, Any]:
+  """Build the versioned full descriptive checkpoint-evolution report."""
+  output_dir.mkdir(parents=True, exist_ok=True)
+  frames = _validate_evolution_inputs(checkpoint_parquets, merge_manifests)
+  summary = _evolution_summary(frames)
+  summary_name = 'checkpoint_evolution_summary.csv'
+  _write_csv(summary, output_dir / summary_name)
+  rows = []
+  for row in summary.itertuples(index=False):
+    rows.append(
+        f'| {row.checkpoint_step} | {row.js_truncated_mean:.6f} | '
+        f'{row.js_truncated_p95:.6f} | {row.js_truncated_p99:.6f} | '
+        f'{row.js_gt_0_1_fraction:.2%} | '
+        f'{row.high_js_jaccard_with_step40:.3f} |'
+    )
+  markdown = f"""# ChartQAPro token-shift full descriptive report v1
+
+This version appends checkpoint evolution to the audited base-vs-final quick report, following [Sparse but Critical]({PAPER_URL}). Every distribution is teacher-forced on the same existing LR `3e-5` checkpoint-40 greedy trajectories. This is descriptive and **does not** make a causal recovery claim.
+
+## Accuracy context
+
+- Base full-correct accuracy: `{BASE_ACCURACY:.2%}` (`92/389`).
+- Checkpoint-40 full-correct accuracy: `{GRPO_ACCURACY:.2%}` (`149/389`).
+- Paired improvement: `{GRPO_ACCURACY - BASE_ACCURACY:+.2%}`.
+
+## Base-vs-final result
+
+Checkpoint 40 has mean/median truncated JS `{summary.loc[summary.checkpoint_step == 40, 'js_truncated_mean'].iloc[0]:.6f}` / `{summary.loc[summary.checkpoint_step == 40, 'js_truncated_p50'].iloc[0]:.6f}` nats. Its p95/p99 are `{summary.loc[summary.checkpoint_step == 40, 'js_truncated_p95'].iloc[0]:.6f}` / `{summary.loc[summary.checkpoint_step == 40, 'js_truncated_p99'].iloc[0]:.6f}`, and `{summary.loc[summary.checkpoint_step == 40, 'js_gt_0_1_fraction'].iloc[0]:.2%}` of positions exceed JS 0.1.
+
+## Checkpoint evolution
+
+| checkpoint | mean JS | p95 JS | p99 JS | JS > 0.1 | Jaccard with step 40 |
+|---:|---:|---:|---:|---:|---:|
+{chr(10).join(rows)}
+
+The summary CSV also reports p50/p90, full-distribution JS, top-1 changes, intersection/union counts, coverage of checkpoint-40 high-shift positions, and retention of each earlier checkpoint's high-shift positions at checkpoint 40. The aligned per-token Parquets remain authoritative.
+"""
+  markdown_name = 'full_descriptive_report_v1.md'
+  png_name = 'checkpoint_evolution.png'
+  pdf_name = 'checkpoint_evolution.pdf'
+  (output_dir / markdown_name).write_text(markdown, encoding='utf-8')
+  _plot_evolution(summary, output_dir / png_name, output_dir / pdf_name)
+  artifact_names = (summary_name, markdown_name, png_name, pdf_name)
+  manifest = {
+      'report_schema_version': 1,
+      'report_kind': 'chartqapro_full_descriptive_checkpoint_evolution',
+      'report_version': 1,
+      'conditioning': 'lr3e5_checkpoint_40_greedy_trajectories',
+      'causal_claims_allowed': False,
+      'checkpoint_steps': list(EVOLUTION_STEPS),
+      'documents': 389,
+      'tokens_per_checkpoint': int(len(frames[40])),
+      'base_accuracy': BASE_ACCURACY,
+      'grpo_accuracy': GRPO_ACCURACY,
+      'input_parquet_sha256': {
+          str(step): _sha256(checkpoint_parquets[step])
+          for step in EVOLUTION_STEPS
+      },
+      'input_merge_manifest_sha256': {
+          str(step): hashlib.sha256(
+              (json.dumps(
+                  merge_manifests[step], sort_keys=True, allow_nan=False
+              ) + '\n').encode()
+          ).hexdigest()
+          for step in EVOLUTION_STEPS
+      },
+      'artifacts_sha256': {
+          name: _sha256(output_dir / name) for name in artifact_names
+      },
+  }
+  manifest_path = output_dir / 'evolution_audit_manifest.json'
   manifest_path.write_text(
       json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + '\n',
       encoding='utf-8',

@@ -13,11 +13,13 @@ zone=${ZONE:-us-east5-a}
 workers=${NUM_WORKERS:-16}
 repo_dir=${REPO_DIR:-/home/rebecca/worktrees/qwen3vl-chartqapro-sweep}
 gcs_bucket=${GCS_BUCKET:-gs://rebecca_east5}
-run_id=${RUN_ID:-chartqapro_token_shift_quick_lr3e5_step40_$(date -u +%Y%m%dT%H%M%SZ)}
+checkpoint_step=${CHECKPOINT_STEP:-40}
+report_mode=${REPORT_MODE:-quick}
+run_id=${RUN_ID:-chartqapro_token_shift_lr3e5_step${checkpoint_step}_$(date -u +%Y%m%dT%H%M%SZ)}
 gcs_root=${GCS_OUTPUT:-$gcs_bucket/token_shift/$run_id}
-archive=/tmp/qwen3vl_token_shift_${SOURCE_REVISION}.tar.gz
+archive=/tmp/qwen3vl_token_shift_${SOURCE_REVISION}_${run_id}.tar.gz
 runtime=/tmp/qwen3vl_token_shift_${SOURCE_REVISION}
-remote_archive=/tmp/qwen3vl_token_shift_${SOURCE_REVISION}.tar.gz
+remote_archive=/tmp/qwen3vl_token_shift_${SOURCE_REVISION}_${run_id}.tar.gz
 remote_root=/tmp/chartqapro_token_shift_quick_${run_id}
 venv=/home/rebecca/.venvs/qwen3vl-grpo-vllm
 vendor=/home/rebecca/repo/qwen3vl-tpu/vendor
@@ -29,6 +31,17 @@ raw_results=/home/rebecca/bucket/lmms_eval/chartqapro_lr_sweep_heldout_20260804/
 expected_vero=6de6554bf96b0b12563338c093694c63f78a246b
 expected_tunix=1e56a38f8ce748dee4da749df328239d1c9eb9e0
 expected_ids=3feaefd1437454c381630f6d98928c58cc8cd4703455efb75742de19cc1d7ebb
+
+case "$checkpoint_step" in 10|20|30|40) ;; *)
+  echo "checkpoint step must be one of 10,20,30,40" >&2; exit 2;;
+esac
+case "$report_mode" in quick|merge-only) ;; *)
+  echo "REPORT_MODE must be quick or merge-only" >&2; exit 2;;
+esac
+if [[ "$report_mode" == quick && "$checkpoint_step" -ne 40 ]]; then
+  echo "the accuracy-context quick report is defined only for checkpoint 40" >&2
+  exit 2
+fi
 
 if [[ "$zone" != us-east5-a || "$gcs_bucket" != gs://rebecca_east5 ]]; then
   echo "token-shift quick evaluation is pinned to us-east5-a/rebecca_east5" >&2
@@ -100,8 +113,8 @@ case \"\$mount_identity\" in
   *) echo \"unexpected bucket mount: \$mount_identity\" >&2; exit 2 ;;
 esac
 test -f '$model/config.json'
-test -f '$heldout/split_metadata.json'
-test -f '$checkpoint/40/_CHECKPOINT_METADATA'
+test -d '$dataset_cache'
+test -f '$checkpoint/$checkpoint_step/_CHECKPOINT_METADATA'
 test \"\$(find '$raw_results' -path '*/results.jsonl' -type f | wc -l)\" -eq 16
 closure=\$(cd '$runtime' && find qwen3vl scripts -type f \( -name '*.py' -o -name '*.sh' \) -print0 | sort -z | xargs -0 sha256sum | sha256sum | awk '{print \$1}')
 mkdir -p '$remote_root'
@@ -116,6 +129,26 @@ if [[ "$(grep -c '^RUNTIME_READY ' "$prepare_log")" -ne "$workers" ]]; then
 fi
 if [[ "$(grep '^RUNTIME_READY ' "$prepare_log" | sed -E 's/.*closure=([^ ]+).*/\1/' | sort -u | wc -l)" -ne 1 ]]; then
   echo "runtime source closure differs across workers" >&2
+  exit 2
+fi
+
+materialize_command="set -euo pipefail
+export PYTHONPATH='$runtime:$vendor/tpu-vero-eval:$vendor/tunix'
+export TOKEN_SHIFT_SOURCE_REVISION='$SOURCE_REVISION'
+export HF_DATASETS_OFFLINE=1 HF_HUB_OFFLINE=1
+'$venv/bin/python' '$runtime/scripts/eval_token_shifts.py' materialize-heldout \\
+  --dataset-cache '$dataset_cache' \\
+  --output-dir '$heldout'"
+materialize_log=/tmp/${run_id}_materialize.log
+gcloud alpha compute tpus tpu-vm ssh "$TPU_NAME" --zone="$zone" \
+  --worker=all --batch-size="$workers" \
+  --command="bash -lc $(printf %q "$materialize_command")" | tee "$materialize_log"
+if [[ "$(grep -c 'HELDOUT_READY' "$materialize_log")" -ne "$workers" ]]; then
+  echo "held-out split did not materialize and verify on every worker" >&2
+  exit 2
+fi
+if [[ "$(grep 'HELDOUT_READY' "$materialize_log" | sed -E 's/.*"source_ids_sha256": "([^"]+)".*/\1/' | sort -u)" != "$expected_ids" ]]; then
+  echo "held-out source-ID hash differs across workers" >&2
   exit 2
 fi
 
@@ -148,15 +181,17 @@ gcloud storage cp '$gcs_root/import/trajectories.jsonl' '$remote_root/input/traj
   --heldout-dir '$heldout' \\
   --model-dir '$model' \\
   --checkpoint-dir '$checkpoint' \\
-  --checkpoint-step 40 \\
+  --checkpoint-step '$checkpoint_step' \\
   --worker-index \"\$worker\" \\
   --worker-count '$workers' \\
-  --output-dir '$remote_root/score'
-shard=\$(printf 'shard_%05d' \"\$worker\")
+  --output-dir '$remote_root/score' \\
+  --finalization-barrier-key '${run_id}_score_artifacts_written'
+test \"\$(find '$remote_root/score' -mindepth 1 -maxdepth 1 -type d -name 'shard_*' | wc -l)\" -eq 1
+shard=\$(basename \"\$(find '$remote_root/score' -mindepth 1 -maxdepth 1 -type d -name 'shard_*')\")
 for name in token_metrics.parquet trajectory_summary.jsonl shard_manifest.json _SUCCESS; do
   gcloud storage cp '$remote_root/score/'\"\$shard/\$name\" '$gcs_root/shards/'\"\$shard/\$name\"
 done
-echo \"SHARD_UPLOADED worker=\$worker shard=\$shard\""
+echo \"SHARD_UPLOADED vm_worker=\$worker tpu_process=\${shard#shard_} shard=\$shard\""
 score_log=/tmp/${run_id}_score.log
 gcloud alpha compute tpus tpu-vm ssh "$TPU_NAME" --zone="$zone" \
   --worker=all --batch-size="$workers" \
@@ -169,6 +204,10 @@ fi
 merge_command="set -euo pipefail
 export PYTHONPATH='$runtime:$vendor/tpu-vero-eval:$vendor/tunix'
 export TOKEN_SHIFT_SOURCE_REVISION='$SOURCE_REVISION'
+if ! '$venv/bin/python' -c 'import matplotlib; assert matplotlib.__version__ == \"3.11.0\"'; then
+  /home/rebecca/.local/bin/uv pip install --python '$venv/bin/python' 'matplotlib==3.11.0'
+fi
+'$venv/bin/python' -c 'import matplotlib, pandas, pyarrow; assert matplotlib.__version__ == \"3.11.0\"; print(\"REPORT_RUNTIME_READY\", matplotlib.__version__, pandas.__version__, pyarrow.__version__)'
 mkdir -p '$remote_root/download/shards' '$remote_root/merged' '$remote_root/report' '$remote_root/report_audit'
 for worker in \$(seq 0 15); do
   shard=\$(printf 'shard_%05d' \"\$worker\")
@@ -182,6 +221,7 @@ cd '$remote_root'
   --shard-glob 'download/shards/shard_*' \\
   --expected-shards 16 \\
   --output-dir merged
+if [[ '$report_mode' == quick ]]; then
 '$venv/bin/python' '$runtime/scripts/eval_token_shifts.py' report \\
   --token-parquet merged/per_token_metrics.parquet \\
   --merge-manifest merged/merge_manifest.json \\
@@ -196,9 +236,18 @@ test \"\$first\" = \"\$second\"
 gcloud storage cp --recursive merged '$gcs_root/'
 gcloud storage cp --recursive report '$gcs_root/'
 gcloud storage cp report/audit_manifest.json '$gcs_root/_SUCCESS'
-echo \"QUICK_REPORT_COMPLETE output=$gcs_root report_audit_sha=\$first\""
+echo \"QUICK_REPORT_COMPLETE output=$gcs_root report_audit_sha=\$first\"
+else
+  gcloud storage cp --recursive merged '$gcs_root/'
+  gcloud storage cp merged/merge_manifest.json '$gcs_root/_SUCCESS'
+  echo \"FORCED_SCORE_COMPLETE checkpoint=$checkpoint_step output=$gcs_root\"
+fi"
 gcloud alpha compute tpus tpu-vm ssh "$TPU_NAME" --zone="$zone" --worker=0 \
   --command="bash -lc $(printf %q "$merge_command")"
 
 gcloud storage ls "$gcs_root/_SUCCESS" >/dev/null
-echo "ChartQAPro token-shift quick report complete: $gcs_root/report/quick_report.md"
+if [[ "$report_mode" == quick ]]; then
+  echo "ChartQAPro token-shift quick report complete: $gcs_root/report/quick_report.md"
+else
+  echo "ChartQAPro checkpoint $checkpoint_step forced scoring complete: $gcs_root/merged/per_token_metrics.parquet"
+fi

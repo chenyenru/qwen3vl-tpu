@@ -33,7 +33,6 @@ from qwen3vl import params as params_lib
 from qwen3vl.grpo import runtime as runtime_lib
 from qwen3vl.token_shift import checkpoints as checkpoint_lib
 from qwen3vl.token_shift import decoder
-from qwen3vl.token_shift import report as report_lib
 from qwen3vl.token_shift import trajectories as trajectory_lib
 from qwen3vl.utils import encode_batch, load_processor
 
@@ -248,6 +247,64 @@ def _flatten_metrics(
   return rows
 
 
+def materialize_heldout_command(args: argparse.Namespace) -> None:
+  """Materialize the deterministic seed-42 chart-disjoint held-out split."""
+  source = load_dataset(
+      args.source_dataset,
+      split=args.source_split,
+      cache_dir=args.dataset_cache,
+  )
+  train_ids, heldout_ids = trajectory_lib.data_lib.chartqapro_partition_indices(
+      source, train_fraction=args.train_fraction, seed=args.split_seed
+  )
+  if len(source) != 1948 or len(train_ids) != 1559 or len(heldout_ids) != 389:
+    raise ValueError(
+        'ChartQAPro partition cardinality changed: '
+        f'source={len(source)} train={len(train_ids)} heldout={len(heldout_ids)}.'
+    )
+  ids_hash = trajectory_lib.source_ids_hash(heldout_ids)
+  if ids_hash != trajectory_lib.EXPECTED_SOURCE_ID_HASH:
+    raise ValueError(f'ChartQAPro held-out source-ID hash changed: {ids_hash}.')
+  metadata = {
+      'dataset_id': args.source_dataset,
+      'dataset_split': args.source_split,
+      'source_rows': len(source),
+      'train_rows': len(train_ids),
+      'heldout_rows': len(heldout_ids),
+      'train_fraction': args.train_fraction,
+      'split_seed': args.split_seed,
+      'heldout_source_ids': heldout_ids,
+      'heldout_source_ids_sha256': ids_hash,
+  }
+  output_dir = Path(args.output_dir)
+  metadata_path = output_dir / 'split_metadata.json'
+  if not output_dir.exists():
+    temporary = output_dir.with_name(f'{output_dir.name}.tmp-{os.getpid()}')
+    if temporary.exists():
+      raise FileExistsError(f'stale held-out temporary directory: {temporary}.')
+    selected = source.select(heldout_ids)
+    if 'id' in selected.column_names:
+      selected = selected.remove_columns('id')
+    selected = selected.add_column('id', [str(value) for value in heldout_ids])
+    selected.save_to_disk(str(temporary))
+    _write_json(temporary / 'split_metadata.json', metadata)
+    os.replace(temporary, output_dir)
+  if not metadata_path.is_file():
+    raise FileNotFoundError(f'incomplete held-out materialization: {output_dir}.')
+  saved_metadata = json.loads(metadata_path.read_text(encoding='utf-8'))
+  if saved_metadata != metadata:
+    raise ValueError('existing held-out split metadata changed.')
+  heldout = load_from_disk(str(output_dir))
+  if len(heldout) != 389 or heldout['id'] != [str(value) for value in heldout_ids]:
+    raise ValueError('materialized held-out rows or IDs changed.')
+  print(json.dumps({
+      'status': 'HELDOUT_READY',
+      'rows': len(heldout),
+      'source_ids_sha256': ids_hash,
+      'output': str(output_dir),
+  }, sort_keys=True), flush=True)
+
+
 def import_command(args: argparse.Namespace) -> None:
   result_paths = trajectory_lib.expand_result_paths(args.results)
   documents = trajectory_lib.load_result_documents(result_paths)
@@ -297,6 +354,17 @@ def import_command(args: argparse.Namespace) -> None:
 
 
 def score_command(args: argparse.Namespace) -> None:
+  if not 0 <= args.worker_index < args.worker_count:
+    raise ValueError('worker_index must be in [0, worker_count).')
+  if not 0 <= args.control_worker_index < args.worker_count:
+    raise ValueError('control_worker_index must be in [0, worker_count).')
+  # This must precede dataset loading, mesh construction, model creation, and
+  # CheckpointManager construction.  Both PJRT and Orbax bind to the process
+  # topology on first use and cannot be initialized safely afterward.
+  vm_worker_index = args.worker_index
+  args.worker_index = checkpoint_lib.initialize_distributed(
+      args.worker_count, timeout_seconds=600
+  )
   trajectory_path = Path(args.trajectories)
   trajectories = _load_jsonl(trajectory_path)
   if len(trajectories) != 389:
@@ -306,8 +374,6 @@ def score_command(args: argparse.Namespace) -> None:
   heldout = load_from_disk(args.heldout_dir)
   if [str(value) for value in heldout['id']] != [row['source_id'] for row in trajectories]:
     raise ValueError('held-out dataset IDs differ from imported trajectories.')
-  if not 0 <= args.worker_index < args.worker_count:
-    raise ValueError('worker_index must be in [0, worker_count).')
   owned_ids = chartqapro_passk.shard_doc_ids(
       len(trajectories), args.worker_count, args.worker_index
   )
@@ -331,38 +397,65 @@ def score_command(args: argparse.Namespace) -> None:
         block()
   jax.effects_barrier()
 
-  sentinel_max = None
-  if args.worker_index == 0:
-    sentinel_trajectory = trajectories[0]
+  # Exactly one designated host runs the acceptance controls. The identity
+  # control passes the same base policy in both decoder slots; a second,
+  # independently loaded base copy measures the TPU/BF16 execution floor.
+  # Running these on every host created 16 independent opportunities for a
+  # local eager-inference stall and then required a device all-gather solely
+  # to compute a two-number maximum. The merge already requires exactly one
+  # control-bearing shard, so keep the control local and use only the host
+  # coordination service before Orbax's distributed restore.
+  identity_sentinel_max = None
+  independent_base_copy_js_max = None
+  if args.worker_index == args.control_worker_index:
+    sentinel_doc_id = owned_ids[0]
+    sentinel_trajectory = trajectories[sentinel_doc_id]
     sentinel_inputs = _prepare_inputs(
         sentinel_trajectory,
-        heldout[0],
+        heldout[sentinel_doc_id],
         processor,
         config,
         prompt_length=args.prompt_length,
         image_size=args.image_size,
     )
-    with mesh:
-      sentinel = decoder.score_forced_trajectory(
-          base_model,
-          grpo_model,
-          **sentinel_inputs,
-          completion_tokens=jnp.asarray(
-              sentinel_trajectory['completion_token_ids'][:1], dtype=jnp.int32
-          ),
-          cache_size=args.cache_size,
-          top_p=args.top_p,
-          candidate_cap=args.candidate_cap,
+
+    def _sentinel(second_model) -> float:
+      with mesh:
+        observed = decoder.score_forced_trajectory(
+            base_model,
+            second_model,
+            **sentinel_inputs,
+            completion_tokens=jnp.asarray(
+                sentinel_trajectory['completion_token_ids'][:1],
+                dtype=jnp.int32,
+            ),
+            cache_size=args.cache_size,
+            top_p=args.top_p,
+            candidate_cap=args.candidate_cap,
+        )
+      return max(
+          float(np.max(np.asarray(observed['js_full']))),
+          float(np.max(np.asarray(observed['js_truncated']))),
       )
-    sentinel_max = max(
-        float(np.max(np.asarray(sentinel['js_full']))),
-        float(np.max(np.asarray(sentinel['js_truncated']))),
-    )
-    if sentinel_max > args.base_vs_base_tolerance:
+
+    identity_sentinel_max = _sentinel(base_model)
+    independent_base_copy_js_max = _sentinel(grpo_model)
+    if identity_sentinel_max > args.base_vs_base_tolerance:
       raise ValueError(
-          f'base-vs-base JS sentinel {sentinel_max} exceeds '
+          f'base-vs-base identity JS sentinel {identity_sentinel_max} exceeds '
           f'{args.base_vs_base_tolerance}.'
       )
+    if independent_base_copy_js_max > args.independent_base_copy_tolerance:
+      raise ValueError(
+          'independent base-copy numerical control '
+          f'{independent_base_copy_js_max} exceeds '
+          f'{args.independent_base_copy_tolerance}.'
+      )
+
+  checkpoint_lib.wait_at_host_barrier(
+      f'{args.finalization_barrier_key}_sentinels_ready',
+      timeout_seconds=args.finalization_timeout_seconds,
+  )
 
   checkpoint_counters = checkpoint_lib.validate_checkpoint_counters(
       args.checkpoint_dir, args.checkpoint_step
@@ -456,6 +549,7 @@ def score_command(args: argparse.Namespace) -> None:
       'shard_schema_version': 1,
       'source_revision': _source_revision(),
       'worker_index': args.worker_index,
+      'vm_worker_index': vm_worker_index,
       'worker_count': args.worker_count,
       'doc_ids': owned_ids,
       'documents': len(owned_ids),
@@ -470,7 +564,9 @@ def score_command(args: argparse.Namespace) -> None:
       'image_size': args.image_size,
       'top_p': args.top_p,
       'candidate_cap': args.candidate_cap,
-      'base_vs_base_js_max': sentinel_max,
+      'control_worker_index': args.control_worker_index,
+      'base_vs_base_js_max': identity_sentinel_max,
+      'independent_base_copy_js_max': independent_base_copy_js_max,
       'artifacts_sha256': {
           'token_metrics.parquet': _sha256(token_path),
           'trajectory_summary.jsonl': _sha256(trajectory_path_out),
@@ -481,6 +577,10 @@ def score_command(args: argparse.Namespace) -> None:
       output_dir / 'shard_manifest.json'
   )
   _write_json(output_dir / '_SUCCESS', manifest)
+  checkpoint_lib.finalize_distributed(
+      args.finalization_barrier_key,
+      timeout_seconds=args.finalization_timeout_seconds,
+  )
   print(json.dumps({
       'status': 'SCORED',
       'worker_index': args.worker_index,
@@ -517,12 +617,34 @@ def merge_command(args: argparse.Namespace) -> None:
     raise ValueError('shards used different base models.')
   if len({json.dumps(manifest['checkpoint_counters'], sort_keys=True) for manifest in manifests}) != 1:
     raise ValueError('shards used different checkpoints.')
+  control_worker_indices = {
+      int(manifest.get('control_worker_index', 0)) for manifest in manifests
+  }
+  if len(control_worker_indices) != 1:
+    raise ValueError('shards used different control workers.')
+  control_worker_index = control_worker_indices.pop()
   sentinels = [
       manifest['base_vs_base_js_max'] for manifest in manifests
       if manifest['base_vs_base_js_max'] is not None
   ]
   if len(sentinels) != 1 or sentinels[0] > args.base_vs_base_tolerance:
     raise ValueError('exactly one valid base-vs-base sentinel is required.')
+  numerical_controls = [
+      manifest['independent_base_copy_js_max'] for manifest in manifests
+      if manifest['independent_base_copy_js_max'] is not None
+  ]
+  if len(numerical_controls) != 1:
+    raise ValueError('exactly one independent base-copy control is required.')
+  control_manifests = [
+      manifest for manifest in manifests
+      if manifest['base_vs_base_js_max'] is not None
+      or manifest['independent_base_copy_js_max'] is not None
+  ]
+  if (
+      len(control_manifests) != 1
+      or int(control_manifests[0]['worker_index']) != control_worker_index
+  ):
+    raise ValueError('controls were not produced by the designated worker.')
   merged = pd.concat(frames, ignore_index=True).sort_values(
       ['doc_id', 'position'], kind='stable'
   ).reset_index(drop=True)
@@ -558,7 +680,9 @@ def merge_command(args: argparse.Namespace) -> None:
       'model_identity': manifests[0]['model_identity'],
       'checkpoint_step': manifests[0]['checkpoint_step'],
       'checkpoint_counters': manifests[0]['checkpoint_counters'],
+      'control_worker_index': control_worker_index,
       'base_vs_base_js_max': sentinels[0],
+      'independent_base_copy_js_max': numerical_controls[0],
       'shard_success_sha256': {
           root.name: _sha256(root / '_SUCCESS') for root in roots
       },
@@ -571,6 +695,10 @@ def merge_command(args: argparse.Namespace) -> None:
 
 
 def report_command(args: argparse.Namespace) -> None:
+  # Keep plotting dependencies off the TPU scoring/import path. Production
+  # scorer venvs intentionally contain only model/evaluation dependencies.
+  from qwen3vl.token_shift import report as report_lib
+
   merge_manifest = json.loads(Path(args.merge_manifest).read_text(encoding='utf-8'))
   report_lib.build_quick_report(
       Path(args.token_parquet),
@@ -580,9 +708,52 @@ def report_command(args: argparse.Namespace) -> None:
   print(json.dumps({'status': 'REPORTED', 'output': args.output_dir}, sort_keys=True))
 
 
+def _parse_checkpoint_paths(values: Sequence[str]) -> dict[int, Path]:
+  result = {}
+  for value in values:
+    step_text, separator, path_text = value.partition('=')
+    if not separator or not step_text.isdigit() or not path_text:
+      raise ValueError(
+          f'checkpoint path must have STEP=PATH form; got {value!r}.'
+      )
+    step = int(step_text)
+    if step in result:
+      raise ValueError(f'duplicate checkpoint path for step {step}.')
+    result[step] = Path(path_text)
+  return result
+
+
+def evolution_report_command(args: argparse.Namespace) -> None:
+  from qwen3vl.token_shift import report as report_lib
+
+  parquets = _parse_checkpoint_paths(args.checkpoint_parquet)
+  manifest_paths = _parse_checkpoint_paths(args.merge_manifest)
+  manifests = {
+      step: json.loads(path.read_text(encoding='utf-8'))
+      for step, path in manifest_paths.items()
+  }
+  report_lib.build_checkpoint_evolution_report(
+      parquets,
+      Path(args.output_dir),
+      merge_manifests=manifests,
+  )
+  print(json.dumps({
+      'status': 'EVOLUTION_REPORTED', 'output': args.output_dir
+  }, sort_keys=True))
+
+
 def parse_args() -> argparse.Namespace:
   parser = argparse.ArgumentParser(description=__doc__)
   subparsers = parser.add_subparsers(dest='phase', required=True)
+
+  materializer = subparsers.add_parser('materialize-heldout')
+  materializer.add_argument('--source-dataset', default='ahmed-masry/ChartQAPro')
+  materializer.add_argument('--source-split', default='test')
+  materializer.add_argument('--dataset-cache', required=True)
+  materializer.add_argument('--output-dir', required=True)
+  materializer.add_argument('--train-fraction', type=float, default=0.8)
+  materializer.add_argument('--split-seed', type=int, default=42)
+  materializer.set_defaults(func=materialize_heldout_command)
 
   importer = subparsers.add_parser('import')
   importer.add_argument('--results', action='append', required=True)
@@ -606,13 +777,21 @@ def parse_args() -> argparse.Namespace:
   scorer.add_argument('--checkpoint-step', type=int, required=True)
   scorer.add_argument('--worker-index', type=int, required=True)
   scorer.add_argument('--worker-count', type=int, required=True)
+  scorer.add_argument('--control-worker-index', type=int, default=9)
   scorer.add_argument('--output-dir', required=True)
+  scorer.add_argument('--finalization-barrier-key', required=True)
+  scorer.add_argument(
+      '--finalization-timeout-seconds', type=int, default=1800
+  )
   scorer.add_argument('--prompt-length', type=int, default=768)
   scorer.add_argument('--cache-size', type=int, default=8960)
   scorer.add_argument('--image-size', type=int, default=512)
   scorer.add_argument('--top-p', type=float, default=0.7)
   scorer.add_argument('--candidate-cap', type=int, default=4096)
   scorer.add_argument('--base-vs-base-tolerance', type=float, default=1e-7)
+  scorer.add_argument(
+      '--independent-base-copy-tolerance', type=float, default=1e-2
+  )
   scorer.set_defaults(func=score_command)
 
   merger = subparsers.add_parser('merge')
@@ -627,6 +806,18 @@ def parse_args() -> argparse.Namespace:
   reporter.add_argument('--merge-manifest', required=True)
   reporter.add_argument('--output-dir', required=True)
   reporter.set_defaults(func=report_command)
+
+  evolution = subparsers.add_parser('report-evolution')
+  evolution.add_argument(
+      '--checkpoint-parquet', action='append', required=True,
+      help='Repeated STEP=PATH mapping for checkpoints 10,20,30,40.',
+  )
+  evolution.add_argument(
+      '--merge-manifest', action='append', required=True,
+      help='Repeated STEP=PATH mapping for matching merge manifests.',
+  )
+  evolution.add_argument('--output-dir', required=True)
+  evolution.set_defaults(func=evolution_report_command)
   return parser.parse_args()
 
 

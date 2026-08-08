@@ -56,6 +56,24 @@ def test_forced_decoder_keeps_only_per_token_metrics() -> None:
   )
   assert np.all(np.asarray(observed['nucleus_covered']))
 
+  aliased = decoder.score_forced_trajectory(
+      base,
+      base,
+      prompt_tokens=prompt_tokens,
+      prompt_positions=positions,
+      prompt_mask=jnp.ones((1, 3), dtype=jnp.bool_),
+      pixel_values=None,
+      vision_grid=None,
+      completion_tokens=jnp.asarray([4], dtype=jnp.int32),
+      cache_size=4,
+      top_p=0.7,
+      candidate_cap=32,
+  )
+  np.testing.assert_allclose(np.asarray(aliased['js_full']), 0.0, atol=1e-7)
+  np.testing.assert_allclose(
+      np.asarray(aliased['js_truncated']), 0.0, atol=1e-7
+  )
+
 
 def test_crosssample_endpoint_invariants() -> None:
   base = _tiny_model(3)

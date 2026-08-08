@@ -14,7 +14,6 @@ import numpy as np
 from qwen3vl import chartqapro_passk
 from qwen3vl import model as model_lib
 from qwen3vl.grpo import data as data_lib
-from qwen3vl.utils import encode_batch
 
 
 EXPECTED_HELDOUT_ROWS = 389
@@ -89,6 +88,45 @@ def _decode_completion(processor, token_ids: Sequence[int]) -> str:
       skip_special_tokens=True,
       clean_up_tokenization_spaces=False,
   )
+
+
+def _encode_prompt_token_ids(
+    processor,
+    prompt: str,
+    image: Any,
+    *,
+    prompt_length: int,
+) -> np.ndarray:
+  """Reproduce the stored left-padded IDs without initializing JAX/TPU.
+
+  ``qwen3vl.utils.encode_batch`` also computes multimodal RoPE positions with
+  JAX.  Import is deliberately a worker-0-only, CPU audit; invoking that helper
+  on a TPU pod would try to create the multi-host PJRT client and wait forever
+  for workers 1..N.  The token IDs themselves come directly from the processor,
+  so reproduce exactly that portion here.  The sharded scoring phase still
+  uses ``encode_batch`` and checks the full multimodal prefix on every worker.
+  """
+  tokenizer = processor.tokenizer
+  original_padding_side = tokenizer.padding_side
+  tokenizer.padding_side = 'left'
+  try:
+    encoded = processor(
+        text=[prompt],
+        images=[image],
+        max_length=prompt_length,
+        padding='max_length',
+        truncation=False,
+        return_tensors=None,
+    )
+  finally:
+    tokenizer.padding_side = original_padding_side
+  token_ids = np.asarray(encoded['input_ids'][0], dtype=np.int32)
+  if token_ids.shape != (prompt_length,):
+    raise ValueError(
+        'processor did not return the required fixed prompt length: '
+        f'{token_ids.shape} != ({prompt_length},).'
+    )
+  return token_ids
 
 
 def _require_document_shape(
@@ -197,17 +235,12 @@ def import_trajectories(
     if stored['question'] != question or stored['prompt'] != prompt:
       raise ValueError(f'document {doc_id} stored prompt text changed.')
     image = _prepare_image(task_document['image'], image_size)
-    encoded = encode_batch(
+    prompt_ids = _encode_prompt_token_ids(
         processor,
-        [prompt],
-        [[image]],
-        vcfg=model_config.vision_config,
-        max_length=prompt_length,
-        padding='max_length',
-        truncation=False,
-        padding_side='left',
+        prompt,
+        image,
+        prompt_length=prompt_length,
     )
-    prompt_ids = np.asarray(encoded.input_tokens[0], dtype=np.int32)
     stored_prompt_ids = np.asarray(
         stored['left_padded_prompt_token_ids'], dtype=np.int32
     )
