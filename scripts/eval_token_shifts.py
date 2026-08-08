@@ -1,0 +1,639 @@
+#!/usr/bin/env python3
+"""Resumable ChartQAPro base-versus-GRPO token-shift evaluation.
+
+Phases are intentionally explicit: import immutable trajectories, score one
+base/checkpoint pair on one host-local shard, merge audited shards, and build
+the deterministic descriptive report.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import glob
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+from typing import Any, Mapping, Sequence
+
+from flax import nnx
+import jax
+import jax.numpy as jnp
+import numpy as np
+import orbax.checkpoint as ocp
+import pandas as pd
+
+from datasets import load_dataset, load_from_disk
+
+from qwen3vl import chartqapro_passk
+from qwen3vl import model as model_lib
+from qwen3vl import params as params_lib
+from qwen3vl.grpo import runtime as runtime_lib
+from qwen3vl.token_shift import checkpoints as checkpoint_lib
+from qwen3vl.token_shift import decoder
+from qwen3vl.token_shift import report as report_lib
+from qwen3vl.token_shift import trajectories as trajectory_lib
+from qwen3vl.utils import encode_batch, load_processor
+
+
+BUCKETS = (128, 256, 512, 1024, 2048, 4096, 8192)
+TOP_KS = (1, 2, 3, 5, 10, 20)
+
+
+def _sha256(path: Path) -> str:
+  return trajectory_lib.sha256_file(path)
+
+
+def _write_json(path: Path, value: Mapping[str, Any]) -> None:
+  trajectory_lib.write_json(path, value)
+
+
+def _load_jsonl(path: Path) -> list[dict[str, Any]]:
+  rows = []
+  with path.open(encoding='utf-8') as stream:
+    for line_number, line in enumerate(stream, start=1):
+      if not line.strip():
+        continue
+      try:
+        value = json.loads(line)
+      except json.JSONDecodeError as error:
+        raise ValueError(f'invalid JSON at {path}:{line_number}.') from error
+      if not isinstance(value, Mapping):
+        raise ValueError(f'non-object JSON at {path}:{line_number}.')
+      rows.append(dict(value))
+  return rows
+
+
+def _source_revision() -> str:
+  configured = os.environ.get('TOKEN_SHIFT_SOURCE_REVISION')
+  if configured:
+    return configured
+  result = subprocess.run(
+      ['git', 'rev-parse', 'HEAD'],
+      cwd=Path(__file__).resolve().parents[1],
+      check=False,
+      text=True,
+      stdout=subprocess.PIPE,
+      stderr=subprocess.PIPE,
+  )
+  return result.stdout.strip() if result.returncode == 0 else 'unknown'
+
+
+def _model_identity(model_dir: Path) -> dict[str, Any]:
+  required = [
+      model_dir / 'config.json',
+      model_dir / 'model.safetensors.index.json',
+      *sorted(model_dir.glob('model-*-of-*.safetensors')),
+  ]
+  if len(required) != 6 or not all(path.is_file() for path in required):
+    raise FileNotFoundError(f'incomplete Qwen3-VL-8B model closure: {required}.')
+  return {
+      'path': str(model_dir.resolve()),
+      'config_sha256': _sha256(required[0]),
+      'index_sha256': _sha256(required[1]),
+      'weight_sizes': {path.name: path.stat().st_size for path in required[2:]},
+  }
+
+
+def _completion_bucket(length: int) -> int:
+  for bucket in BUCKETS:
+    if length <= bucket:
+      return bucket
+  raise ValueError(f'completion length {length} exceeds {BUCKETS[-1]}.')
+
+
+def _device_tree(value):
+  return jax.tree.map(
+      lambda leaf: jnp.asarray(leaf) if hasattr(leaf, 'shape') else leaf,
+      value,
+  )
+
+
+def _prepare_inputs(
+    trajectory: Mapping[str, Any],
+    task_document: Mapping[str, Any],
+    processor,
+    model_config: model_lib.ModelConfig,
+    *,
+    prompt_length: int,
+    image_size: int,
+) -> dict[str, Any]:
+  if str(task_document['id']) != trajectory['source_id']:
+    raise ValueError(f'document {trajectory["doc_id"]} source ID changed.')
+  question = chartqapro_passk.render_question(dict(task_document))
+  prompt = chartqapro_passk.render_prompt(processor, question)
+  if question != trajectory['question'] or prompt != trajectory['prompt']:
+    raise ValueError(f'document {trajectory["doc_id"]} prompt text changed.')
+  image_hash = trajectory_lib.data_lib._chart_image_hash(task_document['image'])
+  if image_hash != trajectory['image_sha256']:
+    raise ValueError(f'document {trajectory["doc_id"]} image hash changed.')
+  image = trajectory_lib.data_lib._decode_image(task_document['image']).resize(
+      (image_size, image_size)
+  )
+  encoded = encode_batch(
+      processor,
+      [prompt],
+      [[image]],
+      vcfg=model_config.vision_config,
+      max_length=prompt_length,
+      padding='max_length',
+      truncation=False,
+      padding_side='left',
+  )
+  prompt_tokens = np.asarray(encoded.input_tokens, dtype=np.int32)
+  if not np.array_equal(
+      prompt_tokens[0], np.asarray(trajectory['prompt_token_ids'], dtype=np.int32)
+  ):
+    raise ValueError(f'document {trajectory["doc_id"]} prompt tokens changed.')
+  return {
+      'prompt_tokens': jnp.asarray(prompt_tokens),
+      'prompt_positions': jnp.asarray(encoded.positions, dtype=jnp.int32),
+      'prompt_mask': jnp.asarray(encoded.input_mask, dtype=jnp.bool_),
+      'pixel_values': jnp.asarray(encoded.pixel_values, dtype=jnp.bfloat16),
+      'vision_grid': _device_tree(encoded.vision_grid),
+  }
+
+
+def _token_region(pieces: Sequence[str]) -> list[str]:
+  regions = []
+  state = 'response'
+  recent = ''
+  for piece in pieces:
+    recent = (recent + piece)[-64:]
+    if '<think>' in recent:
+      state = 'reasoning'
+    if '</think>' in recent:
+      state = 'between'
+    if '<answer>' in recent or '\\boxed{' in recent:
+      state = 'answer'
+    regions.append(state)
+  return regions
+
+
+def _flatten_metrics(
+    metrics: Mapping[str, Any],
+    trajectory: Mapping[str, Any],
+    processor,
+    *,
+    checkpoint_step: int,
+) -> list[dict[str, Any]]:
+  length = int(trajectory['completion_length'])
+  arrays = {
+      name: np.asarray(value)[0, :length]
+      for name, value in metrics.items()
+  }
+  token_ids = np.asarray(trajectory['completion_token_ids'], dtype=np.int32)
+  if token_ids.shape != (length,):
+    raise ValueError('completion length and token IDs disagree.')
+  token_texts = [str(processor.tokenizer.convert_ids_to_tokens(int(token))) for token in token_ids]
+  token_pieces = [
+      processor.tokenizer.decode(
+          [int(token)],
+          skip_special_tokens=False,
+          clean_up_tokenization_spaces=False,
+      )
+      for token in token_ids
+  ]
+  regions = _token_region(token_pieces)
+  rows = []
+  for position, token_id in enumerate(token_ids.tolist()):
+    row = {
+        'task': 'chartqapro',
+        'conditioning_policy': 'lr3e5_checkpoint_40_greedy',
+        'checkpoint_step': checkpoint_step,
+        'doc_id': int(trajectory['doc_id']),
+        'source_id': trajectory['source_id'],
+        'trajectory_id': trajectory['trajectory_id'],
+        'position': position,
+        'normalized_position': (
+            position / (length - 1) if length > 1 else 0.0
+        ),
+        'response_length': length,
+        'token_id': token_id,
+        'token_text': token_texts[position],
+        'token_piece': token_pieces[position],
+        'token_region': regions[position],
+        'question_type': trajectory['question_type'],
+        'relaxed_score': float(trajectory['relaxed_score']),
+        'full_correct': bool(trajectory['full_correct']),
+        'truncated_response': bool(trajectory['truncated']),
+        'prompt_image_sha256': trajectory['prompt_image_sha256'],
+    }
+    for name in (
+        'js_full', 'js_truncated', 'base_entropy', 'grpo_entropy',
+        'base_nucleus_size', 'grpo_nucleus_size',
+        'base_candidate_covered_mass', 'grpo_candidate_covered_mass',
+        'nucleus_covered', 'base_top1_token_id', 'grpo_top1_token_id',
+        'top1_changed', 'target_base_probability', 'target_grpo_probability',
+        'target_base_logprob', 'target_grpo_logprob',
+        'target_base_rank', 'target_grpo_rank',
+    ):
+      value = arrays[name][position]
+      row[name] = value.item() if hasattr(value, 'item') else value
+    for rank in range(3):
+      row[f'grpo_top{rank + 1}_token_id'] = int(
+          arrays['grpo_top_token_ids'][position, rank]
+      )
+      row[f'grpo_top{rank + 1}_base_probability'] = float(
+          arrays['grpo_top_base_probabilities'][position, rank]
+      )
+      row[f'grpo_top{rank + 1}_base_rank'] = int(
+          arrays['grpo_top_base_ranks'][position, rank]
+      )
+    for index, k in enumerate(TOP_KS):
+      row[f'top{k}_overlap'] = float(arrays['topk_overlap'][position, index])
+    rows.append(row)
+  return rows
+
+
+def import_command(args: argparse.Namespace) -> None:
+  result_paths = trajectory_lib.expand_result_paths(args.results)
+  documents = trajectory_lib.load_result_documents(result_paths)
+  heldout = load_from_disk(args.heldout_dir)
+  model_dir = Path(args.model_dir)
+  processor = load_processor(str(model_dir))
+  config = model_lib.ModelConfig.qwen3vl_8b()
+  trajectories, manifest = trajectory_lib.import_trajectories(
+      documents,
+      heldout,
+      processor,
+      config,
+      checkpoint_step=args.checkpoint_step,
+      prompt_length=args.prompt_length,
+      image_size=args.image_size,
+  )
+  split_audit = None
+  if args.audit_source_dataset:
+    source = load_dataset(
+        args.source_dataset,
+        split=args.source_split,
+        cache_dir=args.dataset_cache,
+    )
+    split_audit = trajectory_lib.audit_chart_disjoint_split(source, heldout)
+    if split_audit['heldout_source_ids_sha256'] != trajectory_lib.EXPECTED_SOURCE_ID_HASH:
+      raise ValueError('chart-disjoint audit returned the wrong source-ID hash.')
+  output_dir = Path(args.output_dir)
+  output_dir.mkdir(parents=True, exist_ok=True)
+  trajectory_path = output_dir / 'trajectories.jsonl'
+  trajectory_lib.write_jsonl(trajectory_path, trajectories)
+  manifest.update({
+      'source_revision': _source_revision(),
+      'input_results': {
+          str(path): _sha256(path) for path in result_paths
+      },
+      'model_identity': _model_identity(model_dir),
+      'chart_disjoint_split_audit': split_audit,
+      'trajectories_jsonl_sha256': _sha256(trajectory_path),
+  })
+  _write_json(output_dir / 'import_manifest.json', manifest)
+  print(json.dumps({
+      'status': 'IMPORTED',
+      'documents': len(trajectories),
+      'tokens': manifest['num_tokens'],
+      'source_ids_sha256': manifest['source_ids_sha256'],
+  }, sort_keys=True), flush=True)
+
+
+def score_command(args: argparse.Namespace) -> None:
+  trajectory_path = Path(args.trajectories)
+  trajectories = _load_jsonl(trajectory_path)
+  if len(trajectories) != 389:
+    raise ValueError('score phase requires exactly 389 imported trajectories.')
+  if [int(row['doc_id']) for row in trajectories] != list(range(389)):
+    raise ValueError('imported trajectory IDs changed before scoring.')
+  heldout = load_from_disk(args.heldout_dir)
+  if [str(value) for value in heldout['id']] != [row['source_id'] for row in trajectories]:
+    raise ValueError('held-out dataset IDs differ from imported trajectories.')
+  if not 0 <= args.worker_index < args.worker_count:
+    raise ValueError('worker_index must be in [0, worker_count).')
+  owned_ids = chartqapro_passk.shard_doc_ids(
+      len(trajectories), args.worker_count, args.worker_index
+  )
+  model_dir = Path(args.model_dir)
+  model_identity = _model_identity(model_dir)
+  processor = load_processor(str(model_dir))
+  config = model_lib.ModelConfig.qwen3vl_8b()
+  config.remat_config = model_lib.RematConfig.NONE
+  mesh = runtime_lib.make_local_tensor_parallel_mesh()
+  with mesh:
+    base_model = params_lib.create_model_from_safe_tensors(
+        str(model_dir), config, mesh=mesh, dtype=jnp.bfloat16
+    )
+    grpo_model = params_lib.create_model_from_safe_tensors(
+        str(model_dir), config, mesh=mesh, dtype=jnp.bfloat16
+    )
+  for model in (base_model, grpo_model):
+    for leaf in jax.tree.leaves(nnx.state(model, nnx.Param)):
+      block = getattr(leaf, 'block_until_ready', None)
+      if block is not None:
+        block()
+  jax.effects_barrier()
+
+  sentinel_max = None
+  if args.worker_index == 0:
+    sentinel_trajectory = trajectories[0]
+    sentinel_inputs = _prepare_inputs(
+        sentinel_trajectory,
+        heldout[0],
+        processor,
+        config,
+        prompt_length=args.prompt_length,
+        image_size=args.image_size,
+    )
+    with mesh:
+      sentinel = decoder.score_forced_trajectory(
+          base_model,
+          grpo_model,
+          **sentinel_inputs,
+          completion_tokens=jnp.asarray(
+              sentinel_trajectory['completion_token_ids'][:1], dtype=jnp.int32
+          ),
+          cache_size=args.cache_size,
+          top_p=args.top_p,
+          candidate_cap=args.candidate_cap,
+      )
+    sentinel_max = max(
+        float(np.max(np.asarray(sentinel['js_full']))),
+        float(np.max(np.asarray(sentinel['js_truncated']))),
+    )
+    if sentinel_max > args.base_vs_base_tolerance:
+      raise ValueError(
+          f'base-vs-base JS sentinel {sentinel_max} exceeds '
+          f'{args.base_vs_base_tolerance}.'
+      )
+
+  checkpoint_counters = checkpoint_lib.validate_checkpoint_counters(
+      args.checkpoint_dir, args.checkpoint_step
+  )
+  manager = ocp.CheckpointManager(directory=args.checkpoint_dir)
+  try:
+    restored = checkpoint_lib.restore_model_state(
+        manager, args.checkpoint_step, grpo_model
+    )
+    checkpoint_lib.update_model(grpo_model, restored)
+  finally:
+    manager.close()
+  del restored
+  gc.collect()
+
+  token_rows: list[dict[str, Any]] = []
+  trajectory_summaries = []
+  for ordinal, doc_id in enumerate(owned_ids, start=1):
+    trajectory = trajectories[doc_id]
+    inputs = _prepare_inputs(
+        trajectory,
+        heldout[doc_id],
+        processor,
+        config,
+        prompt_length=args.prompt_length,
+        image_size=args.image_size,
+    )
+    completion = np.asarray(trajectory['completion_token_ids'], dtype=np.int32)
+    bucket = _completion_bucket(len(completion))
+    pad_token_id = processor.tokenizer.pad_token_id
+    if pad_token_id is None:
+      pad_token_id = processor.tokenizer.eos_token_id
+    padded = np.full((bucket,), int(pad_token_id), dtype=np.int32)
+    padded[:len(completion)] = completion
+    with mesh:
+      observed = decoder.score_forced_trajectory(
+          base_model,
+          grpo_model,
+          **inputs,
+          completion_tokens=jnp.asarray(padded),
+          cache_size=args.cache_size,
+          top_p=args.top_p,
+          candidate_cap=args.candidate_cap,
+      )
+    rows = _flatten_metrics(
+        observed,
+        trajectory,
+        processor,
+        checkpoint_step=args.checkpoint_step,
+    )
+    if not all(row['nucleus_covered'] for row in rows):
+      raise ValueError(
+          f'document {doc_id} exceeded nucleus candidate cap '
+          f'{args.candidate_cap}.'
+      )
+    if not np.isfinite(pd.DataFrame(rows).select_dtypes(include=[np.number])).all().all():
+      raise ValueError(f'document {doc_id} contains a non-finite token metric.')
+    token_rows.extend(rows)
+    trajectory_summaries.append({
+        'doc_id': doc_id,
+        'source_id': trajectory['source_id'],
+        'prompt_image_sha256': trajectory['prompt_image_sha256'],
+        'completion_length': len(completion),
+        'bucket': bucket,
+        'relaxed_score': trajectory['relaxed_score'],
+        'full_correct': trajectory['full_correct'],
+        'js_full_mean': float(np.mean([row['js_full'] for row in rows])),
+        'js_truncated_mean': float(np.mean([
+            row['js_truncated'] for row in rows
+        ])),
+    })
+    print(
+        f'[token-shift] worker={args.worker_index} document={doc_id} '
+        f'ordinal={ordinal}/{len(owned_ids)} tokens={len(completion)} '
+        f'bucket={bucket}',
+        flush=True,
+    )
+
+  output_dir = Path(args.output_dir) / f'shard_{args.worker_index:05d}'
+  output_dir.mkdir(parents=True, exist_ok=True)
+  token_path = output_dir / 'token_metrics.parquet'
+  temporary = output_dir / 'token_metrics.parquet.tmp'
+  token_frame = pd.DataFrame(token_rows).sort_values(
+      ['doc_id', 'position'], kind='stable'
+  )
+  token_frame.to_parquet(temporary, index=False, compression='zstd')
+  temporary.replace(token_path)
+  trajectory_path_out = output_dir / 'trajectory_summary.jsonl'
+  trajectory_lib.write_jsonl(trajectory_path_out, trajectory_summaries)
+  manifest = {
+      'shard_schema_version': 1,
+      'source_revision': _source_revision(),
+      'worker_index': args.worker_index,
+      'worker_count': args.worker_count,
+      'doc_ids': owned_ids,
+      'documents': len(owned_ids),
+      'tokens': len(token_frame),
+      'trajectory_input_sha256': _sha256(trajectory_path),
+      'source_ids_sha256': trajectory_lib.EXPECTED_SOURCE_ID_HASH,
+      'model_identity': model_identity,
+      'checkpoint_step': args.checkpoint_step,
+      'checkpoint_counters': checkpoint_counters,
+      'prompt_length': args.prompt_length,
+      'cache_size': args.cache_size,
+      'image_size': args.image_size,
+      'top_p': args.top_p,
+      'candidate_cap': args.candidate_cap,
+      'base_vs_base_js_max': sentinel_max,
+      'artifacts_sha256': {
+          'token_metrics.parquet': _sha256(token_path),
+          'trajectory_summary.jsonl': _sha256(trajectory_path_out),
+      },
+  }
+  _write_json(output_dir / 'shard_manifest.json', manifest)
+  manifest['artifacts_sha256']['shard_manifest.json'] = _sha256(
+      output_dir / 'shard_manifest.json'
+  )
+  _write_json(output_dir / '_SUCCESS', manifest)
+  print(json.dumps({
+      'status': 'SCORED',
+      'worker_index': args.worker_index,
+      'documents': len(owned_ids),
+      'tokens': len(token_frame),
+  }, sort_keys=True), flush=True)
+
+
+def merge_command(args: argparse.Namespace) -> None:
+  roots = [Path(value) for value in sorted(glob.glob(args.shard_glob))]
+  if len(roots) != args.expected_shards:
+    raise ValueError(
+        f'expected {args.expected_shards} shard directories, found {len(roots)}.'
+    )
+  frames = []
+  manifests = []
+  for expected_index, root in enumerate(roots):
+    success_path = root / '_SUCCESS'
+    token_path = root / 'token_metrics.parquet'
+    if not success_path.is_file() or not token_path.is_file():
+      raise FileNotFoundError(f'incomplete token-shift shard: {root}.')
+    manifest = json.loads(success_path.read_text(encoding='utf-8'))
+    if int(manifest['worker_index']) != expected_index:
+      raise ValueError(f'shard ordering/index mismatch at {root}.')
+    if manifest['artifacts_sha256']['token_metrics.parquet'] != _sha256(token_path):
+      raise ValueError(f'shard Parquet hash mismatch at {root}.')
+    manifests.append(manifest)
+    frames.append(pd.read_parquet(token_path))
+  if len({manifest['source_revision'] for manifest in manifests}) != 1:
+    raise ValueError('shards were produced by different source revisions.')
+  if len({manifest['trajectory_input_sha256'] for manifest in manifests}) != 1:
+    raise ValueError('shards used different imported trajectories.')
+  if len({json.dumps(manifest['model_identity'], sort_keys=True) for manifest in manifests}) != 1:
+    raise ValueError('shards used different base models.')
+  if len({json.dumps(manifest['checkpoint_counters'], sort_keys=True) for manifest in manifests}) != 1:
+    raise ValueError('shards used different checkpoints.')
+  sentinels = [
+      manifest['base_vs_base_js_max'] for manifest in manifests
+      if manifest['base_vs_base_js_max'] is not None
+  ]
+  if len(sentinels) != 1 or sentinels[0] > args.base_vs_base_tolerance:
+    raise ValueError('exactly one valid base-vs-base sentinel is required.')
+  merged = pd.concat(frames, ignore_index=True).sort_values(
+      ['doc_id', 'position'], kind='stable'
+  ).reset_index(drop=True)
+  if sorted(merged['doc_id'].unique().tolist()) != list(range(389)):
+    raise ValueError('merged token rows do not cover all 389 document IDs.')
+  if merged.duplicated(['doc_id', 'position']).any():
+    raise ValueError('merged token rows contain duplicate positions.')
+  observed_lengths = merged.groupby('doc_id')['position'].agg(
+      lambda values: sorted(values.tolist())
+  )
+  for doc_id, positions in observed_lengths.items():
+    if positions != list(range(len(positions))):
+      raise ValueError(f'document {doc_id} token positions are not contiguous.')
+  if not merged['nucleus_covered'].all():
+    raise ValueError('merged output contains an uncovered top-p nucleus.')
+  numeric = merged.select_dtypes(include=[np.number])
+  if not np.isfinite(numeric.to_numpy(dtype=np.float64)).all():
+    raise ValueError('merged token metrics contain non-finite values.')
+  output_dir = Path(args.output_dir)
+  output_dir.mkdir(parents=True, exist_ok=True)
+  token_path = output_dir / 'per_token_metrics.parquet'
+  temporary = output_dir / 'per_token_metrics.parquet.tmp'
+  merged.to_parquet(temporary, index=False, compression='zstd')
+  temporary.replace(token_path)
+  manifest = {
+      'merge_schema_version': 1,
+      'source_revision': manifests[0]['source_revision'],
+      'documents': 389,
+      'tokens': len(merged),
+      'doc_ids': list(range(389)),
+      'source_ids_sha256': trajectory_lib.EXPECTED_SOURCE_ID_HASH,
+      'trajectory_input_sha256': manifests[0]['trajectory_input_sha256'],
+      'model_identity': manifests[0]['model_identity'],
+      'checkpoint_step': manifests[0]['checkpoint_step'],
+      'checkpoint_counters': manifests[0]['checkpoint_counters'],
+      'base_vs_base_js_max': sentinels[0],
+      'shard_success_sha256': {
+          root.name: _sha256(root / '_SUCCESS') for root in roots
+      },
+      'per_token_metrics_sha256': _sha256(token_path),
+  }
+  _write_json(output_dir / 'merge_manifest.json', manifest)
+  print(json.dumps({
+      'status': 'MERGED', 'documents': 389, 'tokens': len(merged)
+  }, sort_keys=True), flush=True)
+
+
+def report_command(args: argparse.Namespace) -> None:
+  merge_manifest = json.loads(Path(args.merge_manifest).read_text(encoding='utf-8'))
+  report_lib.build_quick_report(
+      Path(args.token_parquet),
+      Path(args.output_dir),
+      input_manifest=merge_manifest,
+  )
+  print(json.dumps({'status': 'REPORTED', 'output': args.output_dir}, sort_keys=True))
+
+
+def parse_args() -> argparse.Namespace:
+  parser = argparse.ArgumentParser(description=__doc__)
+  subparsers = parser.add_subparsers(dest='phase', required=True)
+
+  importer = subparsers.add_parser('import')
+  importer.add_argument('--results', action='append', required=True)
+  importer.add_argument('--heldout-dir', required=True)
+  importer.add_argument('--model-dir', required=True)
+  importer.add_argument('--output-dir', required=True)
+  importer.add_argument('--checkpoint-step', type=int, default=40)
+  importer.add_argument('--prompt-length', type=int, default=768)
+  importer.add_argument('--image-size', type=int, default=512)
+  importer.add_argument('--audit-source-dataset', action='store_true')
+  importer.add_argument('--source-dataset', default='ahmed-masry/ChartQAPro')
+  importer.add_argument('--source-split', default='test')
+  importer.add_argument('--dataset-cache')
+  importer.set_defaults(func=import_command)
+
+  scorer = subparsers.add_parser('score-forced')
+  scorer.add_argument('--trajectories', required=True)
+  scorer.add_argument('--heldout-dir', required=True)
+  scorer.add_argument('--model-dir', required=True)
+  scorer.add_argument('--checkpoint-dir', required=True)
+  scorer.add_argument('--checkpoint-step', type=int, required=True)
+  scorer.add_argument('--worker-index', type=int, required=True)
+  scorer.add_argument('--worker-count', type=int, required=True)
+  scorer.add_argument('--output-dir', required=True)
+  scorer.add_argument('--prompt-length', type=int, default=768)
+  scorer.add_argument('--cache-size', type=int, default=8960)
+  scorer.add_argument('--image-size', type=int, default=512)
+  scorer.add_argument('--top-p', type=float, default=0.7)
+  scorer.add_argument('--candidate-cap', type=int, default=4096)
+  scorer.add_argument('--base-vs-base-tolerance', type=float, default=1e-7)
+  scorer.set_defaults(func=score_command)
+
+  merger = subparsers.add_parser('merge')
+  merger.add_argument('--shard-glob', required=True)
+  merger.add_argument('--expected-shards', type=int, default=16)
+  merger.add_argument('--output-dir', required=True)
+  merger.add_argument('--base-vs-base-tolerance', type=float, default=1e-7)
+  merger.set_defaults(func=merge_command)
+
+  reporter = subparsers.add_parser('report')
+  reporter.add_argument('--token-parquet', required=True)
+  reporter.add_argument('--merge-manifest', required=True)
+  reporter.add_argument('--output-dir', required=True)
+  reporter.set_defaults(func=report_command)
+  return parser.parse_args()
+
+
+def main() -> None:
+  args = parse_args()
+  args.func(args)
+
+
+if __name__ == '__main__':
+  main()
