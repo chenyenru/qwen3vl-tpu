@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# Manual, hold-safe ChartQAPro base-vs-GRPO token-shift quick evaluation.
+# Manual, hold-safe ChartQAPro/ChartQA base-vs-GRPO token-shift evaluation.
 # The persistent Jobman task owns capacity; this script only launches a
 # separate command and never changes the hold lifecycle.
 
@@ -13,33 +13,55 @@ zone=${ZONE:-us-east5-a}
 workers=${NUM_WORKERS:-16}
 repo_dir=${REPO_DIR:-/home/rebecca/worktrees/qwen3vl-chartqapro-sweep}
 gcs_bucket=${GCS_BUCKET:-gs://rebecca_east5}
-checkpoint_step=${CHECKPOINT_STEP:-40}
+task=${TASK:-chartqapro}
+case "$task" in
+  chartqapro) default_checkpoint_step=40 ;;
+  chartqa) default_checkpoint_step=222 ;;
+  *) echo "TASK must be chartqapro or chartqa" >&2; exit 2 ;;
+esac
+checkpoint_step=${CHECKPOINT_STEP:-$default_checkpoint_step}
 report_mode=${REPORT_MODE:-quick}
-run_id=${RUN_ID:-chartqapro_token_shift_lr3e5_step${checkpoint_step}_$(date -u +%Y%m%dT%H%M%SZ)}
+run_id=${RUN_ID:-${task}_token_shift_step${checkpoint_step}_$(date -u +%Y%m%dT%H%M%SZ)}
 gcs_root=${GCS_OUTPUT:-$gcs_bucket/token_shift/$run_id}
 archive=/tmp/qwen3vl_token_shift_${SOURCE_REVISION}_${run_id}.tar.gz
 runtime=/tmp/qwen3vl_token_shift_${SOURCE_REVISION}
 remote_archive=/tmp/qwen3vl_token_shift_${SOURCE_REVISION}_${run_id}.tar.gz
-remote_root=/tmp/chartqapro_token_shift_quick_${run_id}
+remote_root=/tmp/${task}_token_shift_quick_${run_id}
 venv=/home/rebecca/.venvs/qwen3vl-grpo-vllm
 vendor=/home/rebecca/repo/qwen3vl-tpu/vendor
 model=/home/rebecca/local_cache/models/Qwen3-VL-8B-Instruct
-heldout=/home/rebecca/local_cache/datasets/chartqapro_heldout_seed42_v1
 dataset_cache=/home/rebecca/local_cache/hf_datasets_cache
-checkpoint=/home/rebecca/bucket/tunix_runs/chartqapro_lr3e5_alpha02_8192tok_dapo4096_u40_f7f7860_20260804/checkpoints
-raw_results=/home/rebecca/bucket/lmms_eval/chartqapro_lr_sweep_heldout_20260804/lr3e5/results/step_0040
 expected_vero=6de6554bf96b0b12563338c093694c63f78a246b
 expected_tunix=1e56a38f8ce748dee4da749df328239d1c9eb9e0
-expected_ids=3feaefd1437454c381630f6d98928c58cc8cd4703455efb75742de19cc1d7ebb
+if [[ "$task" == chartqapro ]]; then
+  heldout=/home/rebecca/local_cache/datasets/chartqapro_heldout_seed42_v1
+  checkpoint=/home/rebecca/bucket/tunix_runs/chartqapro_lr3e5_alpha02_8192tok_dapo4096_u40_f7f7860_20260804/checkpoints
+  raw_results=/home/rebecca/bucket/lmms_eval/chartqapro_lr_sweep_heldout_20260804/lr3e5/results/step_0040
+  expected_ids=3feaefd1437454c381630f6d98928c58cc8cd4703455efb75742de19cc1d7ebb
+  expected_result_shards=16
+  cache_size=8960
+else
+  heldout=/home/rebecca/bucket/lmms_eval/hold1_fixed_eval_20260729/dataset/chartqa_test_b605b6e_2500.parquet
+  checkpoint=/home/rebecca/bucket/tunix_runs/qwen3vl8b_chartqa_accuracy_vanilla_v5p128_east5_1024tok_full_u222_d41dbfb_20260729T063239Z_resume120_20260730T002932Z/20260730T002932Z/checkpoints
+  raw_results=/home/rebecca/bucket/lmms_eval/hold1_fixed_eval_20260729/results/step_0222
+  expected_ids=e838131a56dd6ff6dc46d326240ae80577e21def546e39f19e00c699b95d59e8
+  expected_result_shards=256
+  cache_size=1792
+fi
 
-case "$checkpoint_step" in 10|20|30|40) ;; *)
-  echo "checkpoint step must be one of 10,20,30,40" >&2; exit 2;;
-esac
+if [[ "$task" == chartqapro ]]; then
+  case "$checkpoint_step" in 10|20|30|40) ;; *)
+    echo "ChartQAPro checkpoint must be one of 10,20,30,40" >&2; exit 2;;
+  esac
+elif [[ "$checkpoint_step" -ne 222 ]]; then
+  echo "the initial ChartQA quick report is pinned to checkpoint 222" >&2
+  exit 2
+fi
 case "$report_mode" in quick|merge-only) ;; *)
   echo "REPORT_MODE must be quick or merge-only" >&2; exit 2;;
 esac
-if [[ "$report_mode" == quick && "$checkpoint_step" -ne 40 ]]; then
-  echo "the accuracy-context quick report is defined only for checkpoint 40" >&2
+if [[ "$report_mode" == quick && "$checkpoint_step" -ne "$default_checkpoint_step" ]]; then
+  echo "the accuracy-context quick report requires the task reference checkpoint" >&2
   exit 2
 fi
 
@@ -113,9 +135,15 @@ case \"\$mount_identity\" in
   *) echo \"unexpected bucket mount: \$mount_identity\" >&2; exit 2 ;;
 esac
 test -f '$model/config.json'
-test -d '$dataset_cache'
 test -f '$checkpoint/$checkpoint_step/_CHECKPOINT_METADATA'
-test \"\$(find '$raw_results' -path '*/results.jsonl' -type f | wc -l)\" -eq 16
+if [[ '$task' == chartqapro ]]; then
+  test -d '$dataset_cache'
+  test -f '$heldout/split_metadata.json'
+else
+  test -f '$heldout'
+  test \"\$(sha256sum '$heldout' | awk '{print \$1}')\" = f271494734290071f8cbedc8f495127dde3924c15110c90d1f1122ae24910559
+fi
+test \"\$(find '$raw_results' -path '*/results.jsonl' -type f | wc -l)\" -eq '$expected_result_shards'
 closure=\$(cd '$runtime' && find qwen3vl scripts -type f \( -name '*.py' -o -name '*.sh' \) -print0 | sort -z | xargs -0 sha256sum | sha256sum | awk '{print \$1}')
 mkdir -p '$remote_root'
 echo \"RUNTIME_READY host=\$(hostname) archive=$archive_sha closure=\$closure ids=$expected_ids\""
@@ -132,6 +160,7 @@ if [[ "$(grep '^RUNTIME_READY ' "$prepare_log" | sed -E 's/.*closure=([^ ]+).*/\
   exit 2
 fi
 
+if [[ "$task" == chartqapro ]]; then
 materialize_command="set -euo pipefail
 export PYTHONPATH='$runtime:$vendor/tpu-vero-eval:$vendor/tunix'
 export TOKEN_SHIFT_SOURCE_REVISION='$SOURCE_REVISION'
@@ -151,18 +180,25 @@ if [[ "$(grep 'HELDOUT_READY' "$materialize_log" | sed -E 's/.*"source_ids_sha25
   echo "held-out source-ID hash differs across workers" >&2
   exit 2
 fi
+fi
 
+import_audit_args=
+if [[ "$task" == chartqapro ]]; then
+  import_audit_args="--audit-source-dataset"
+fi
 import_command="set -euo pipefail
 export PYTHONPATH='$runtime:$vendor/tpu-vero-eval:$vendor/tunix'
 export TOKEN_SHIFT_SOURCE_REVISION='$SOURCE_REVISION'
 export HF_DATASETS_OFFLINE=1 HF_HUB_OFFLINE=1
 '$venv/bin/python' '$runtime/scripts/eval_token_shifts.py' import \\
+  --task '$task' \\
   --results '$raw_results/shard_*/results.jsonl' \\
   --heldout-dir '$heldout' \\
   --model-dir '$model' \\
   --output-dir '$remote_root/import' \\
-  --audit-source-dataset \\
-  --dataset-cache '$dataset_cache'
+  --checkpoint-step '$checkpoint_step' \\
+  --dataset-cache '$dataset_cache' \\
+  $import_audit_args
 gcloud storage cp '$remote_root/import/trajectories.jsonl' '$gcs_root/import/trajectories.jsonl'
 gcloud storage cp '$remote_root/import/import_manifest.json' '$gcs_root/import/import_manifest.json'"
 gcloud alpha compute tpus tpu-vm ssh "$TPU_NAME" --zone="$zone" --worker=0 \
@@ -177,6 +213,7 @@ export JAX_COMPILATION_CACHE_DIR='/tmp/jax_cache_token_shift_$SOURCE_REVISION'
 mkdir -p '$remote_root/input' '$remote_root/score'
 gcloud storage cp '$gcs_root/import/trajectories.jsonl' '$remote_root/input/trajectories.jsonl'
 '$venv/bin/python' '$runtime/scripts/eval_token_shifts.py' score-forced \\
+  --task '$task' \\
   --trajectories '$remote_root/input/trajectories.jsonl' \\
   --heldout-dir '$heldout' \\
   --model-dir '$model' \\
@@ -184,8 +221,10 @@ gcloud storage cp '$gcs_root/import/trajectories.jsonl' '$remote_root/input/traj
   --checkpoint-step '$checkpoint_step' \\
   --worker-index \"\$worker\" \\
   --worker-count '$workers' \\
+  --cache-size '$cache_size' \\
   --output-dir '$remote_root/score' \\
-  --finalization-barrier-key '${run_id}_score_artifacts_written'
+  --finalization-barrier-key '${run_id}_score_artifacts_written' \\
+  --finalization-timeout-seconds 7200
 test \"\$(find '$remote_root/score' -mindepth 1 -maxdepth 1 -type d -name 'shard_*' | wc -l)\" -eq 1
 shard=\$(basename \"\$(find '$remote_root/score' -mindepth 1 -maxdepth 1 -type d -name 'shard_*')\")
 for name in token_metrics.parquet trajectory_summary.jsonl shard_manifest.json _SUCCESS; do
@@ -218,6 +257,7 @@ for worker in \$(seq 0 15); do
 done
 cd '$remote_root'
 '$venv/bin/python' '$runtime/scripts/eval_token_shifts.py' merge \\
+  --task '$task' \\
   --shard-glob 'download/shards/shard_*' \\
   --expected-shards 16 \\
   --output-dir merged
@@ -236,7 +276,7 @@ test \"\$first\" = \"\$second\"
 gcloud storage cp --recursive merged '$gcs_root/'
 gcloud storage cp --recursive report '$gcs_root/'
 gcloud storage cp report/audit_manifest.json '$gcs_root/_SUCCESS'
-echo \"QUICK_REPORT_COMPLETE output=$gcs_root report_audit_sha=\$first\"
+echo \"QUICK_REPORT_COMPLETE task=$task output=$gcs_root report_audit_sha=\$first\"
 else
   gcloud storage cp --recursive merged '$gcs_root/'
   gcloud storage cp merged/merge_manifest.json '$gcs_root/_SUCCESS'
@@ -247,7 +287,7 @@ gcloud alpha compute tpus tpu-vm ssh "$TPU_NAME" --zone="$zone" --worker=0 \
 
 gcloud storage ls "$gcs_root/_SUCCESS" >/dev/null
 if [[ "$report_mode" == quick ]]; then
-  echo "ChartQAPro token-shift quick report complete: $gcs_root/report/quick_report.md"
+  echo "$task token-shift quick report complete: $gcs_root/report/quick_report.md"
 else
-  echo "ChartQAPro checkpoint $checkpoint_step forced scoring complete: $gcs_root/merged/per_token_metrics.parquet"
+  echo "$task checkpoint $checkpoint_step forced scoring complete: $gcs_root/merged/per_token_metrics.parquet"
 fi

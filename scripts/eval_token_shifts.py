@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resumable ChartQAPro base-versus-GRPO token-shift evaluation.
+"""Resumable ChartQAPro/ChartQA base-versus-GRPO token-shift evaluation.
 
 Phases are intentionally explicit: import immutable trajectories, score one
 base/checkpoint pair on one host-local shard, merge audited shards, and build
@@ -25,7 +25,7 @@ import numpy as np
 import orbax.checkpoint as ocp
 import pandas as pd
 
-from datasets import load_dataset, load_from_disk
+from datasets import Dataset, load_dataset, load_from_disk
 
 from qwen3vl import chartqapro_passk
 from qwen3vl import model as model_lib
@@ -39,6 +39,40 @@ from qwen3vl.utils import encode_batch, load_processor
 
 BUCKETS = (128, 256, 512, 1024, 2048, 4096, 8192)
 TOP_KS = (1, 2, 3, 5, 10, 20)
+
+
+def _task_expected(task: str) -> dict[str, Any]:
+  if task == 'chartqapro':
+    return {
+        'source_documents': trajectory_lib.EXPECTED_HELDOUT_ROWS,
+        'trajectories': trajectory_lib.EXPECTED_HELDOUT_ROWS,
+        'source_ids_sha256': trajectory_lib.EXPECTED_SOURCE_ID_HASH,
+    }
+  if task == 'chartqa':
+    return {
+        'source_documents': trajectory_lib.CHARTQA_EXPECTED_ROWS,
+        'trajectories': trajectory_lib.CHARTQA_EXPECTED_TRAJECTORIES,
+        'source_ids_sha256': trajectory_lib.CHARTQA_SOURCE_ID_HASH,
+    }
+  raise ValueError(f'unsupported token-shift task {task!r}.')
+
+
+def _load_task_dataset(task: str, path: str):
+  if task == 'chartqapro':
+    return load_from_disk(path)
+  if task == 'chartqa':
+    dataset = Dataset.from_parquet(path)
+    if len(dataset) != trajectory_lib.CHARTQA_EXPECTED_ROWS:
+      raise ValueError(
+          f'ChartQA parquet has {len(dataset)} rows; expected '
+          f'{trajectory_lib.CHARTQA_EXPECTED_ROWS}.'
+      )
+    return dataset
+  raise ValueError(f'unsupported token-shift task {task!r}.')
+
+
+def _source_document_id(trajectory: Mapping[str, Any]) -> int:
+  return int(trajectory.get('source_doc_id', trajectory['doc_id']))
 
 
 def _sha256(path: Path) -> str:
@@ -119,18 +153,29 @@ def _prepare_inputs(
     prompt_length: int,
     image_size: int,
 ) -> dict[str, Any]:
-  if str(task_document['id']) != trajectory['source_id']:
+  task = str(trajectory.get('task', 'chartqapro'))
+  source_doc_id = _source_document_id(trajectory)
+  if task == 'chartqapro':
+    source_id = str(task_document['id'])
+    question = chartqapro_passk.render_question(dict(task_document))
+    prompt = chartqapro_passk.render_prompt(processor, question)
+  elif task == 'chartqa':
+    source_id = str(source_doc_id)
+    question = str(task_document['query'])
+    prompt = trajectory_lib.render_chartqa_prompt(processor, question)
+  else:
+    raise ValueError(f'unsupported trajectory task {task!r}.')
+  if source_id != trajectory['source_id']:
     raise ValueError(f'document {trajectory["doc_id"]} source ID changed.')
-  question = chartqapro_passk.render_question(dict(task_document))
-  prompt = chartqapro_passk.render_prompt(processor, question)
   if question != trajectory['question'] or prompt != trajectory['prompt']:
     raise ValueError(f'document {trajectory["doc_id"]} prompt text changed.')
   image_hash = trajectory_lib.data_lib._chart_image_hash(task_document['image'])
   if image_hash != trajectory['image_sha256']:
     raise ValueError(f'document {trajectory["doc_id"]} image hash changed.')
-  image = trajectory_lib.data_lib._decode_image(task_document['image']).resize(
-      (image_size, image_size)
-  )
+  image = trajectory_lib.data_lib._decode_image(task_document['image'])
+  if task == 'chartqa':
+    image = image.convert('RGB')
+  image = image.resize((image_size, image_size))
   encoded = encode_batch(
       processor,
       [prompt],
@@ -199,12 +244,16 @@ def _flatten_metrics(
   rows = []
   for position, token_id in enumerate(token_ids.tolist()):
     row = {
-        'task': 'chartqapro',
-        'conditioning_policy': 'lr3e5_checkpoint_40_greedy',
+        'task': trajectory.get('task', 'chartqapro'),
+        'conditioning_policy': trajectory.get(
+            'conditioning_policy', 'lr3e5_checkpoint_40_greedy'
+        ),
         'checkpoint_step': checkpoint_step,
         'doc_id': int(trajectory['doc_id']),
+        'source_doc_id': _source_document_id(trajectory),
         'source_id': trajectory['source_id'],
         'trajectory_id': trajectory['trajectory_id'],
+        'candidate_index': trajectory.get('candidate_index', 0),
         'position': position,
         'normalized_position': (
             position / (length - 1) if length > 1 else 0.0
@@ -308,21 +357,32 @@ def materialize_heldout_command(args: argparse.Namespace) -> None:
 def import_command(args: argparse.Namespace) -> None:
   result_paths = trajectory_lib.expand_result_paths(args.results)
   documents = trajectory_lib.load_result_documents(result_paths)
-  heldout = load_from_disk(args.heldout_dir)
+  heldout = _load_task_dataset(args.task, args.heldout_dir)
   model_dir = Path(args.model_dir)
   processor = load_processor(str(model_dir))
   config = model_lib.ModelConfig.qwen3vl_8b()
-  trajectories, manifest = trajectory_lib.import_trajectories(
-      documents,
-      heldout,
-      processor,
-      config,
-      checkpoint_step=args.checkpoint_step,
-      prompt_length=args.prompt_length,
-      image_size=args.image_size,
-  )
+  if args.task == 'chartqapro':
+    trajectories, manifest = trajectory_lib.import_trajectories(
+        documents,
+        heldout,
+        processor,
+        config,
+        checkpoint_step=args.checkpoint_step,
+        prompt_length=args.prompt_length,
+        image_size=args.image_size,
+    )
+  else:
+    trajectories, manifest = trajectory_lib.import_chartqa_trajectories(
+        documents,
+        heldout,
+        processor,
+        config,
+        checkpoint_step=args.checkpoint_step,
+        prompt_length=args.prompt_length,
+        image_size=args.image_size,
+    )
   split_audit = None
-  if args.audit_source_dataset:
+  if args.task == 'chartqapro' and args.audit_source_dataset:
     source = load_dataset(
         args.source_dataset,
         split=args.source_split,
@@ -347,7 +407,9 @@ def import_command(args: argparse.Namespace) -> None:
   _write_json(output_dir / 'import_manifest.json', manifest)
   print(json.dumps({
       'status': 'IMPORTED',
-      'documents': len(trajectories),
+      'task': args.task,
+      'source_documents': manifest['num_documents'],
+      'trajectories': len(trajectories),
       'tokens': manifest['num_tokens'],
       'source_ids_sha256': manifest['source_ids_sha256'],
   }, sort_keys=True), flush=True)
@@ -367,13 +429,30 @@ def score_command(args: argparse.Namespace) -> None:
   )
   trajectory_path = Path(args.trajectories)
   trajectories = _load_jsonl(trajectory_path)
-  if len(trajectories) != 389:
-    raise ValueError('score phase requires exactly 389 imported trajectories.')
-  if [int(row['doc_id']) for row in trajectories] != list(range(389)):
+  expected = _task_expected(args.task)
+  if len(trajectories) != expected['trajectories']:
+    raise ValueError(
+        f'score phase requires exactly {expected["trajectories"]} imported '
+        f'{args.task} trajectories.'
+    )
+  if [int(row['doc_id']) for row in trajectories] != list(
+      range(expected['trajectories'])
+  ):
     raise ValueError('imported trajectory IDs changed before scoring.')
-  heldout = load_from_disk(args.heldout_dir)
-  if [str(value) for value in heldout['id']] != [row['source_id'] for row in trajectories]:
-    raise ValueError('held-out dataset IDs differ from imported trajectories.')
+  if {str(row.get('task', 'chartqapro')) for row in trajectories} != {args.task}:
+    raise ValueError('imported trajectory task differs from --task.')
+  heldout = _load_task_dataset(args.task, args.heldout_dir)
+  if len(heldout) != expected['source_documents']:
+    raise ValueError('source dataset cardinality differs from imported trajectories.')
+  if args.task == 'chartqapro':
+    observed_source_ids = [str(value) for value in heldout['id']]
+  else:
+    observed_source_ids = [str(value) for value in range(len(heldout))]
+  imported_source_ids = sorted(
+      {row['source_id'] for row in trajectories}, key=int
+  )
+  if observed_source_ids != imported_source_ids:
+    raise ValueError('source dataset IDs differ from imported trajectories.')
   owned_ids = chartqapro_passk.shard_doc_ids(
       len(trajectories), args.worker_count, args.worker_index
   )
@@ -410,9 +489,10 @@ def score_command(args: argparse.Namespace) -> None:
   if args.worker_index == args.control_worker_index:
     sentinel_doc_id = owned_ids[0]
     sentinel_trajectory = trajectories[sentinel_doc_id]
+    sentinel_source_doc_id = _source_document_id(sentinel_trajectory)
     sentinel_inputs = _prepare_inputs(
         sentinel_trajectory,
-        heldout[sentinel_doc_id],
+        heldout[sentinel_source_doc_id],
         processor,
         config,
         prompt_length=args.prompt_length,
@@ -475,9 +555,10 @@ def score_command(args: argparse.Namespace) -> None:
   trajectory_summaries = []
   for ordinal, doc_id in enumerate(owned_ids, start=1):
     trajectory = trajectories[doc_id]
+    source_doc_id = _source_document_id(trajectory)
     inputs = _prepare_inputs(
         trajectory,
-        heldout[doc_id],
+        heldout[source_doc_id],
         processor,
         config,
         prompt_length=args.prompt_length,
@@ -516,7 +597,10 @@ def score_command(args: argparse.Namespace) -> None:
     token_rows.extend(rows)
     trajectory_summaries.append({
         'doc_id': doc_id,
+        'source_doc_id': source_doc_id,
         'source_id': trajectory['source_id'],
+        'trajectory_id': trajectory['trajectory_id'],
+        'candidate_index': trajectory.get('candidate_index'),
         'prompt_image_sha256': trajectory['prompt_image_sha256'],
         'completion_length': len(completion),
         'bucket': bucket,
@@ -552,10 +636,17 @@ def score_command(args: argparse.Namespace) -> None:
       'vm_worker_index': vm_worker_index,
       'worker_count': args.worker_count,
       'doc_ids': owned_ids,
-      'documents': len(owned_ids),
+      'trajectories': len(owned_ids),
+      'source_documents': len({
+          _source_document_id(trajectories[index]) for index in owned_ids
+      }),
       'tokens': len(token_frame),
       'trajectory_input_sha256': _sha256(trajectory_path),
-      'source_ids_sha256': trajectory_lib.EXPECTED_SOURCE_ID_HASH,
+      'task': args.task,
+      'conditioning_policy': trajectories[0].get(
+          'conditioning_policy', 'lr3e5_checkpoint_40_greedy'
+      ),
+      'source_ids_sha256': expected['source_ids_sha256'],
       'model_identity': model_identity,
       'checkpoint_step': args.checkpoint_step,
       'checkpoint_counters': checkpoint_counters,
@@ -584,12 +675,13 @@ def score_command(args: argparse.Namespace) -> None:
   print(json.dumps({
       'status': 'SCORED',
       'worker_index': args.worker_index,
-      'documents': len(owned_ids),
+      'trajectories': len(owned_ids),
       'tokens': len(token_frame),
   }, sort_keys=True), flush=True)
 
 
 def merge_command(args: argparse.Namespace) -> None:
+  expected = _task_expected(args.task)
   roots = [Path(value) for value in sorted(glob.glob(args.shard_glob))]
   if len(roots) != args.expected_shards:
     raise ValueError(
@@ -611,6 +703,10 @@ def merge_command(args: argparse.Namespace) -> None:
     frames.append(pd.read_parquet(token_path))
   if len({manifest['source_revision'] for manifest in manifests}) != 1:
     raise ValueError('shards were produced by different source revisions.')
+  if {manifest.get('task', 'chartqapro') for manifest in manifests} != {
+      args.task
+  }:
+    raise ValueError('shards contain a different token-shift task.')
   if len({manifest['trajectory_input_sha256'] for manifest in manifests}) != 1:
     raise ValueError('shards used different imported trajectories.')
   if len({json.dumps(manifest['model_identity'], sort_keys=True) for manifest in manifests}) != 1:
@@ -648,8 +744,13 @@ def merge_command(args: argparse.Namespace) -> None:
   merged = pd.concat(frames, ignore_index=True).sort_values(
       ['doc_id', 'position'], kind='stable'
   ).reset_index(drop=True)
-  if sorted(merged['doc_id'].unique().tolist()) != list(range(389)):
-    raise ValueError('merged token rows do not cover all 389 document IDs.')
+  if sorted(merged['doc_id'].unique().tolist()) != list(
+      range(expected['trajectories'])
+  ):
+    raise ValueError(
+        f'merged token rows do not cover all {expected["trajectories"]} '
+        'trajectory IDs.'
+    )
   if merged.duplicated(['doc_id', 'position']).any():
     raise ValueError('merged token rows contain duplicate positions.')
   observed_lengths = merged.groupby('doc_id')['position'].agg(
@@ -663,6 +764,27 @@ def merge_command(args: argparse.Namespace) -> None:
   numeric = merged.select_dtypes(include=[np.number])
   if not np.isfinite(numeric.to_numpy(dtype=np.float64)).all():
     raise ValueError('merged token metrics contain non-finite values.')
+  trajectory_grid = merged[[
+      'doc_id', 'source_doc_id', 'source_id', 'trajectory_id', 'candidate_index'
+  ]].drop_duplicates()
+  if len(trajectory_grid) != expected['trajectories']:
+    raise ValueError('merged trajectory identity grid is not one-to-one.')
+  if trajectory_grid['source_doc_id'].nunique() != expected['source_documents']:
+    raise ValueError('merged output omits source documents.')
+  if args.task == 'chartqa':
+    expected_grid = {
+        (source_doc_id, candidate_index)
+        for source_doc_id in range(expected['source_documents'])
+        for candidate_index in range(
+            trajectory_lib.CHARTQA_CANDIDATES_PER_DOCUMENT
+        )
+    }
+    observed_grid = set(zip(
+        trajectory_grid['source_doc_id'].astype(int),
+        trajectory_grid['candidate_index'].astype(int),
+    ))
+    if observed_grid != expected_grid:
+      raise ValueError('ChartQA document/candidate trajectory grid is incomplete.')
   output_dir = Path(args.output_dir)
   output_dir.mkdir(parents=True, exist_ok=True)
   token_path = output_dir / 'per_token_metrics.parquet'
@@ -672,10 +794,14 @@ def merge_command(args: argparse.Namespace) -> None:
   manifest = {
       'merge_schema_version': 1,
       'source_revision': manifests[0]['source_revision'],
-      'documents': 389,
+      'task': args.task,
+      'conditioning_policy': manifests[0]['conditioning_policy'],
+      'documents': expected['source_documents'],
+      'source_documents': expected['source_documents'],
+      'trajectories': expected['trajectories'],
       'tokens': len(merged),
-      'doc_ids': list(range(389)),
-      'source_ids_sha256': trajectory_lib.EXPECTED_SOURCE_ID_HASH,
+      'doc_ids': list(range(expected['trajectories'])),
+      'source_ids_sha256': expected['source_ids_sha256'],
       'trajectory_input_sha256': manifests[0]['trajectory_input_sha256'],
       'model_identity': manifests[0]['model_identity'],
       'checkpoint_step': manifests[0]['checkpoint_step'],
@@ -690,7 +816,11 @@ def merge_command(args: argparse.Namespace) -> None:
   }
   _write_json(output_dir / 'merge_manifest.json', manifest)
   print(json.dumps({
-      'status': 'MERGED', 'documents': 389, 'tokens': len(merged)
+      'status': 'MERGED',
+      'task': args.task,
+      'documents': expected['source_documents'],
+      'trajectories': expected['trajectories'],
+      'tokens': len(merged),
   }, sort_keys=True), flush=True)
 
 
@@ -756,6 +886,9 @@ def parse_args() -> argparse.Namespace:
   materializer.set_defaults(func=materialize_heldout_command)
 
   importer = subparsers.add_parser('import')
+  importer.add_argument(
+      '--task', choices=('chartqapro', 'chartqa'), default='chartqapro'
+  )
   importer.add_argument('--results', action='append', required=True)
   importer.add_argument('--heldout-dir', required=True)
   importer.add_argument('--model-dir', required=True)
@@ -770,6 +903,9 @@ def parse_args() -> argparse.Namespace:
   importer.set_defaults(func=import_command)
 
   scorer = subparsers.add_parser('score-forced')
+  scorer.add_argument(
+      '--task', choices=('chartqapro', 'chartqa'), default='chartqapro'
+  )
   scorer.add_argument('--trajectories', required=True)
   scorer.add_argument('--heldout-dir', required=True)
   scorer.add_argument('--model-dir', required=True)
@@ -795,6 +931,9 @@ def parse_args() -> argparse.Namespace:
   scorer.set_defaults(func=score_command)
 
   merger = subparsers.add_parser('merge')
+  merger.add_argument(
+      '--task', choices=('chartqapro', 'chartqa'), default='chartqapro'
+  )
   merger.add_argument('--shard-glob', required=True)
   merger.add_argument('--expected-shards', type=int, default=16)
   merger.add_argument('--output-dir', required=True)

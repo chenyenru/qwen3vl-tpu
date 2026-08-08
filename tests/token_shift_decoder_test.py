@@ -127,3 +127,89 @@ def test_crosssample_endpoint_invariants() -> None:
   )
   assert not np.any(np.asarray(base_primary['triggered']))
   assert not np.any(np.asarray(grpo_primary['triggered']))
+
+
+def test_crosssample_stops_dynamic_loop_after_stop_token() -> None:
+  base = _tiny_model(3)
+  grpo = _tiny_model(11)
+  observed = decoder.crosssample_trajectory(
+      base,
+      grpo,
+      prompt_tokens=jnp.asarray([[1, 2, 3]], dtype=jnp.int32),
+      prompt_positions=jnp.broadcast_to(
+          jnp.asarray([0, 1, 2], dtype=jnp.int32)[None, None, :], (3, 1, 3)
+      ),
+      prompt_mask=jnp.ones((1, 3), dtype=jnp.bool_),
+      pixel_values=None,
+      vision_grid=None,
+      base_key=jnp.asarray([0, 17], dtype=jnp.uint32),
+      grpo_key=jnp.asarray([0, 29], dtype=jnp.uint32),
+      primary_is_grpo=False,
+      threshold=1.0,
+      budget=0,
+      stop_token_ids=jnp.arange(32, dtype=jnp.int32),
+      pad_token_id=0,
+      cache_size=9,
+      max_new_tokens=6,
+      top_p=0.7,
+      candidate_cap=32,
+  )
+  np.testing.assert_array_equal(
+      np.asarray(observed['decision_valid']),
+      [[True, False, False, False, False, False]],
+  )
+  assert not np.any(np.asarray(observed['output_valid']))
+
+
+def test_primary_prefix_branch_matches_dense_budget_completion() -> None:
+  base = _tiny_model(3)
+  grpo = _tiny_model(11)
+  prompt_tokens = jnp.asarray([[1, 2, 3]], dtype=jnp.int32)
+  positions = jnp.broadcast_to(
+      jnp.asarray([0, 1, 2], dtype=jnp.int32)[None, None, :], (3, 1, 3)
+  )
+  common = dict(
+      prompt_tokens=prompt_tokens,
+      prompt_positions=positions,
+      prompt_mask=jnp.ones((1, 3), dtype=jnp.bool_),
+      pixel_values=None,
+      vision_grid=None,
+      base_key=jnp.asarray([0, 17], dtype=jnp.uint32),
+      grpo_key=jnp.asarray([0, 29], dtype=jnp.uint32),
+      primary_is_grpo=False,
+      threshold=-1.0,
+      stop_token_ids=jnp.asarray([100], dtype=jnp.int32),
+      pad_token_id=0,
+      cache_size=9,
+      max_new_tokens=6,
+      top_p=0.7,
+      candidate_cap=32,
+  )
+  unlimited = decoder.crosssample_trajectory(
+      base, grpo, budget=-1, **common
+  )
+  limited = decoder.crosssample_trajectory(
+      base, grpo, budget=2, **common
+  )
+  prefix = np.asarray(unlimited['selected_token'])[0]
+  branch = decoder.sample_primary_from_prefix(
+      base,
+      prompt_tokens=prompt_tokens,
+      prompt_positions=positions,
+      prompt_mask=jnp.ones((1, 3), dtype=jnp.bool_),
+      pixel_values=None,
+      vision_grid=None,
+      prefix_tokens=jnp.asarray(prefix),
+      prefix_length=jnp.asarray(2, dtype=jnp.int32),
+      key=jnp.asarray([0, 17], dtype=jnp.uint32),
+      stop_token_ids=jnp.asarray([100], dtype=jnp.int32),
+      pad_token_id=0,
+      cache_size=9,
+      max_new_tokens=6,
+      top_p=0.7,
+      candidate_cap=32,
+  )
+  for name in ('selected_token', 'decision_valid', 'output_valid'):
+    np.testing.assert_array_equal(
+        np.asarray(branch[name]), np.asarray(limited[name])
+    )

@@ -24,6 +24,49 @@ GRPO_ACCURACY = 149 / 389
 EVOLUTION_STEPS = (10, 20, 30, 40)
 
 
+def _quick_report_config(task: str) -> dict[str, Any]:
+  if task == 'chartqapro':
+    return {
+        'task': task,
+        'task_label': 'ChartQAPro',
+        'source_documents': 389,
+        'trajectories': 389,
+        'conditioning': 'lr3e5_checkpoint_40_greedy_trajectories',
+        'conditioning_text': (
+            'the existing LR `3e-5` checkpoint-40 greedy trajectories'
+        ),
+        'checkpoint_label': 'Checkpoint 40',
+        'base_relaxed_accuracy': BASE_ACCURACY,
+        'grpo_relaxed_accuracy': GRPO_ACCURACY,
+        'base_strict_accuracy': BASE_ACCURACY,
+        'grpo_strict_accuracy': GRPO_ACCURACY,
+        'figure_title': 'ChartQAPro base vs LR 3e-5 GRPO checkpoint 40',
+        'report_kind': 'chartqapro_quick_descriptive',
+    }
+  if task == 'chartqa':
+    return {
+        'task': task,
+        'task_label': 'ChartQA',
+        'source_documents': 2500,
+        'trajectories': 10000,
+        'conditioning': (
+            'checkpoint_222_temperature1_top_p0.95_four_samples'
+        ),
+        'conditioning_text': (
+            'the existing checkpoint-222 temperature-1, top-p-0.95 '
+            'four-sample trajectories'
+        ),
+        'checkpoint_label': 'Checkpoint 222',
+        'base_relaxed_accuracy': 0.8327,
+        'grpo_relaxed_accuracy': 0.8477,
+        'base_strict_accuracy': 0.8050,
+        'grpo_strict_accuracy': 0.8223,
+        'figure_title': 'ChartQA base vs GRPO checkpoint 222',
+        'report_kind': 'chartqa_quick_descriptive',
+    }
+  raise ValueError(f'unsupported report task {task!r}.')
+
+
 def _sha256(path: Path) -> str:
   digest = hashlib.sha256()
   with path.open('rb') as stream:
@@ -191,6 +234,8 @@ def _plot(
     question_types: pd.DataFrame,
     png_path: Path,
     pdf_path: Path,
+    *,
+    config: Mapping[str, Any],
 ) -> None:
   figure, axes = plt.subplots(2, 3, figsize=(15, 9), constrained_layout=True)
   axes[0, 0].hist(
@@ -225,9 +270,9 @@ def _plot(
   largest = question_types.nlargest(12, 'documents').sort_values('documents')
   axes[1, 2].barh(largest['question_type'], largest['js_truncated_mean'], color='#55a868')
   axes[1, 2].set(title='Shift by question type', xlabel='Mean JS')
-  figure.suptitle('ChartQAPro base vs LR 3e-5 GRPO checkpoint 40', fontsize=15)
+  figure.suptitle(str(config['figure_title']), fontsize=15)
   fixed_metadata = {
-      'Title': 'ChartQAPro base vs GRPO token shifts',
+      'Title': f'{config["task_label"]} base vs GRPO token shifts',
       'Author': 'qwen3vl-token-shift',
       'CreationDate': None,
       'ModDate': None,
@@ -245,6 +290,8 @@ def build_quick_report(
 ) -> dict[str, Any]:
   """Build all quick-report tables, figures, Markdown, and hash manifest."""
   output_dir.mkdir(parents=True, exist_ok=True)
+  task = str(input_manifest.get('task', 'chartqapro'))
+  config = _quick_report_config(task)
   tokens = pd.read_parquet(token_parquet).sort_values(
       ['doc_id', 'position'], kind='stable'
   ).reset_index(drop=True)
@@ -256,8 +303,18 @@ def build_quick_report(
   missing = sorted(required - set(tokens.columns))
   if missing:
     raise ValueError(f'per-token Parquet is missing columns: {missing}.')
-  if len(tokens) == 0 or tokens['doc_id'].nunique() != 389:
-    raise ValueError('quick report requires all 389 ChartQAPro trajectories.')
+  if len(tokens) == 0 or tokens['doc_id'].nunique() != config['trajectories']:
+    raise ValueError(
+        f'quick report requires all {config["trajectories"]} '
+        f'{config["task_label"]} trajectories.'
+    )
+  if 'task' in tokens and set(tokens['task'].astype(str).unique()) != {task}:
+    raise ValueError('per-token task labels differ from the merge manifest.')
+  source_document_column = (
+      'source_doc_id' if 'source_doc_id' in tokens else 'doc_id'
+  )
+  if tokens[source_document_column].nunique() != config['source_documents']:
+    raise ValueError('per-token metrics omit source documents.')
   numeric = tokens.select_dtypes(include=[np.number])
   if not np.isfinite(numeric.to_numpy(dtype=np.float64)).all():
     raise ValueError('per-token metrics contain a non-finite numeric value.')
@@ -285,19 +342,25 @@ def build_quick_report(
       (sparsity['relation'] == 'gt') & (sparsity['threshold'] == 0.1),
       'token_fraction',
   ].iloc[0])
-  report = f"""# ChartQAPro base-vs-GRPO token-shift quick report
+  if task == 'chartqa':
+    accuracy_context = f"""- Base relaxed/strict pass@1: `{config['base_relaxed_accuracy']:.2%}` / `{config['base_strict_accuracy']:.2%}`.
+- Checkpoint-222 relaxed/strict pass@1: `{config['grpo_relaxed_accuracy']:.2%}` / `{config['grpo_strict_accuracy']:.2%}`.
+- Paired relaxed/strict improvement: `{config['grpo_relaxed_accuracy'] - config['base_relaxed_accuracy']:+.2%}` / `{config['grpo_strict_accuracy'] - config['base_strict_accuracy']:+.2%}`."""
+  else:
+    accuracy_context = f"""- Base full-correct accuracy: `{config['base_strict_accuracy']:.2%}` (`92/389`).
+- Checkpoint-40 full-correct accuracy: `{config['grpo_strict_accuracy']:.2%}` (`149/389`).
+- Paired improvement: `{config['grpo_strict_accuracy'] - config['base_strict_accuracy']:+.2%}`."""
+  report = f"""# {config['task_label']} base-vs-GRPO token-shift quick report
 
-This is a descriptive same-prefix analysis following [Sparse but Critical]({PAPER_URL}). Both next-token distributions are conditioned on the existing LR `3e-5` checkpoint-40 greedy trajectory. It does **not** establish causal recovery; that claim is reserved for the sampled cross-sampling phase.
+This is a descriptive same-prefix analysis following [Sparse but Critical]({PAPER_URL}). Both next-token distributions are conditioned on {config['conditioning_text']}. It does **not** establish causal recovery; that claim is reserved for the sampled cross-sampling phase.
 
 ## Accuracy context
 
-- Base full-correct accuracy: `{BASE_ACCURACY:.2%}` (`92/389`).
-- Checkpoint-40 full-correct accuracy: `{GRPO_ACCURACY:.2%}` (`149/389`).
-- Paired improvement: `{GRPO_ACCURACY - BASE_ACCURACY:+.2%}`.
+{accuracy_context}
 
 ## Token-level result
 
-- Documents: `389`; scored completion tokens: `{len(tokens):,}`.
+- Source documents: `{config['source_documents']:,}`; fixed trajectories: `{config['trajectories']:,}`; scored completion tokens: `{len(tokens):,}`.
 - Mean/median truncated JS: `{metric.loc['js_truncated', 'mean']:.6f}` / `{metric.loc['js_truncated', 'p50']:.6f}` nats.
 - 95th/99th percentile truncated JS: `{metric.loc['js_truncated', 'p95']:.6f}` / `{metric.loc['js_truncated', 'p99']:.6f}` nats.
 - Fraction of positions with truncated `JS > 0.1`: `{high_js:.2%}`.
@@ -316,19 +379,28 @@ The CSV tables contain token- and sequence-balanced position summaries, entropy 
       tables['question_type_summary.csv'],
       output_dir / 'quick_report.png',
       output_dir / 'quick_report.pdf',
+      config=config,
   )
   artifact_names = [
       'quick_report.md', 'quick_report.png', 'quick_report.pdf', *tables
   ]
   manifest = {
       'report_schema_version': 1,
-      'report_kind': 'chartqapro_quick_descriptive',
-      'conditioning': 'lr3e5_checkpoint_40_greedy_trajectories',
+      'report_kind': config['report_kind'],
+      'task': task,
+      'conditioning': config['conditioning'],
       'causal_claims_allowed': False,
-      'documents': int(tokens['doc_id'].nunique()),
+      'documents': int(tokens[source_document_column].nunique()),
+      'trajectories': int(tokens['doc_id'].nunique()),
       'tokens': int(len(tokens)),
-      'base_accuracy': BASE_ACCURACY,
-      'grpo_accuracy': GRPO_ACCURACY,
+      'base_accuracy': config['base_strict_accuracy'],
+      'grpo_accuracy': config['grpo_strict_accuracy'],
+      'accuracy_context': {
+          'base_relaxed': config['base_relaxed_accuracy'],
+          'grpo_relaxed': config['grpo_relaxed_accuracy'],
+          'base_strict': config['base_strict_accuracy'],
+          'grpo_strict': config['grpo_strict_accuracy'],
+      },
       'report_dependencies': {
           'matplotlib': matplotlib.__version__,
           'pandas': pd.__version__,

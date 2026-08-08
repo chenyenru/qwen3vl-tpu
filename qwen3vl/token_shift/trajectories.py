@@ -11,14 +11,32 @@ from typing import Any
 
 import numpy as np
 
+from qwen3vl import chartqa_passk
 from qwen3vl import chartqapro_passk
 from qwen3vl import model as model_lib
 from qwen3vl.grpo import data as data_lib
+from qwen3vl.reward_fn import chartqa as chartqa_reward
 
 
 EXPECTED_HELDOUT_ROWS = 389
 EXPECTED_SOURCE_ID_HASH = (
     '3feaefd1437454c381630f6d98928c58cc8cd4703455efb75742de19cc1d7ebb'
+)
+CHARTQA_EXPECTED_ROWS = 2500
+CHARTQA_CANDIDATES_PER_DOCUMENT = 4
+CHARTQA_EXPECTED_TRAJECTORIES = (
+    CHARTQA_EXPECTED_ROWS * CHARTQA_CANDIDATES_PER_DOCUMENT
+)
+CHARTQA_SOURCE_ID_HASH = (
+    'e838131a56dd6ff6dc46d326240ae80577e21def546e39f19e00c699b95d59e8'
+)
+CHARTQA_REFERENCE_RELAXED_CORRECT = 8477
+CHARTQA_REFERENCE_STRICT_CORRECT = 8223
+CHARTQA_REFERENCE_SCORER = 'codex_unbiased_v1'
+CHARTQA_SYSTEM_PROMPT = (
+    'You are given a chart image and a question about it. Think step by '
+    'step inside <think>...</think> tags, then give only the final answer '
+    'inside <answer>...</answer> tags.'
 )
 TRAJECTORY_SCHEMA_VERSION = 1
 
@@ -80,6 +98,59 @@ def load_result_documents(paths: Sequence[Path]) -> list[dict[str, Any]]:
 
 def _prepare_image(value: Any, image_size: int):
   return data_lib._decode_image(value).resize((image_size, image_size))
+
+
+def render_chartqa_prompt(processor, question: str) -> str:
+  """Render the exact prompt used by the canonical ChartQA evaluator."""
+  return processor.apply_chat_template(
+      [
+          {'role': 'system', 'content': CHARTQA_SYSTEM_PROMPT},
+          {
+              'role': 'user',
+              'content': [
+                  {'type': 'image'},
+                  {'type': 'text', 'text': question},
+              ],
+          },
+      ],
+      tokenize=False,
+      add_generation_prompt=True,
+  )
+
+
+def chartqa_split_name(document: Mapping[str, Any]) -> str:
+  value = document['human_or_machine']
+  if isinstance(value, str):
+    return 'human' if value == 'human' else 'augmented'
+  return 'human' if int(value) == 0 else 'augmented'
+
+
+def score_chartqa_reference_completions(
+    completions: Sequence[str], labels: Sequence[str]
+) -> tuple[list[bool], list[bool]]:
+  """Reproduce the scorer used by the canonical July-29 evaluation.
+
+  The stored step-222 trajectories predate the later lmms-relaxed scorer
+  migration.  They were generated at source revision ``d41dbfb`` with the
+  reward scorer at 5% (relaxed) and 1% (training-strict) relative tolerance.
+  Keeping this helper local to trajectory import prevents a later scorer from
+  silently changing the established 84.77%/82.23% pass@1 context.
+  """
+  repeated_labels = [list(labels)] * len(completions)
+  prompts = [''] * len(completions)
+  relaxed = chartqa_reward.check_answer(
+      prompts=prompts,
+      completions=list(completions),
+      label=repeated_labels,
+      rel_tol=0.05,
+  )
+  strict = chartqa_reward.check_answer(
+      prompts=prompts,
+      completions=list(completions),
+      label=repeated_labels,
+      rel_tol=0.01,
+  )
+  return [bool(value) for value in relaxed], [bool(value) for value in strict]
 
 
 def _decode_completion(processor, token_ids: Sequence[int]) -> str:
@@ -309,6 +380,256 @@ def import_trajectories(
           row['relaxed_score'] for row in normalized
       ])),
       'full_correct_count': sum(row['full_correct'] for row in normalized),
+      'trajectory_content_sha256': sha256_bytes(
+          '\n'.join(canonical_json(row) for row in normalized).encode('utf-8')
+      ),
+  }
+  return normalized, manifest
+
+
+def import_chartqa_trajectories(
+    documents: Sequence[Mapping[str, Any]],
+    dataset: Sequence[dict[str, Any]],
+    processor,
+    model_config: model_lib.ModelConfig,
+    *,
+    checkpoint_step: int = 222,
+    prompt_length: int = 768,
+    image_size: int = 512,
+    expected_rows: int = CHARTQA_EXPECTED_ROWS,
+    candidates_per_document: int = CHARTQA_CANDIDATES_PER_DOCUMENT,
+    expected_source_id_hash: str = CHARTQA_SOURCE_ID_HASH,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+  """Verify and normalize the canonical sampled ChartQA trajectories."""
+  if len(documents) != expected_rows or len(dataset) != expected_rows:
+    raise ValueError(
+        f'expected {expected_rows} ChartQA documents and rows; got '
+        f'{len(documents)} and {len(dataset)}.'
+    )
+  doc_ids = [int(document.get('doc_id', -1)) for document in documents]
+  if doc_ids != list(range(expected_rows)):
+    raise ValueError(
+        f'ChartQA document IDs must cover 0..{expected_rows - 1} exactly once.'
+    )
+  source_ids = list(range(expected_rows))
+  observed_source_hash = source_ids_hash(source_ids)
+  if observed_source_hash != expected_source_id_hash:
+    raise ValueError(
+        f'ChartQA source-ID hash {observed_source_hash} != '
+        f'{expected_source_id_hash}.'
+    )
+
+  normalized: list[dict[str, Any]] = []
+  prompt_image_hashes: set[str] = set()
+  evaluation_fingerprints: set[str] = set()
+  total_tokens = 0
+  relaxed_correct = 0
+  strict_correct = 0
+  for source_doc_id, (stored, task_document) in enumerate(
+      zip(documents, dataset)
+  ):
+    if stored.get('task') != 'chartqa':
+      raise ValueError(f'document {source_doc_id} is not a ChartQA result.')
+    if int(stored.get('checkpoint_step', -1)) != checkpoint_step:
+      raise ValueError(
+          f'document {source_doc_id} checkpoint='
+          f'{stored.get("checkpoint_step")}, expected {checkpoint_step}.'
+      )
+    candidates = stored.get('candidates')
+    if not isinstance(candidates, list) or len(candidates) != candidates_per_document:
+      raise ValueError(
+          f'document {source_doc_id} must contain exactly '
+          f'{candidates_per_document} candidates.'
+      )
+    candidate_indices = [
+        int(candidate.get('candidate_index', -1)) for candidate in candidates
+    ]
+    if candidate_indices != list(range(candidates_per_document)):
+      raise ValueError(
+          f'document {source_doc_id} candidate indices changed: '
+          f'{candidate_indices}.'
+      )
+    fingerprint = stored.get('evaluation_fingerprint')
+    if fingerprint is not None:
+      evaluation_fingerprints.add(str(fingerprint))
+    question = str(task_document['query'])
+    labels = [str(value) for value in task_document['label']]
+    split = chartqa_split_name(task_document)
+    prompt = render_chartqa_prompt(processor, question)
+    if (
+        stored.get('question') != question
+        or [str(value) for value in stored.get('labels', [])] != labels
+        or stored.get('split') != split
+        or stored.get('prompt') != prompt
+    ):
+      raise ValueError(f'document {source_doc_id} stored prompt metadata changed.')
+    # Match ``eval_chartqa_vanilla_passk._prepare_image`` exactly: mode
+    # conversion precedes the fixed-square resize.
+    image = data_lib._decode_image(task_document['image']).convert('RGB').resize(
+        (image_size, image_size)
+    )
+    prompt_ids = _encode_prompt_token_ids(
+        processor,
+        prompt,
+        image,
+        prompt_length=prompt_length,
+    )
+    stored_prompt_ids = np.asarray(
+        stored.get('left_padded_prompt_token_ids', []), dtype=np.int32
+    )
+    if prompt_ids.shape != (prompt_length,) or not np.array_equal(
+        prompt_ids, stored_prompt_ids
+    ):
+      raise ValueError(
+          f'document {source_doc_id} prompt token IDs do not reproduce.'
+      )
+    image_hash = data_lib._chart_image_hash(task_document['image'])
+    prompt_image_hash = sha256_bytes(
+        canonical_json({
+            'prompt_token_ids': prompt_ids.tolist(),
+            'image_sha256': image_hash,
+        }).encode('utf-8')
+    )
+    prompt_image_hashes.add(prompt_image_hash)
+
+    candidate_texts = []
+    for candidate in candidates:
+      required = {
+          'text', 'completion_token_ids', 'token_count', 'standard_correct',
+          'train_strict_correct', 'trajectory_id', 'seed',
+      }
+      missing = sorted(required - set(candidate))
+      if missing:
+        raise ValueError(
+            f'document {source_doc_id} candidate is missing {missing}.'
+        )
+      completion_ids = [
+          int(value) for value in candidate['completion_token_ids']
+      ]
+      if len(completion_ids) != int(candidate['token_count']):
+        raise ValueError(
+            f'document {source_doc_id} has inconsistent completion tokens.'
+        )
+      decoded = _decode_completion(processor, completion_ids)
+      if decoded != candidate['text']:
+        raise ValueError(
+            f'document {source_doc_id} candidate '
+            f'{candidate["candidate_index"]} token IDs do not reproduce text.'
+        )
+      candidate_texts.append(decoded)
+
+    observed_relaxed, observed_strict = score_chartqa_reference_completions(
+        candidate_texts, labels
+    )
+    stored_relaxed = [bool(value) for value in (
+        candidate['standard_correct'] for candidate in candidates
+    )]
+    stored_strict = [bool(value) for value in (
+        candidate['train_strict_correct'] for candidate in candidates
+    )]
+    if observed_relaxed != stored_relaxed or observed_strict != stored_strict:
+      raise ValueError(
+          f'document {source_doc_id} stored ChartQA scores do not reproduce.'
+      )
+    stored_metrics = stored.get('metrics', {})
+    expected_metrics = chartqa_passk.document_metrics(
+        observed_relaxed, observed_strict
+    )
+    for name, expected in expected_metrics.items():
+      if not np.isclose(
+          float(stored_metrics.get(name, np.nan)),
+          float(expected),
+          rtol=1e-12,
+          atol=1e-12,
+      ):
+        raise ValueError(
+            f'document {source_doc_id} metric {name} does not reproduce.'
+        )
+
+    for candidate, decoded, is_relaxed, is_strict in zip(
+        candidates, candidate_texts, observed_relaxed, observed_strict
+    ):
+      candidate_index = int(candidate['candidate_index'])
+      trajectory_index = source_doc_id * candidates_per_document + candidate_index
+      completion_ids = [
+          int(value) for value in candidate['completion_token_ids']
+      ]
+      total_tokens += len(completion_ids)
+      relaxed_correct += int(is_relaxed)
+      strict_correct += int(is_strict)
+      normalized.append({
+          'trajectory_schema_version': TRAJECTORY_SCHEMA_VERSION,
+          'task': 'chartqa',
+          'conditioning_policy': (
+              'checkpoint_222_temperature1_top_p0.95_four_samples'
+          ),
+          'doc_id': trajectory_index,
+          'source_doc_id': source_doc_id,
+          'source_id': str(source_doc_id),
+          'candidate_index': candidate_index,
+          'candidate_seed': int(candidate['seed']),
+          'trajectory_id': str(candidate['trajectory_id']),
+          'checkpoint_step': checkpoint_step,
+          'question': question,
+          'question_type': split,
+          'answers': labels,
+          'prompt': prompt,
+          'prompt_token_ids': prompt_ids.tolist(),
+          'completion_token_ids': completion_ids,
+          'completion_text': decoded,
+          'completion_length': len(completion_ids),
+          'terminated': bool(candidate.get('terminated', False)),
+          'truncated': bool(candidate.get('truncated', False)),
+          'relaxed_score': float(is_relaxed),
+          'strict_correct': bool(is_strict),
+          'full_correct': bool(is_strict),
+          'image_sha256': image_hash,
+          'prompt_image_sha256': prompt_image_hash,
+      })
+
+  expected_trajectories = expected_rows * candidates_per_document
+  if len(normalized) != expected_trajectories:
+    raise AssertionError('normalized ChartQA trajectory grid is incomplete.')
+  if [int(row['doc_id']) for row in normalized] != list(
+      range(expected_trajectories)
+  ):
+    raise AssertionError('normalized ChartQA trajectory indices are not dense.')
+  if len(evaluation_fingerprints) > 1:
+    raise ValueError('ChartQA result shards used different evaluation fingerprints.')
+  if (
+      expected_rows == CHARTQA_EXPECTED_ROWS
+      and candidates_per_document == CHARTQA_CANDIDATES_PER_DOCUMENT
+      and (
+          relaxed_correct != CHARTQA_REFERENCE_RELAXED_CORRECT
+          or strict_correct != CHARTQA_REFERENCE_STRICT_CORRECT
+      )
+  ):
+    raise ValueError(
+        'canonical ChartQA candidate scores changed: '
+        f'relaxed={relaxed_correct}, strict={strict_correct}.'
+    )
+  manifest = {
+      'trajectory_schema_version': TRAJECTORY_SCHEMA_VERSION,
+      'task': 'chartqa',
+      'conditioning_policy': (
+          'checkpoint_222_temperature1_top_p0.95_four_samples'
+      ),
+      'checkpoint_step': checkpoint_step,
+      'num_documents': expected_rows,
+      'candidates_per_document': candidates_per_document,
+      'num_trajectories': len(normalized),
+      'num_tokens': total_tokens,
+      'source_ids_sha256': observed_source_hash,
+      'unique_prompt_image_hashes': len(prompt_image_hashes),
+      'evaluation_fingerprint': (
+          next(iter(evaluation_fingerprints)) if evaluation_fingerprints else None
+      ),
+      'scorer_semantics': CHARTQA_REFERENCE_SCORER,
+      'scorer_source_revision': 'd41dbfbaa05a18b764b4be313dfb1d2440d91fa7',
+      'relaxed_score_mean': relaxed_correct / len(normalized),
+      'strict_score_mean': strict_correct / len(normalized),
+      'relaxed_correct_count': relaxed_correct,
+      'strict_correct_count': strict_correct,
       'trajectory_content_sha256': sha256_bytes(
           '\n'.join(canonical_json(row) for row in normalized).encode('utf-8')
       ),
