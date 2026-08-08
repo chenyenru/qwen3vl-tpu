@@ -145,6 +145,42 @@ def score_completions(
   )
 
 
+def dapo_overlong_rewards(
+    completion_token_counts: Sequence[int],
+    *,
+    buffer_length: int,
+    buffer_penalty: float,
+    max_response_length: int,
+) -> np.ndarray:
+  """Return DAPO soft-overlong rewards from exact generated-token counts."""
+  counts = np.asarray(completion_token_counts)
+  if counts.ndim != 1:
+    raise ValueError(
+        'completion_token_counts must be rank 1; '
+        f'received shape {counts.shape}.'
+    )
+  if not np.issubdtype(counts.dtype, np.integer) or np.any(counts < 0):
+    raise ValueError(
+        'completion_token_counts must contain non-negative integers.'
+    )
+  if buffer_length < 0 or buffer_length > max_response_length:
+    raise ValueError(
+        'buffer_length must be between 0 and max_response_length.'
+    )
+  if buffer_penalty < 0 or max_response_length < 1:
+    raise ValueError(
+        'buffer_penalty must be non-negative and max_response_length positive.'
+    )
+  if buffer_length == 0:
+    return np.zeros(counts.shape, dtype=np.float32)
+  expected_response_length = max_response_length - buffer_length
+  exceed_length = counts.astype(np.float32) - expected_response_length
+  return np.minimum(
+      -exceed_length / buffer_length * buffer_penalty,
+      0.0,
+  ).astype(np.float32)
+
+
 def dump_step_samples(
     config: TrainerConfig,
     step: int,
@@ -155,6 +191,8 @@ def dump_step_samples(
     answer_rewards: np.ndarray,
     raw_format_rewards: np.ndarray,
     format_rewards: np.ndarray,
+    dapo_overlong_rewards: np.ndarray,
+    completion_token_counts: np.ndarray,
     rewards: np.ndarray,
 ) -> None:
   """Append grouped rollout samples for offline analysis."""
@@ -177,6 +215,10 @@ def dump_step_samples(
               'answer_reward': float(answer_rewards[index]),
               'format_reward_raw': float(raw_format_rewards[index]),
               'format_reward': float(format_rewards[index]),
+              'dapo_overlong_reward': float(
+                  dapo_overlong_rewards[index]
+              ),
+              'completion_token_count': int(completion_token_counts[index]),
               'reward': float(rewards[index]),
           }
           for generation_index, index in enumerate(range(lo, hi))

@@ -79,6 +79,26 @@ def test_reward_alpha_is_literal_answer_format_mixture() -> None:
   np.testing.assert_allclose(total, [1.0, 0.2, 0.8, 0.0])
 
 
+def test_dapo_overlong_reward_uses_generated_token_counts() -> None:
+  rewards = data_lib.dapo_overlong_rewards(
+      [70, 80, 90, 100],
+      buffer_length=20,
+      buffer_penalty=1.0,
+      max_response_length=100,
+  )
+  np.testing.assert_allclose(rewards, [0.0, 0.0, -0.5, -1.0])
+
+
+def test_disabled_dapo_overlong_reward_is_exactly_zero() -> None:
+  rewards = data_lib.dapo_overlong_rewards(
+      [0, 128],
+      buffer_length=0,
+      buffer_penalty=1.0,
+      max_response_length=128,
+  )
+  np.testing.assert_array_equal(rewards, np.zeros(2, dtype=np.float32))
+
+
 def test_compute_advantages_matches_tunix() -> None:
   rewards = np.array([0.0, 0.5, 1.0, 1.5, 3.0, 3.0, 5.0, 7.0])
   np.testing.assert_allclose(

@@ -28,6 +28,9 @@ def test_defaults_are_fixed_tunix_v1() -> None:
   assert config.kl_coeff == 0.04
   assert config.loss_agg_mode == 'sequence-mean-token-mean'
   assert config.reward_alpha == 0.2
+  assert not config.dapo_overlong_enabled
+  assert config.dapo_overlong_buffer_length == 0
+  assert config.dapo_overlong_buffer_penalty == 1.0
   assert not config.gradient_diagnostics_enabled
   assert not config.replicate_prompts
   assert not config.vllm_global_mesh
@@ -51,6 +54,24 @@ def test_reward_alpha_parses_and_is_bounded() -> None:
       config_lib.TrainerConfig.from_env({
           'QWEN3VL_REWARD_ALPHA': value,
       })
+
+
+def test_dapo_overlong_config_is_explicit_and_bounded() -> None:
+  config = config_lib.TrainerConfig.from_env({
+      'QWEN3VL_DAPO_OVERLONG_BUFFER_LENGTH': '32',
+      'QWEN3VL_DAPO_OVERLONG_BUFFER_PENALTY': '0.5',
+  })
+  assert config.dapo_overlong_enabled
+  assert config.dapo_overlong_buffer_length == 32
+  assert config.dapo_overlong_buffer_penalty == 0.5
+
+  for env, message in (
+      ({'QWEN3VL_DAPO_OVERLONG_BUFFER_LENGTH': '-1'}, 'non-negative'),
+      ({'QWEN3VL_DAPO_OVERLONG_BUFFER_LENGTH': '129'}, 'must not exceed'),
+      ({'QWEN3VL_DAPO_OVERLONG_BUFFER_PENALTY': '-0.1'}, 'non-negative'),
+  ):
+    with pytest.raises(ValueError, match=message):
+      config_lib.TrainerConfig.from_env(env)
 
 
 def test_sequence_length_buckets_parse_auto_and_explicit() -> None:

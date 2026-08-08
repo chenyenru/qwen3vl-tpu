@@ -177,6 +177,8 @@ class TrainerConfig:
   kl_coeff: float
   loss_agg_mode: str
   reward_alpha: float
+  dapo_overlong_buffer_length: int
+  dapo_overlong_buffer_penalty: float
   train_micro_batch_size: int | None
   completion_micro_batch_size: int
   data_shuffle_seed: int | None
@@ -223,6 +225,10 @@ class TrainerConfig:
   @property
   def semantics(self) -> str:
     return SEMANTICS_VERSION
+
+  @property
+  def dapo_overlong_enabled(self) -> bool:
+    return self.dapo_overlong_buffer_length > 0
 
   @property
   def sample_dump_enabled(self) -> bool:
@@ -307,6 +313,12 @@ class TrainerConfig:
         kl_coeff=float(env.get('QWEN3VL_KL_COEFF', '0.04')),
         loss_agg_mode=loss_agg_mode,
         reward_alpha=float(env.get('QWEN3VL_REWARD_ALPHA', '0.2')),
+        dapo_overlong_buffer_length=int(
+            env.get('QWEN3VL_DAPO_OVERLONG_BUFFER_LENGTH', '0')
+        ),
+        dapo_overlong_buffer_penalty=float(
+            env.get('QWEN3VL_DAPO_OVERLONG_BUFFER_PENALTY', '1.0')
+        ),
         train_micro_batch_size=_optional_int(
             env, 'QWEN3VL_TRAIN_MICRO_BATCH_SIZE'
         ),
@@ -479,6 +491,20 @@ class TrainerConfig:
       )
     if not 0 <= self.reward_alpha <= 1:
       raise ValueError('QWEN3VL_REWARD_ALPHA must be between 0 and 1.')
+    if self.dapo_overlong_buffer_length < 0:
+      raise ValueError(
+          'QWEN3VL_DAPO_OVERLONG_BUFFER_LENGTH must be non-negative; '
+          'use 0 to disable the penalty.'
+      )
+    if self.dapo_overlong_buffer_length > self.max_new_tokens:
+      raise ValueError(
+          'QWEN3VL_DAPO_OVERLONG_BUFFER_LENGTH must not exceed '
+          f'QWEN3VL_MAX_NEW_TOKENS={self.max_new_tokens}.'
+      )
+    if self.dapo_overlong_buffer_penalty < 0:
+      raise ValueError(
+          'QWEN3VL_DAPO_OVERLONG_BUFFER_PENALTY must be non-negative.'
+      )
     if self.loss_agg_mode not in SUPPORTED_LOSS_AGG_MODES:
       raise ValueError(
           f'Unsupported loss aggregation mode: {self.loss_agg_mode!r}.'

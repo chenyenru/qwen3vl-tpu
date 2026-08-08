@@ -605,6 +605,14 @@ def initialize_wandb(
           'reward_alpha': config.reward_alpha,
           'answer_reward_weight': 1.0 - config.reward_alpha,
           'format_reward_weight': config.reward_alpha,
+          'dapo_overlong_enabled': config.dapo_overlong_enabled,
+          'dapo_overlong_buffer_length': (
+              config.dapo_overlong_buffer_length
+          ),
+          'dapo_overlong_buffer_penalty': (
+              config.dapo_overlong_buffer_penalty
+          ),
+          'dapo_overlong_max_response_length': config.max_new_tokens,
           'max_new_tokens': config.max_new_tokens,
           'max_seq_len': config.max_seq_len,
           'train_seq_len_buckets': list(config.train_seq_len_buckets),
@@ -1145,6 +1153,7 @@ def aggregate_rollout_metrics(
     answer_rewards: Any,
     raw_format_rewards: Any,
     weighted_format_rewards: Any,
+    dapo_overlong_rewards: Any,
     advantages: Any,
     group_reward_stds: Any,
     completion_lengths: Any,
@@ -1159,6 +1168,7 @@ def aggregate_rollout_metrics(
   _put_summary(out, 'reward/answer', answer_rewards)
   _put_summary(out, 'reward/format_raw', raw_format_rewards)
   _put_summary(out, 'reward/format_weighted', weighted_format_rewards)
+  _put_summary(out, 'reward/dapo_overlong', dapo_overlong_rewards)
   _put_summary(out, 'advantage', advantages)
   advantages_a = np.asarray(advantages, dtype=np.float64).reshape(-1)
   out['advantage/zero_fraction'] = float(np.mean(advantages_a == 0))

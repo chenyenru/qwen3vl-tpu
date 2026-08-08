@@ -10,7 +10,7 @@ Flow per rollout step:
   1. Sample ``NUM_PROMPTS`` prompts (image + question + label).
   2. Tile to G generations per prompt.
   3. Roll out completions through the selected vanilla or vLLM engine.
-  4. Score completions with chartqa.check_answer (string match + ±1%).
+  4. Score completions and optionally add token-count DAPO overlong shaping.
   5. Compute group-relative advantages.
   6. Reconstruct multimodal prompt metadata and append the exact raw rollout
      tokens with a generated-token-only loss mask.
@@ -72,6 +72,8 @@ CLIP_EPS_HIGH = CONFIG.clip_eps_high
 KL_COEFF = CONFIG.kl_coeff
 LOSS_AGG_MODE = CONFIG.loss_agg_mode
 REWARD_ALPHA = CONFIG.reward_alpha
+DAPO_OVERLONG_BUFFER_LENGTH = CONFIG.dapo_overlong_buffer_length
+DAPO_OVERLONG_BUFFER_PENALTY = CONFIG.dapo_overlong_buffer_penalty
 TRAIN_MICRO_BATCH_SIZE = CONFIG.train_micro_batch_size
 COMPLETION_MICRO_BATCH_SIZE = CONFIG.completion_micro_batch_size
 DATA_SHUFFLE_SEED = CONFIG.data_shuffle_seed
@@ -578,6 +580,10 @@ def main():
           'reward_alpha': REWARD_ALPHA,
           'answer_reward_weight': 1.0 - REWARD_ALPHA,
           'format_reward_weight': REWARD_ALPHA,
+          'dapo_overlong_buffer_length': DAPO_OVERLONG_BUFFER_LENGTH,
+          'dapo_overlong_buffer_penalty': DAPO_OVERLONG_BUFFER_PENALTY,
+          'dapo_overlong_max_response_length': MAX_NEW_TOKENS,
+          'dapo_overlong_length_unit': 'generated_tokens',
           'step_interpretation': 'optimizer-updates',
       },
       mutable={
@@ -859,8 +865,12 @@ def main():
           ROLLOUT_PROMPT_LEN,
       )
 
-    # 4. Score. Alpha is a convex mixture of unit-scale binary rewards:
-    # answer=(1-alpha)*answer_score and format=alpha*format_score.
+    # 4. Score. Alpha is a convex mixture of unit-scale binary rewards;
+    # DAPO soft-overlong shaping is then added using exact generated-token
+    # counts from the rollout trajectory, not decoded string length.
+    completion_lengths = np.asarray(
+        [len(tokens) for tokens in rollout_out.tokens], dtype=np.int32
+    )
     (
         raw_answer_rewards,
         answer_rewards,
@@ -873,19 +883,29 @@ def main():
         labels,
         REWARD_ALPHA,
     )
+    dapo_overlong_rewards = data_lib.dapo_overlong_rewards(
+        completion_lengths,
+        buffer_length=DAPO_OVERLONG_BUFFER_LENGTH,
+        buffer_penalty=DAPO_OVERLONG_BUFFER_PENALTY,
+        max_response_length=MAX_NEW_TOKENS,
+    )
+    rewards = rewards + dapo_overlong_rewards
     if step == 1 and is_primary:
       logger.info(
           '[reward] raw_answer_unique=%s raw_format_unique=%s alpha=%.4g '
-          'answer_weight=%.4g format_weight=%.4g',
+          'answer_weight=%.4g format_weight=%.4g '
+          'dapo_overlong_enabled=%s buffer_tokens=%d max_tokens=%d '
+          'penalty=%.4g',
           np.unique(raw_answer_rewards).tolist(),
           np.unique(raw_format_rewards).tolist(),
           REWARD_ALPHA,
           1.0 - REWARD_ALPHA,
           REWARD_ALPHA,
+          CONFIG.dapo_overlong_enabled,
+          DAPO_OVERLONG_BUFFER_LENGTH,
+          MAX_NEW_TOKENS,
+          DAPO_OVERLONG_BUFFER_PENALTY,
       )
-    completion_lengths = np.asarray(
-        [len(tokens) for tokens in rollout_out.tokens], dtype=np.float32
-    )
     completion_terminated = getattr(rollout_out, 'terminated', None)
     if completion_terminated is None:
       # Generic rollout engines do not yet expose finish reasons. A completion
@@ -914,6 +934,8 @@ def main():
         answer_rewards,
         raw_format_rewards,
         format_rewards,
+        dapo_overlong_rewards,
+        completion_lengths,
         rewards,
     )
 
@@ -922,13 +944,14 @@ def main():
     if is_primary:
       _first = rollout_out.text[0] if rollout_out.text else ''
       logger.info(
-          '[step %d] completion[0] len=%d label=%r ans_r=%.2f fmt_r=%.2f'
-          ' text=%r',
+          '[step %d] completion[0] tokens=%d label=%r ans_r=%.2f '
+          'fmt_r=%.2f overlong_r=%.2f text=%r',
           step,
-          len(_first),
+          int(completion_lengths[0]),
           labels[0],
           float(answer_rewards[0]),
           float(format_rewards[0]),
+          float(dapo_overlong_rewards[0]),
           _first[:300],
       )
 
@@ -1460,6 +1483,7 @@ def main():
           'answer_rewards': jnp.asarray(answer_rewards),
           'raw_format_rewards': jnp.asarray(raw_format_rewards),
           'weighted_format_rewards': jnp.asarray(format_rewards),
+          'dapo_overlong_rewards': jnp.asarray(dapo_overlong_rewards),
           'advantages': jnp.asarray(advantages_np),
           'group_stds': jnp.asarray(std.reshape(-1)),
           'completion_lengths': jnp.asarray(completion_lengths),
@@ -1531,6 +1555,9 @@ def main():
           ).reshape(-1),
           weighted_format_rewards=np.asarray(
               gathered_metrics['weighted_format_rewards']
+          ).reshape(-1),
+          dapo_overlong_rewards=np.asarray(
+              gathered_metrics['dapo_overlong_rewards']
           ).reshape(-1),
           advantages=np.asarray(
               gathered_metrics['advantages']

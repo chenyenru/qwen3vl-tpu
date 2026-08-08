@@ -16,6 +16,7 @@ def test_global_rollout_aggregation_and_cumulative_timing() -> None:
       answer_rewards=[0.0, 1.0, 1.0, 2.0],
       raw_format_rewards=[0.0, 1.0, 1.0, 1.0],
       weighted_format_rewards=[0.0, 0.1, 0.1, 0.1],
+      dapo_overlong_rewards=[0.0, 0.0, -0.5, -1.0],
       advantages=[-1.0, 0.0, 0.0, 1.0],
       group_reward_stds=[0.0, 2.0],
       completion_lengths=[2, 4, 6, 8],
@@ -37,6 +38,7 @@ def test_global_rollout_aggregation_and_cumulative_timing() -> None:
   assert metrics['throughput/completion_tokens_per_sec'] == 2.0
   assert metrics['actor_critic/score/mean'] == metrics['reward/mean']
   assert metrics['reward/answer_raw/mean'] == 0.75
+  assert metrics['reward/dapo_overlong/mean'] == -0.375
 
 
 def test_no_terminated_completions_is_well_defined() -> None:
@@ -44,6 +46,7 @@ def test_no_terminated_completions_is_well_defined() -> None:
       rewards=[0.0, 0.0], raw_answer_rewards=[0.0, 0.0],
       answer_rewards=[0.0, 0.0],
       raw_format_rewards=[0.0, 0.0], weighted_format_rewards=[0.0, 0.0],
+      dapo_overlong_rewards=[0.0, 0.0],
       advantages=[0.0, 0.0], group_reward_stds=[0.0],
       completion_lengths=[8, 8], terminated=[False, False],
       prompt_token_count=4,
