@@ -51,6 +51,19 @@ an exact 80% answer / 20% format mixture. The former
 whose native positive value was already `0.1`, making its effective scale
 ambiguous.
 
+### Prompt sampling
+
+Set `QWEN3VL_DATA_SHUFFLE_SEED` to an unsigned 32-bit integer to replay prompt
+sampling exactly. Every JAX process receives the same root seed: Grain first
+selects a disjoint process-local shard, then deterministically reshuffles that
+shard on every epoch. The same seed also controls logical training-chunk order;
+do not derive process- or host-specific seeds.
+
+Dataset identity, sampler semantics, sharding, process count, local prompt
+count, seed, and Grain version are immutable resume settings. A checkpoint
+created without the complete sampling provenance must start a new run rather
+than silently resuming under different prompt-order semantics.
+
 ### Resume
 
 ```bash

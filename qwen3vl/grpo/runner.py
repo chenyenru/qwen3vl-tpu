@@ -522,6 +522,9 @@ def main():
       jax.device_count(),
       jax.local_device_count(),
   )
+  sampling_manifest = data_lib.dataset_sampling_manifest(
+      CONFIG, process_count=jax.process_count()
+  )
   run_manifest = tracking.build_run_manifest(
       immutable={
           'source_manifest_hash': os.environ.get(
@@ -564,6 +567,7 @@ def main():
           'rollout_fsdp': CONFIG.rollout_fsdp,
           'replicate_prompts': CONFIG.replicate_prompts,
           'overfit': OVERFIT,
+          **sampling_manifest,
           'max_new_tokens': MAX_NEW_TOKENS,
           'max_seq_len': MAX_SEQ_LEN,
           'rollout_cache_size': CONFIG.rollout_cache_size,
@@ -759,6 +763,7 @@ def main():
           is_primary=True,
           run_spec=wandb_spec,
           optimizer_updates_per_rollout=optimizer_updates_per_outer_step,
+          dataset_sampling_manifest=sampling_manifest,
       )
     except Exception as error:  # Propagate through the coordination service.
       wandb_init_error = error

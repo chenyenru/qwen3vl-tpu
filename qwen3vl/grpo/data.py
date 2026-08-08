@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 from io import BytesIO
 import json
+import logging
 import os
 from typing import Any, Sequence
 
@@ -20,6 +22,29 @@ from qwen3vl.grpo.config import TrainerConfig
 from qwen3vl.reward_fn import chartqa as chartqa_reward
 from qwen3vl.utils import EncodedBatch, encode_batch
 from qwen3vl.utils import normalize_image_rows
+
+
+logger = logging.getLogger(__name__)
+
+DATASET_SAMPLING_SEMANTICS = 'grain-shard-then-epoch-shuffle-v1'
+DATASET_NUM_EPOCHS = 1000
+GRAIN_VERSION = importlib.metadata.version('grain')
+
+DATASET_RESUME_FIELDS = (
+    'dataset_id',
+    'dataset_split',
+    'prompt_dataset_sampling',
+    'prompt_dataset_num_epochs',
+    'prompt_dataset_shuffle',
+    'prompt_dataset_shuffle_seed',
+    'prompt_dataset_sharding',
+    'prompt_dataset_process_count',
+    'prompt_dataset_local_prompts_per_rollout',
+    'prompt_dataset_replicate_prompts',
+    'prompt_dataset_overfit',
+    'prompt_dataset_consumption',
+    'prompt_dataset_grain_version',
+)
 
 
 class PrepareChartQA(grain.MapTransform):
@@ -156,8 +181,56 @@ def _load_hf_dataset(dataset_id: str, split: str) -> datasets.Dataset:
   return saved
 
 
+def create_dataset_sampler(
+    *,
+    num_records: int,
+    shard_options: grain.ShardOptions,
+    shuffle_seed: int | None,
+) -> grain.IndexSampler:
+  """Create the deterministic sampler shared by fresh and resumed runs.
+
+  Every JAX process receives the same root seed. ``shard_options`` first
+  selects a disjoint process-local range; Grain then permutes that range with
+  a different deterministic permutation each epoch. Per-process seeds are
+  neither required nor desirable for exact replay after worker replacement.
+  """
+  return grain.IndexSampler(
+      num_records=num_records,
+      num_epochs=DATASET_NUM_EPOCHS,
+      shard_options=shard_options,
+      shuffle=shuffle_seed is not None,
+      seed=shuffle_seed,
+  )
+
+
+def dataset_sampling_manifest(
+    config: TrainerConfig, *, process_count: int
+) -> dict[str, Any]:
+  """Return all fields required to reproduce prompt order after resume."""
+  replicated = config.overfit or config.replicate_prompts or process_count == 1
+  return {
+      'dataset_id': config.dataset_id,
+      'dataset_split': config.dataset_split,
+      'prompt_dataset_sampling': DATASET_SAMPLING_SEMANTICS,
+      'prompt_dataset_num_epochs': DATASET_NUM_EPOCHS,
+      'prompt_dataset_shuffle': config.data_shuffle_seed is not None,
+      'prompt_dataset_shuffle_seed': config.data_shuffle_seed,
+      'prompt_dataset_sharding': (
+          'replicated' if replicated else 'jax-process-drop-remainder'
+      ),
+      'prompt_dataset_process_count': process_count,
+      'prompt_dataset_local_prompts_per_rollout': config.num_prompts,
+      'prompt_dataset_replicate_prompts': config.replicate_prompts,
+      'prompt_dataset_overfit': config.overfit,
+      'prompt_dataset_consumption': (
+          'fixed-first-batch' if config.overfit else 'stream'
+      ),
+      'prompt_dataset_grain_version': GRAIN_VERSION,
+  }
+
+
 def create_dataset(config: TrainerConfig) -> grain.DataLoader:
-  """Create the process-sharded ChartQA or ChartQAPro input stream."""
+  """Create a process-sharded, deterministic ChartQA/ChartQAPro stream."""
   hf_ds = _load_hf_dataset(config.dataset_id, config.dataset_split)
   if config.dataset_task == 'chartqapro':
     train_indices, heldout_indices = chartqapro_partition_indices(
@@ -176,14 +249,20 @@ def create_dataset(config: TrainerConfig) -> grain.DataLoader:
     shard_options = grain.NoSharding()
   else:
     shard_options = grain.ShardByJaxProcess(drop_remainder=True)
+  logger.info(
+      '[data] records=%d sampler=%s shuffle=%s seed=%s shard=%r',
+      len(hf_ds),
+      DATASET_SAMPLING_SEMANTICS,
+      config.data_shuffle_seed is not None,
+      config.data_shuffle_seed,
+      shard_options,
+  )
   return grain.DataLoader(
       data_source=hf_ds,
-      sampler=grain.IndexSampler(
+      sampler=create_dataset_sampler(
           num_records=len(hf_ds),
-          num_epochs=1000,
           shard_options=shard_options,
-          shuffle=config.data_shuffle_seed is not None,
-          seed=config.data_shuffle_seed,
+          shuffle_seed=config.data_shuffle_seed,
       ),
       operations=[prepare],
       worker_count=0,

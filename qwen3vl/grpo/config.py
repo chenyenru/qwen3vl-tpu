@@ -567,8 +567,13 @@ class TrainerConfig:
       raise ValueError(
           'QWEN3VL_WANDB_REWIND=1 requires QWEN3VL_RESUME_FROM.'
       )
-    if self.data_shuffle_seed is not None and self.data_shuffle_seed < 0:
-      raise ValueError('QWEN3VL_DATA_SHUFFLE_SEED must be non-negative.')
+    if (
+        self.data_shuffle_seed is not None
+        and not 0 <= self.data_shuffle_seed < 2**32
+    ):
+      raise ValueError(
+          'QWEN3VL_DATA_SHUFFLE_SEED must be an unsigned 32-bit integer.'
+      )
     vision_caps = (
         self.forced_vision_length,
         self.forced_vision_windows,

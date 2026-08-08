@@ -37,7 +37,7 @@ google-resumable-media==2.9.0
 -e git+ssh://git@github.com/CLRT19/tunix.git@ecc80d710dfe33ac0e7bc0f83bd8b749c75d738c#egg=google_tunix
 google_metrax==0.2.4
 googleapis-common-protos==1.75.0
-grain==0.2.16
+grain==0.2.18
 grpc-google-iam-v1==0.14.4
 grpcio==1.80.0
 grpcio-status==1.80.0

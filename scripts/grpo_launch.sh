@@ -13,6 +13,7 @@
 #   QWEN3VL_NUM_ITERATIONS=1           QWEN3VL_LOSS_AGG_MODE=sequence-mean-token-mean
 #   QWEN3VL_TRAIN_MICRO_BATCH_SIZE=<global prompts>
 #   QWEN3VL_ACTOR_TRAIN_COMPLETION_MICRO_BATCH_SIZE=<local completions>
+#   QWEN3VL_DATA_SHUFFLE_SEED=<uint32>  (prompt epochs + logical train chunks)
 #   QWEN3VL_TRAIN_SEQ_LEN_BUCKETS=auto|1024,1536,...,<MAX_SEQ_LEN>
 #   QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE=6144,17152  (diagnostic-only)
 #   QWEN3VL_MAX_STEPS=4               QWEN3VL_LR=1e-6             QWEN3VL_GRAD_CLIP=0

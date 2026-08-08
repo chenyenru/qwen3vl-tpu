@@ -65,7 +65,7 @@ google-resumable-media==2.9.0
 google-tunix==0.1.7
 google_metrax==0.2.4
 googleapis-common-protos==1.75.0
-grain==0.2.16
+grain==0.2.18
 grpc-google-iam-v1==0.14.4
 grpcio==1.80.0
 grpcio-status==1.80.0

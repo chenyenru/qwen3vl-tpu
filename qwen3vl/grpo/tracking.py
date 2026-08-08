@@ -551,6 +551,7 @@ def initialize_wandb(
     is_primary: bool,
     run_spec: WandbRunSpec | None,
     optimizer_updates_per_rollout: int,
+    dataset_sampling_manifest: Mapping[str, Any] | None = None,
 ) -> Any | None:
   """Initialize process-zero W&B logging with the stable metric schema."""
   if not config.wandb_enabled or not is_primary:
@@ -618,6 +619,7 @@ def initialize_wandb(
           'train_seq_len_buckets': list(config.train_seq_len_buckets),
           'overfit': config.overfit,
           'rollout_fsdp': config.rollout_fsdp,
+          **dict(dataset_sampling_manifest or {}),
       },
   }
   # W&B 0.28 requires resume and resume_from to be mutually exclusive.
