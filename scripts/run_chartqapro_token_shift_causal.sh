@@ -26,7 +26,9 @@ seed_namespace=${SEED_NAMESPACE:-chartqapro-lr3e5-step40-causal-v1}
 budget_mode=${BUDGET_MODE:-sparse}
 dense_max_budget=${DENSE_MAX_BUDGET:-100}
 checkpoint_samples=${CHECKPOINT_SAMPLES:-4}
-compatible_resume_source_revisions=${COMPATIBLE_RESUME_SOURCE_REVISIONS:-e82f253e54d7c1cc4fdfbe57d3db9c8e7498c0d8}
+compatible_resume_source_revisions=${COMPATIBLE_RESUME_SOURCE_REVISIONS-e82f253e54d7c1cc4fdfbe57d3db9c8e7498c0d8}
+forward_threshold=${FORWARD_THRESHOLD:-}
+reverse_threshold=${REVERSE_THRESHOLD:-}
 local_staging_root=${LOCAL_STAGING_ROOT:-/tmp/qwen3vl_token_shift_causal_staging_${SOURCE_REVISION}_${run_id}}
 quick_root=${QUICK_ROOT:-/home/rebecca/bucket/token_shift/chartqapro_token_shift_quick_lr3e5_step40_3f5a842_20260805}
 archive=/tmp/qwen3vl_token_shift_causal_${SOURCE_REVISION}_${run_id}_pod${pod_index}.tar.gz
@@ -103,6 +105,18 @@ if [[ "$mode" == crosssample ]]; then
     /home/rebecca/bucket/token_shift/*) ;;
     *) echo "REFERENCE_ROOT must be inside the East5 token_shift mount" >&2; exit 2 ;;
   esac
+  if [[ -n "$forward_threshold" && -z "$reverse_threshold" ]] \
+      || [[ -z "$forward_threshold" && -n "$reverse_threshold" ]]; then
+    echo "FORWARD_THRESHOLD and REVERSE_THRESHOLD must be set together" >&2
+    exit 2
+  fi
+  threshold_pattern='^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$'
+  if [[ -n "$forward_threshold" ]] \
+      && { [[ ! "$forward_threshold" =~ $threshold_pattern ]] \
+        || [[ ! "$reverse_threshold" =~ $threshold_pattern ]]; }; then
+    echo "directional thresholds must be non-negative finite numbers" >&2
+    exit 2
+  fi
 fi
 if [[ "$(git -C "$repo_dir" rev-parse "$SOURCE_REVISION^{commit}")" != "$SOURCE_REVISION" ]]; then
   echo "SOURCE_REVISION must be the full local commit ID" >&2
@@ -195,6 +209,9 @@ extra_args=""
 if [[ "$mode" == crosssample ]]; then
   phase=cross-sample
   extra_args="--reference-trajectories '$reference_root/merged/reference_trajectories.jsonl' --threshold-manifest '$reference_root/merged/threshold_manifest.json' --budget-mode '$budget_mode' --dense-max-budget '$dense_max_budget' --local-staging-root '$local_staging_root' --checkpoint-samples '$checkpoint_samples'"
+  if [[ -n "$forward_threshold" ]]; then
+    extra_args+=" --forward-threshold '$forward_threshold' --reverse-threshold '$reverse_threshold'"
+  fi
   IFS=',' read -r -a compatible_revisions <<< "$compatible_resume_source_revisions"
   for revision in "${compatible_revisions[@]}"; do
     [[ -z "$revision" ]] && continue

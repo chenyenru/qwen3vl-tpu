@@ -86,10 +86,35 @@ def _initialize_logical_shard(
 ) -> tuple[int, int, int]:
   """Initialize one physical pod and expose its global artifact shard."""
   vm_worker_index = args.worker_index
-  workers_per_pod = args.worker_count
-  local_worker_index = checkpoint_lib.initialize_distributed(
-      workers_per_pod, timeout_seconds=600
+  physical_worker_count = args.worker_count
+  workers_per_pod = (
+      args.logical_workers_per_pod
+      if args.logical_workers_per_pod is not None
+      else physical_worker_count
   )
+  logical_worker_offset = args.logical_worker_offset
+  if (
+      logical_worker_offset < 0
+      or logical_worker_offset + physical_worker_count > workers_per_pod
+  ):
+    raise ValueError(
+        'logical worker offset plus physical worker count exceeds the '
+        'logical workers per pod.'
+    )
+  if args.independent_host:
+    # A v6e-4 owns one logical shard but is intentionally not a member of a
+    # cross-host JAX process group.  Keep the historical pod/shard coordinates
+    # so its artifacts remain topology-compatible with the 3 x 16 layout.
+    if jax.distributed.is_initialized() or jax.process_count() != 1:
+      raise ValueError(
+          'independent_host requires exactly one non-distributed JAX process.'
+      )
+    local_worker_index = vm_worker_index
+  else:
+    local_worker_index = checkpoint_lib.initialize_distributed(
+        physical_worker_count, timeout_seconds=600
+    )
+  local_worker_index += logical_worker_offset
   global_worker_index, global_worker_count = _logical_shard_identity(
       local_worker_index=local_worker_index,
       workers_per_pod=workers_per_pod,
@@ -153,6 +178,38 @@ def _legacy_cross_sample_run_config(
         f'checkpoint counter {error.args[0]!r} is missing.'
     ) from error
   return compatible
+
+
+def _same_layout_cross_sample_run_config(
+    run_config: Mapping[str, Any], source_revision: str
+) -> dict[str, Any]:
+  """Rebind only provenance for a scientifically identical resume layout."""
+  compatible = dict(run_config)
+  compatible['source_revision'] = source_revision
+  return compatible
+
+
+def _scientific_cross_sample_run_config(
+    run_config: Mapping[str, Any],
+) -> dict[str, Any]:
+  """Remove provenance and transport choices from a causal configuration.
+
+  Shards may be produced either by one host generating all samples for its
+  documents or by eight hosts generating one sample each and assembling on
+  worker 0.  Those layouts are scientifically interchangeable only when all
+  remaining fields (model/checkpoint identity, inputs, seeds, thresholds,
+  budgets, and decoding parameters) are byte-for-byte identical.
+  """
+  scientific = dict(run_config)
+  for name in (
+      'source_revision',
+      'resume_artifact_layout',
+      'bucket_uploads_per_document',
+      'checkpoint_samples',
+      'execution_layout',
+  ):
+    scientific.pop(name, None)
+  return scientific
 
 
 def _device_tree(value):
@@ -1119,12 +1176,82 @@ def _publish_file_once(local_path: Path, output_path: Path) -> None:
     raise ValueError(f'published artifact checksum mismatch: {output_path}.')
 
 
+def _parse_selected_dense_budgets(value: str) -> tuple[int, ...]:
+  try:
+    parsed = tuple(int(item.strip()) for item in value.split(','))
+  except ValueError as error:
+    raise argparse.ArgumentTypeError(
+        'selected dense budgets must be comma-separated integers.'
+    ) from error
+  try:
+    return causal.selected_dense_budgets(parsed)
+  except ValueError as error:
+    raise argparse.ArgumentTypeError(str(error)) from error
+
+
+def _uses_dense_reuse(args: argparse.Namespace) -> bool:
+  return args.budget_mode in ('dense', 'selected_dense')
+
+
 def _crosssample_budgets(args: argparse.Namespace) -> tuple[int, ...]:
   if args.budget_mode == 'sparse':
     return causal.BUDGETS
   if args.budget_mode == 'dense':
     return causal.dense_budgets(args.dense_max_budget)
+  if args.budget_mode == 'selected_dense':
+    if args.selected_dense_budgets is None:
+      raise ValueError(
+          'selected_dense mode requires --selected-dense-budgets.'
+      )
+    return causal.selected_dense_budgets(args.selected_dense_budgets)
   raise ValueError(f'unknown cross-sampling budget mode: {args.budget_mode!r}.')
+
+
+def _crosssample_thresholds(
+    args: argparse.Namespace,
+    threshold_manifest: Mapping[str, Any],
+) -> dict[str, float]:
+  """Resolve either the reference p95 or an explicit directional pair."""
+  forward = args.forward_threshold
+  reverse = args.reverse_threshold
+  if (forward is None) != (reverse is None):
+    raise ValueError(
+        'forward_threshold and reverse_threshold must be set together.'
+    )
+  if forward is None:
+    scalar = float(threshold_manifest['truncated_js_percentile_value'])
+    return causal.validate_directional_thresholds({
+        direction: scalar for direction in causal.DIRECTIONS
+    })
+  return causal.validate_directional_thresholds({
+      'forward': forward,
+      'reverse': reverse,
+  })
+
+
+def _reference_rows_for_samples(
+    references: Sequence[Mapping[str, Any]],
+    *,
+    samples_per_document: int,
+    allow_audited_prefix: bool,
+) -> dict[tuple[int, int], Mapping[str, Any]]:
+  """Select an exact grid or a fixed-threshold prefix of an audited grid."""
+  rows = {
+      (int(row['doc_id']), int(row['sample_index'])): row
+      for row in references
+  }
+  if len(rows) != len(references):
+    raise ValueError('reference trajectories contain duplicate keys.')
+  expected = {
+      (doc_id, sample_index)
+      for doc_id in range(causal.EXPECTED_DOCUMENTS)
+      for sample_index in range(samples_per_document)
+  }
+  if set(rows) == expected:
+    return rows
+  if allow_audited_prefix and expected < set(rows):
+    return {key: rows[key] for key in expected}
+  raise ValueError('reference trajectories do not cover the causal sample grid.')
 
 
 def _endpoint_equal(
@@ -1199,23 +1326,23 @@ def cross_sample_command(args: argparse.Namespace) -> None:
   trajectory_path, trajectories, heldout = _load_inputs(args)
   reference_path = Path(args.reference_trajectories)
   references = _load_jsonl(reference_path)
-  reference_rows = {
-      (int(row['doc_id']), int(row['sample_index'])): row for row in references
-  }
-  expected_reference_keys = {
-      (doc_id, sample_index)
-      for doc_id in range(causal.EXPECTED_DOCUMENTS)
-      for sample_index in range(args.samples_per_document)
-  }
-  if set(reference_rows) != expected_reference_keys:
-    raise ValueError('reference trajectories do not cover the causal sample grid.')
   threshold_path = Path(args.threshold_manifest)
   threshold_manifest = json.loads(threshold_path.read_text(encoding='utf-8'))
-  threshold = float(threshold_manifest['truncated_js_percentile_value'])
+  thresholds = _crosssample_thresholds(args, threshold_manifest)
+  fixed_directional = args.forward_threshold is not None
+  reference_rows = _reference_rows_for_samples(
+      references,
+      samples_per_document=args.samples_per_document,
+      allow_audited_prefix=fixed_directional,
+  )
+  reference_samples = int(threshold_manifest['samples_per_document'])
   if (
       float(threshold_manifest['percentile']) != 95.0
-      or int(threshold_manifest['samples_per_document'])
-      != args.samples_per_document
+      or (
+          reference_samples < args.samples_per_document
+          if fixed_directional
+          else reference_samples != args.samples_per_document
+      )
       or threshold_manifest['reference_trajectories_sha256']
       != _sha256(reference_path)
   ):
@@ -1232,13 +1359,13 @@ def cross_sample_command(args: argparse.Namespace) -> None:
   checkpoint_ranges = _cross_checkpoint_ranges(
       args.samples_per_document, args.checkpoint_samples
   )
+  dense_reuse = _uses_dense_reuse(args)
   run_config = {
       'phase': 'cross_sample',
       'source_revision': _source_revision(),
       'trajectory_input_sha256': _sha256(trajectory_path),
       'reference_trajectories_sha256': _sha256(reference_path),
       'threshold_manifest_sha256': _sha256(threshold_path),
-      'threshold': threshold,
       'checkpoint_step': args.checkpoint_step,
       'checkpoint_counters': checkpoint_counters,
       'model_identity': model_identity,
@@ -1252,7 +1379,7 @@ def cross_sample_command(args: argparse.Namespace) -> None:
       ),
       'dense_execution': (
           'unlimited_dual_policy_trunk_then_primary_prefix_branches'
-          if args.budget_mode == 'dense' else None
+          if dense_reuse else None
       ),
       'resume_artifact_layout': (
           'gzip_jsonl_sample_checkpoints_plus_one_bundle_per_document'
@@ -1269,6 +1396,21 @@ def cross_sample_command(args: argparse.Namespace) -> None:
       'presence_penalty': 0.0,
       'candidate_cap': args.candidate_cap,
   }
+  if args.budget_mode == 'selected_dense':
+    run_config['selected_dense_budgets'] = list(budgets)
+  if args.forward_threshold is None:
+    # Preserve the legacy scalar schema exactly so the existing p95 artifacts
+    # remain compatible when this revision is used for a resume.
+    run_config['threshold'] = thresholds['forward']
+  else:
+    run_config['threshold_protocol'] = 'fixed_directional'
+    run_config['thresholds'] = thresholds
+    if reference_samples != args.samples_per_document:
+      run_config['reference_sample_selection'] = {
+          'kind': 'zero_based_prefix',
+          'selected_samples_per_document': args.samples_per_document,
+          'audited_reference_samples_per_document': reference_samples,
+      }
   if args.seed_namespace != threshold_manifest['seed_namespace']:
     raise ValueError('cross-sampling seed namespace differs from references.')
   config_sha256 = _canonical_hash(run_config)
@@ -1278,6 +1420,10 @@ def cross_sample_command(args: argparse.Namespace) -> None:
         run_config, source_revision
     )
     compatible_config_sha256s.append(_canonical_hash(compatible_run_config))
+  for source_revision in args.compatible_checkpoint_source_revision:
+    compatible_config_sha256s.append(_canonical_hash(
+        _same_layout_cross_sample_run_config(run_config, source_revision)
+    ))
   compatible_config_sha256s = sorted(set(compatible_config_sha256s))
   local_staging_root = Path(args.local_staging_root).resolve()
   if (
@@ -1321,10 +1467,16 @@ def cross_sample_command(args: argparse.Namespace) -> None:
         args=args,
     )
     base_primary = _run_crosssample(
-        **common, primary_is_grpo=False, threshold=threshold, budget=0
+        **common,
+        primary_is_grpo=False,
+        threshold=thresholds['forward'],
+        budget=0,
     )
     grpo_primary = _run_crosssample(
-        **common, primary_is_grpo=True, threshold=threshold, budget=0
+        **common,
+        primary_is_grpo=True,
+        threshold=thresholds['reverse'],
+        budget=0,
     )
     always_grpo = _run_crosssample(
         **common, primary_is_grpo=False, threshold=-1.0, budget=-1
@@ -1426,6 +1578,7 @@ def cross_sample_command(args: argparse.Namespace) -> None:
       ):
         raise ValueError(f'reference seed/prompt drift at {doc_id}/{sample_index}.')
       for direction in causal.DIRECTIONS:
+        threshold = thresholds[direction]
         part_path = local_parts_dir / (
             f'doc_{doc_id:05d}_sample_{sample_index:03d}_{direction}.json'
         )
@@ -1448,7 +1601,7 @@ def cross_sample_command(args: argparse.Namespace) -> None:
         unlimited_result = None
         unlimited_decoded = None
         trigger_positions = np.empty((0,), dtype=np.int64)
-        if args.budget_mode == 'dense':
+        if _uses_dense_reuse(args):
           unlimited_result = _run_crosssample(
               base_model,
               grpo_model,
@@ -1512,7 +1665,7 @@ def cross_sample_command(args: argparse.Namespace) -> None:
                 'reference_content_sha256': _canonical_hash(reference),
             })
             continue
-          if args.budget_mode == 'dense':
+          if _uses_dense_reuse(args):
             assert unlimited_result is not None
             assert unlimited_decoded is not None
             if budget == -1 or budget >= len(trigger_positions):
@@ -1856,10 +2009,23 @@ def merge_causal_command(args: argparse.Namespace) -> None:
     manifests.append(manifest)
     trajectory_rows.extend(_load_jsonl(trajectory_path))
     metric_frames.append(pd.read_parquet(metrics_path))
-  if len({manifest['source_revision'] for manifest in manifests}) != 1:
-    raise ValueError('causal shards used different source revisions.')
-  if len({manifest['config_sha256'] for manifest in manifests}) != 1:
-    raise ValueError('causal shards used different configurations.')
+  source_revisions = sorted({
+      str(manifest['source_revision']) for manifest in manifests
+  })
+  config_sha256s = sorted({
+      str(manifest['config_sha256']) for manifest in manifests
+  })
+  scientific_configs = [
+      _scientific_cross_sample_run_config(manifest['config'])
+      for manifest in manifests
+  ]
+  scientific_config_sha256s = {
+      _canonical_hash(config) for config in scientific_configs
+  }
+  if len(scientific_config_sha256s) != 1:
+    raise ValueError(
+        'causal shards used scientifically different configurations.'
+    )
   controls = [
       manifest['endpoint_control'] for manifest in manifests
       if manifest['endpoint_control'] is not None
@@ -1876,6 +2042,7 @@ def merge_causal_command(args: argparse.Namespace) -> None:
     raise ValueError('production endpoint controls did not pass exactly.')
   metrics = pd.concat(metric_frames, ignore_index=True)
   config = manifests[0]['config']
+  scientific_config = scientific_configs[0]
   samples_per_document = int(config['samples_per_document'])
   budgets = tuple(int(value) for value in config['budgets'])
   metrics = causal.validate_causal_rows(
@@ -1886,12 +2053,14 @@ def merge_causal_command(args: argparse.Namespace) -> None:
       ['doc_id', 'sample_index', 'direction', 'budget'], kind='stable'
   ).reset_index(drop=True)
   dense_budget_coverage = None
-  if config.get('budget_mode') == 'dense':
-    max_budget = int(config['dense_max_budget'])
+  if config.get('budget_mode') in ('dense', 'selected_dense'):
+    finite_budgets = [int(value) for value in budgets if int(value) >= 0]
+    max_budget = max(finite_budgets)
     unlimited = metrics[metrics['budget'] == -1]
     maximum_needed = int(unlimited['intervention_count'].max())
     dense_budget_coverage = {
         'finite_max_budget': max_budget,
+        'finite_budget_grid': finite_budgets,
         'maximum_unlimited_intervention_count': maximum_needed,
         'unlimited_trajectories_saturated_by_finite_grid': int(
             (unlimited['intervention_count'] <= max_budget).sum()
@@ -1951,11 +2120,19 @@ def merge_causal_command(args: argparse.Namespace) -> None:
   metrics_path = output_dir / 'causal_metrics.parquet'
   metrics.to_parquet(metrics_path, index=False, compression='zstd')
   manifest = {
-      'merge_schema_version': 1,
+      'merge_schema_version': 2,
       'phase': 'merge_causal',
-      'source_revision': manifests[0]['source_revision'],
+      'source_revision': (
+          source_revisions[0] if len(source_revisions) == 1 else None
+      ),
+      'source_revisions': source_revisions,
       'config': manifests[0]['config'],
-      'config_sha256': manifests[0]['config_sha256'],
+      'config_sha256': (
+          config_sha256s[0] if len(config_sha256s) == 1 else None
+      ),
+      'config_sha256s': config_sha256s,
+      'scientific_config': scientific_config,
+      'scientific_config_sha256': next(iter(scientific_config_sha256s)),
       'documents': causal.EXPECTED_DOCUMENTS,
       'samples_per_document': samples_per_document,
       'directions': list(causal.DIRECTIONS),
@@ -2010,6 +2187,29 @@ def _add_distributed_sampling_arguments(parser: argparse.ArgumentParser) -> None
   parser.add_argument('--worker-count', type=int, required=True)
   parser.add_argument('--pod-index', type=int, default=0)
   parser.add_argument('--pod-count', type=int, default=1)
+  parser.add_argument(
+      '--logical-workers-per-pod',
+      type=int,
+      default=None,
+      help=(
+          'Artifact-topology width when it differs from the physical JAX '
+          'process count, for example 16 logical shards on an 8-host slice.'
+      ),
+  )
+  parser.add_argument(
+      '--logical-worker-offset',
+      type=int,
+      default=0,
+      help='Offset of this physical process group inside the logical pod.',
+  )
+  parser.add_argument(
+      '--independent-host',
+      action='store_true',
+      help=(
+          'Do not form a multi-host JAX process group. The supplied worker '
+          'index still selects one logical shard within pod-index/pod-count.'
+      ),
+  )
   parser.add_argument('--output-dir', required=True)
   parser.add_argument('--finalization-barrier-key', required=True)
   parser.add_argument('--startup-barrier-timeout-seconds', type=int, default=1800)
@@ -2047,11 +2247,36 @@ def parse_args() -> argparse.Namespace:
   _add_distributed_sampling_arguments(cross_sampler)
   cross_sampler.add_argument('--reference-trajectories', required=True)
   cross_sampler.add_argument('--threshold-manifest', required=True)
+  cross_sampler.add_argument(
+      '--forward-threshold', type=float, default=None,
+      help=(
+          'Optional fixed forward JS threshold. Must be supplied together '
+          'with --reverse-threshold; otherwise the reference p95 is used.'
+      ),
+  )
+  cross_sampler.add_argument(
+      '--reverse-threshold', type=float, default=None,
+      help=(
+          'Optional fixed reverse JS threshold. Must be supplied together '
+          'with --forward-threshold; otherwise the reference p95 is used.'
+      ),
+  )
   cross_sampler.add_argument('--control-worker-index', type=int, default=9)
   cross_sampler.add_argument(
-      '--budget-mode', choices=('sparse', 'dense'), default='sparse'
+      '--budget-mode',
+      choices=('sparse', 'dense', 'selected_dense'),
+      default='sparse',
   )
   cross_sampler.add_argument('--dense-max-budget', type=int, default=100)
+  cross_sampler.add_argument(
+      '--selected-dense-budgets',
+      type=_parse_selected_dense_budgets,
+      default=None,
+      help=(
+          'Comma-separated selected budgets for selected_dense mode. The '
+          'grid must start at 0 and end with -1 for unlimited.'
+      ),
+  )
   cross_sampler.add_argument(
       '--local-staging-root',
       default='/tmp/qwen3vl_token_shift_causal_staging',
@@ -2064,6 +2289,15 @@ def parse_args() -> argparse.Namespace:
       help=(
           'Explicit prior source revision whose otherwise-identical completed '
           'document bundles may be reused. Repeat for multiple revisions.'
+      ),
+  )
+  cross_sampler.add_argument(
+      '--compatible-checkpoint-source-revision',
+      action='append',
+      default=[],
+      help=(
+          'Prior source revision with the same checkpointed bundle layout '
+          'whose completed document bundles may be reused. Repeatable.'
       ),
   )
   cross_sampler.set_defaults(func=cross_sample_command)
@@ -2103,6 +2337,20 @@ def main() -> None:
     raise ValueError('the audited causal protocol requires top-p 0.7.')
   if getattr(args, 'dense_max_budget', 0) < 0:
     raise ValueError('dense_max_budget must be non-negative.')
+  if (
+      getattr(args, 'budget_mode', None) == 'selected_dense'
+      and getattr(args, 'selected_dense_budgets', None) is None
+  ):
+    raise ValueError(
+        'selected_dense mode requires --selected-dense-budgets.'
+    )
+  if (
+      getattr(args, 'budget_mode', None) != 'selected_dense'
+      and getattr(args, 'selected_dense_budgets', None) is not None
+  ):
+    raise ValueError(
+        '--selected-dense-budgets requires --budget-mode selected_dense.'
+    )
   if getattr(args, 'checkpoint_samples', 1) <= 0:
     raise ValueError('checkpoint_samples must be positive.')
   for source_revision in getattr(

@@ -38,6 +38,26 @@ def dense_budgets(max_budget: int) -> tuple[int, ...]:
   return (*range(max_budget + 1), -1)
 
 
+def selected_dense_budgets(values: Sequence[int]) -> tuple[int, ...]:
+  """Validate selected branch budgets plus the unlimited trunk endpoint."""
+  budgets = tuple(int(value) for value in values)
+  if not budgets or budgets[-1] != -1 or -1 in budgets[:-1]:
+    raise ValueError(
+        'selected dense budgets must end with exactly one unlimited (-1) '
+        'endpoint.'
+    )
+  finite = budgets[:-1]
+  if not finite or finite[0] != 0:
+    raise ValueError('selected dense budgets must start with budget zero.')
+  if any(value < 0 for value in finite):
+    raise ValueError('selected finite budgets must be non-negative.')
+  if tuple(sorted(set(finite))) != finite:
+    raise ValueError(
+        'selected finite budgets must be unique and strictly increasing.'
+    )
+  return budgets
+
+
 def reference_threshold(
     values: Sequence[float] | np.ndarray, *, percentile: float = 95.0
 ) -> float:
@@ -49,6 +69,23 @@ def reference_threshold(
   if not 0.0 <= percentile <= 100.0:
     raise ValueError('percentile must be in [0, 100].')
   return float(np.percentile(observed, percentile, method='linear'))
+
+
+def validate_directional_thresholds(
+    values: Mapping[str, Any],
+) -> dict[str, float]:
+  """Normalize and fail closed on one JS threshold per causal direction."""
+  if set(values) != set(DIRECTIONS):
+    raise ValueError(
+        f'directional thresholds must contain exactly {list(DIRECTIONS)}.'
+    )
+  thresholds = {direction: float(values[direction]) for direction in DIRECTIONS}
+  if any(
+      not np.isfinite(threshold) or threshold < 0.0
+      for threshold in thresholds.values()
+  ):
+    raise ValueError('directional thresholds must be finite and non-negative.')
+  return thresholds
 
 
 def validate_causal_rows(
@@ -318,10 +355,28 @@ def build_causal_report(
     raise ValueError('causal report budgets must start at zero and end unlimited.')
   if len(set(budgets)) != len(budgets):
     raise ValueError('causal report budgets must be unique.')
+  configured_thresholds = config.get('thresholds')
+  if configured_thresholds is None:
+    scalar_threshold = float(config.get(
+        'threshold', threshold_manifest['truncated_js_percentile_value']
+    ))
+    thresholds = validate_directional_thresholds({
+        direction: scalar_threshold for direction in DIRECTIONS
+    })
+  else:
+    thresholds = validate_directional_thresholds(configured_thresholds)
+  directional_threshold_protocol = (
+      config.get('threshold_protocol') == 'fixed_directional'
+      or thresholds['forward'] != thresholds['reverse']
+  )
   threshold_samples = int(threshold_manifest.get(
       'samples_per_document', REFERENCE_SAMPLES_PER_DOCUMENT
   ))
-  if threshold_samples != samples_per_document:
+  if (
+      threshold_samples < samples_per_document
+      if directional_threshold_protocol
+      else threshold_samples != samples_per_document
+  ):
     raise ValueError('causal and threshold manifests disagree on sample count.')
   summary = summarize_causal_curves(
       frame,
@@ -339,7 +394,15 @@ def build_causal_report(
   ]
   base = endpoint_rows[endpoint_rows['direction'] == 'forward'].iloc[0]
   grpo = endpoint_rows[endpoint_rows['direction'] == 'reverse'].iloc[0]
-  threshold = float(threshold_manifest['truncated_js_percentile_value'])
+  if 'threshold' in frame.columns:
+    for direction, threshold in thresholds.items():
+      observed = frame.loc[
+          frame['direction'] == direction, 'threshold'
+      ].to_numpy(dtype=np.float64)
+      if observed.size == 0 or not np.all(observed == threshold):
+        raise ValueError(
+            f'causal rows disagree with the {direction} threshold.'
+        )
 
   table_columns = [
       'direction', 'budget_label', 'relaxed_score',
@@ -363,9 +426,29 @@ def build_causal_report(
         'unlimited trajectories; the unlimited endpoint is reported separately '
         'rather than being conflated with the finite cap.'
     )
+  if directional_threshold_protocol:
+    threshold_protocol = (
+        'The fixed directional switch thresholds are '
+        f'`epsilon_forward={thresholds["forward"]:.12g}` and '
+        f'`epsilon_reverse={thresholds["reverse"]:.12g}`. The reference '
+        'manifest p95 is retained only as provenance and is not used as the '
+        'switching threshold.'
+    )
+  else:
+    threshold_protocol = (
+        'The switch threshold is the reference-trajectory 95th percentile '
+        'of truncated JS: '
+        f'`{thresholds["forward"]:.12g}`.'
+    )
+  reference_sample_note = ''
+  if threshold_samples != samples_per_document:
+    reference_sample_note = (
+        f' It uses the zero-based first {samples_per_document} samples from '
+        f'the complete audited {threshold_samples}-sample reference grid.'
+    )
   markdown = f"""# ChartQAPro base-vs-GRPO causal cross-sampling report
 
-This is the paper-style causal phase following [Sparse but Critical]({PAPER_URL}). It uses {samples_per_document} temperature-1, top-p-0.7 reference samples per held-out document, independently truncated and renormalized distributions, and online forward/reverse cross-sampling. The switch threshold is the reference-trajectory 95th percentile of truncated JS: `{threshold:.12g}`.
+This is the paper-style causal phase following [Sparse but Critical]({PAPER_URL}). It uses {samples_per_document} temperature-1, top-p-0.7 reference samples per held-out document, independently truncated and renormalized distributions, and online forward/reverse cross-sampling.{reference_sample_note} {threshold_protocol}
 
 All uncertainty intervals are 95% percentile intervals from `{resamples:,}` paired bootstrap resamples clustered by the 389 source documents. Each resampled document carries all {samples_per_document} RNG-paired trajectories and all intervention budgets. The evaluated budget grid is {budget_protocol}.{coverage_note}
 
@@ -461,16 +544,21 @@ in the table and summary CSV, but are not used as the plot axis.
   plt.close(figure)
 
   manifest = {
-      'report_schema_version': 2,
+      'report_schema_version': 3 if directional_threshold_protocol else 2,
       'report_kind': 'chartqapro_paper_style_causal_cross_sampling',
       'causal_claims_allowed': True,
       'documents': EXPECTED_DOCUMENTS,
       'samples_per_document': samples_per_document,
+      'reference_manifest_samples_per_document': threshold_samples,
       'budgets': list(budgets),
       'bootstrap_resamples': resamples,
       'bootstrap_seed': bootstrap_seed,
-      'threshold_percentile': threshold_manifest['percentile'],
-      'truncated_js_threshold': threshold,
+      'threshold_protocol': (
+          'fixed_directional'
+          if directional_threshold_protocol else 'reference_percentile'
+      ),
+      'reference_threshold_percentile': threshold_manifest['percentile'],
+      'truncated_js_thresholds': thresholds,
       'figure_axis_spec': {
           'x': 'average_sequence_level_effective_resampled_tokens_percent',
           'y': 'average_score_percent',
@@ -485,6 +573,10 @@ in the table and summary CSV, but are not used as the plot axis.
           for path in (summary_path, report_path, png_path, pdf_path)
       },
   }
+  if not directional_threshold_protocol:
+    # Retain the audited v2 scalar fields for legacy report consumers.
+    manifest['threshold_percentile'] = threshold_manifest['percentile']
+    manifest['truncated_js_threshold'] = thresholds['forward']
   manifest_path = output_dir / 'causal_audit_manifest.json'
   _write_json(manifest_path, manifest)
   return manifest
