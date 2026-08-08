@@ -10,6 +10,7 @@ import types
 import jax
 import jax.numpy as jnp
 import numpy as np
+from PIL import Image
 import pytest
 
 from qwen3vl.grpo import config as config_lib
@@ -52,6 +53,58 @@ def test_load_hf_dataset_uses_load_from_disk_for_saved_dataset(
       lambda *args, **kwargs: pytest.fail('load_dataset must not be called'),
   )
   assert data_lib._load_hf_dataset(str(tmp_path), 'train') is expected
+
+
+def test_chartqapro_split_is_deterministic_and_chart_disjoint() -> None:
+  red = Image.new('RGB', (2, 2), 'red')
+  blue = Image.new('RGB', (2, 2), 'blue')
+  green = Image.new('RGB', (2, 2), 'green')
+  rows = [
+      {'image': red},
+      {'image': red.copy()},
+      {'image': blue},
+      {'image': blue.copy()},
+      {'image': green},
+  ]
+
+  train, heldout = data_lib.chartqapro_partition_indices(
+      rows, train_fraction=0.6, seed=42
+  )
+  repeated = data_lib.chartqapro_partition_indices(
+      rows, train_fraction=0.6, seed=42
+  )
+
+  assert (train, heldout) == repeated
+  assert set(train).isdisjoint(heldout)
+  assert sorted(train + heldout) == list(range(len(rows)))
+  assert ({0, 1} <= set(train)) or ({0, 1} <= set(heldout))
+  assert ({2, 3} <= set(train)) or ({2, 3} <= set(heldout))
+
+
+def test_chartqapro_prepare_and_official_reward() -> None:
+  row = {
+      'image': Image.new('RGB', (8, 8), 'white'),
+      'Question': ['What is shown?', 'What is the value?'],
+      'Answer': ['A chart', '100'],
+      'Question Type': 'Conversational',
+      'Year': ['NO', 'NO'],
+  }
+  prepared = data_lib.PrepareChartQAPro(4).map(row)
+
+  assert prepared['image'].size == (4, 4)
+  assert 'What is shown?' in prepared['question']
+  assert 'What is the value?' in prepared['question']
+  rewards = data_lib.score_completions(
+      [prepared['question']] * 2,
+      [r'Reasoning. \boxed{100}', '100'],
+      [prepared['label']] * 2,
+      reward_alpha=0.2,
+      dataset_task='chartqapro',
+      reward_documents=[prepared['reward_document']] * 2,
+  )
+  np.testing.assert_array_equal(rewards[0], [1.0, 1.0])
+  np.testing.assert_array_equal(rewards[2], [1.0, 0.0])
+  np.testing.assert_allclose(rewards[-1], [1.0, 0.8])
 
 
 def test_reward_alpha_is_literal_answer_format_mixture() -> None:

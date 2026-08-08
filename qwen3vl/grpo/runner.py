@@ -534,6 +534,10 @@ def main():
           'model_size': MODEL_SIZE,
           'dataset_id': CONFIG.dataset_id,
           'dataset_split': CONFIG.dataset_split,
+          'dataset_task': CONFIG.dataset_task,
+          'chartqapro_partition': CONFIG.chartqapro_partition,
+          'chartqapro_train_fraction': CONFIG.chartqapro_train_fraction,
+          'chartqapro_split_seed': CONFIG.chartqapro_split_seed,
           'system_prompt': SYSTEM_PROMPT,
           'rollout_engine': ROLLOUT_ENGINE,
           'process_count': jax.process_count(),
@@ -793,6 +797,9 @@ def main():
     questions = [b['question'] for b in batch for _ in range(NUM_GENERATIONS)]
     images = [b['image'] for b in batch for _ in range(NUM_GENERATIONS)]
     labels = [b['label'] for b in batch for _ in range(NUM_GENERATIONS)]
+    reward_documents = [
+        b.get('reward_document') for b in batch for _ in range(NUM_GENERATIONS)
+    ]
     prompt_strs = [
         data_lib.apply_chat_template(processor, question, SYSTEM_PROMPT)
         for question in questions
@@ -882,6 +889,10 @@ def main():
         rollout_out.text,
         labels,
         REWARD_ALPHA,
+        dataset_task=CONFIG.dataset_task,
+        reward_documents=(
+            reward_documents if CONFIG.dataset_task == 'chartqapro' else None
+        ),
     )
     dapo_overlong_rewards = data_lib.dapo_overlong_rewards(
         completion_lengths,

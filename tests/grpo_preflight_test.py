@@ -25,10 +25,14 @@ _SPEC.loader.exec_module(preflight)
 
 def test_preflight_pins_wandb_resume_semantics_and_imports_entrypoint() -> None:
   assert preflight.REQUIRED_DISTRIBUTION_VERSIONS == {'wandb': '0.28.0'}
-  assert preflight.RUNTIME_SUBMODULES == {'vendor/tunix': ('tunix/',)}
+  assert preflight.RUNTIME_SUBMODULES == {
+      'vendor/tunix': ('tunix/',),
+      'vendor/tpu-vero-eval': ('lmms_eval/',),
+  }
   source = _SCRIPT.read_text()
   assert "'wandb'," in source
   assert "'qwen3vl.grpo.__main__'," in source
+  assert "'lmms_eval.tasks.chartqa_pro.utils'," in source
   assert "'--ignore-submodules=all'" in source
 
 

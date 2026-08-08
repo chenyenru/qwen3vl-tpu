@@ -159,6 +159,10 @@ class TrainerConfig:
   rollout_engine: str
   dataset_id: str
   dataset_split: str
+  dataset_task: str
+  chartqapro_partition: str
+  chartqapro_train_fraction: float
+  chartqapro_split_seed: int
   num_prompts: int
   num_generations: int
   num_iterations: int
@@ -287,6 +291,16 @@ class TrainerConfig:
         rollout_engine=env.get('QWEN3VL_ROLLOUT_ENGINE', 'vanilla').lower(),
         dataset_id=env.get('QWEN3VL_DATASET', 'HuggingFaceM4/ChartQA'),
         dataset_split=env.get('QWEN3VL_DATASET_SPLIT', 'train'),
+        dataset_task=env.get('QWEN3VL_DATASET_TASK', 'chartqa').lower(),
+        chartqapro_partition=env.get(
+            'QWEN3VL_CHARTQAPRO_PARTITION', 'all'
+        ).lower(),
+        chartqapro_train_fraction=float(
+            env.get('QWEN3VL_CHARTQAPRO_TRAIN_FRACTION', '0.8')
+        ),
+        chartqapro_split_seed=int(
+            env.get('QWEN3VL_CHARTQAPRO_SPLIT_SEED', '42')
+        ),
         num_prompts=int(env.get('QWEN3VL_NUM_PROMPTS', '2')),
         num_generations=int(env.get('QWEN3VL_NUM_GENERATIONS', '4')),
         num_iterations=int(env.get('QWEN3VL_NUM_ITERATIONS', '1')),
@@ -387,6 +401,32 @@ class TrainerConfig:
       raise ValueError(
           'QWEN3VL_ROLLOUT_ENGINE must be vanilla or vllm; received '
           f'{self.rollout_engine!r}.'
+      )
+    if self.dataset_task not in ('chartqa', 'chartqapro'):
+      raise ValueError(
+          'QWEN3VL_DATASET_TASK must be chartqa or chartqapro; received '
+          f'{self.dataset_task!r}.'
+      )
+    if self.chartqapro_partition not in ('all', 'train', 'heldout'):
+      raise ValueError(
+          'QWEN3VL_CHARTQAPRO_PARTITION must be all, train, or heldout; '
+          f'received {self.chartqapro_partition!r}.'
+      )
+    if not 0 < self.chartqapro_train_fraction < 1:
+      raise ValueError(
+          'QWEN3VL_CHARTQAPRO_TRAIN_FRACTION must be strictly between 0 and 1.'
+      )
+    if self.chartqapro_split_seed < 0:
+      raise ValueError(
+          'QWEN3VL_CHARTQAPRO_SPLIT_SEED must be non-negative.'
+      )
+    if (
+        self.dataset_task != 'chartqapro'
+        and self.chartqapro_partition != 'all'
+    ):
+      raise ValueError(
+          'QWEN3VL_CHARTQAPRO_PARTITION applies only when '
+          'QWEN3VL_DATASET_TASK=chartqapro.'
       )
     if self.num_prompts < 1 or self.num_generations <= 1:
       raise ValueError('NUM_PROMPTS must be positive and NUM_GENERATIONS > 1.')

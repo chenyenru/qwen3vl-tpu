@@ -84,6 +84,7 @@ fi
 echo "=== $(hostname) ==="
 REPO_DIR="$REPO_ROOT/qwen3vl-tpu"
 TUNIX_DIR="$REPO_DIR/vendor/tunix"
+VERO_DIR="$REPO_DIR/vendor/tpu-vero-eval"
 echo "[config] repo=$REPO_URL@$REPO_REF"
 echo "[config] venv=$VENV  repos=$REPO_ROOT"
 
@@ -129,6 +130,14 @@ uv pip install --python "$VENV/bin/python" --index-strategy unsafe-best-match \
   -c "$CONSTRAINT" \
   -e "$TUNIX_DIR" -e "$REPO_DIR" tensorboard absl-py gcsfs importlib_resources \
   'kagglesdk<0.1.24' math-verify==0.9.0 wandb==0.28.0 2>&1 | tail -3
+
+# Install the pinned ChartQAPro prompt/scorer source without its GPU-oriented
+# evaluation dependency closure. The GRPO adapter needs only these two small
+# runtime dependencies in addition to math-verify above.
+echo "[install] pinned ChartQAPro scorer (editable, no-deps)"
+uv pip install --python "$VENV/bin/python" --no-deps -e "$VERO_DIR" \
+  2>&1 | tail -2
+uv pip install --python "$VENV/bin/python" sacrebleu loguru 2>&1 | tail -2
 
 # 5. libtpu is not pulled by the resolver (no [tpu] extra index) — install it.
 echo "[install] libtpu (jax-releases find-links)"

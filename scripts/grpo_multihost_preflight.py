@@ -37,6 +37,9 @@ RUNTIME_SUBMODULES = {
     # Vanilla training imports Tunix. The retained vLLM and tpu-inference
     # submodules are provenance-only and must not block this acceptance gate.
     'vendor/tunix': ('tunix/',),
+    # ChartQAPro training imports the official prompt templates, answer
+    # extraction, and relaxed scoring implementation from this pinned tree.
+    'vendor/tpu-vero-eval': ('lmms_eval/',),
 }
 
 
@@ -208,6 +211,7 @@ def _source_identity(repo: Path) -> dict[str, Any]:
       'source_file_count': len(closure),
       'submodules': submodule_status,
       'tunix': runtime_submodules['vendor/tunix'],
+      'tpu_vero_eval': runtime_submodules['vendor/tpu-vero-eval'],
   }
 
 
@@ -220,6 +224,7 @@ def _import_identity(repo: Path) -> dict[str, Any]:
       'datasets', 'flax', 'jax', 'libtpu', 'numpy', 'optax',
       'orbax.checkpoint', 'safetensors', 'tensorstore', 'transformers',
       'tunix', 'wandb', 'qwen3vl', 'qwen3vl.grpo.__main__',
+      'lmms_eval.tasks.chartqa_pro.utils',
   ):
     module = importlib.import_module(name)
     result[name] = {
@@ -250,6 +255,9 @@ def _import_identity(repo: Path) -> dict[str, Any]:
       'qwen3vl': (repo / 'qwen3vl').resolve(),
       'qwen3vl.grpo.__main__': (repo / 'qwen3vl').resolve(),
       'tunix': (repo / 'vendor' / 'tunix' / 'tunix').resolve(),
+      'lmms_eval.tasks.chartqa_pro.utils': (
+          repo / 'vendor' / 'tpu-vero-eval' / 'lmms_eval'
+      ).resolve(),
   }
   for name, expected_root in expected_roots.items():
     imported = Path(result[name]['path'])

@@ -23,6 +23,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 def test_defaults_are_fixed_tunix_v1() -> None:
   config = config_lib.TrainerConfig.from_env({})
   assert config.semantics == 'tunix-v1'
+  assert config.dataset_task == 'chartqa'
+  assert config.chartqapro_partition == 'all'
   assert config.clip_eps_low == 0.2
   assert config.clip_eps_high == 0.2
   assert config.kl_coeff == 0.04
@@ -42,6 +44,19 @@ def test_defaults_are_fixed_tunix_v1() -> None:
   assert not config.wandb_entity_explicit
   assert config.wandb_mode == 'online'
   assert not config.wandb_mode_explicit
+
+
+def test_chartqapro_split_configuration() -> None:
+  config = config_lib.TrainerConfig.from_env({
+      'QWEN3VL_DATASET_TASK': 'chartqapro',
+      'QWEN3VL_CHARTQAPRO_PARTITION': 'train',
+      'QWEN3VL_CHARTQAPRO_TRAIN_FRACTION': '0.8',
+      'QWEN3VL_CHARTQAPRO_SPLIT_SEED': '42',
+  })
+  assert config.dataset_task == 'chartqapro'
+  assert config.chartqapro_partition == 'train'
+  assert config.chartqapro_train_fraction == 0.8
+  assert config.chartqapro_split_seed == 42
 
 
 def test_reward_alpha_parses_and_is_bounded() -> None:

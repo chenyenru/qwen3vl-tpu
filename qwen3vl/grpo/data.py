@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+from io import BytesIO
 import json
 import os
 from typing import Any, Sequence
@@ -10,6 +12,7 @@ import datasets
 from grain import python as grain
 import jax
 import numpy as np
+from PIL import Image
 from transformers import AutoProcessor
 
 from qwen3vl import model as model_lib
@@ -38,6 +41,101 @@ class PrepareChartQA(grain.MapTransform):
     }
 
 
+def _decode_image(value: Any) -> Image.Image:
+  """Decode a Dataset image cell without relying on one storage encoding."""
+  if isinstance(value, Image.Image):
+    return value.convert('RGB')
+  if isinstance(value, (bytes, bytearray, memoryview)):
+    return Image.open(BytesIO(bytes(value))).convert('RGB')
+  if isinstance(value, dict) and value.get('bytes') is not None:
+    return Image.open(BytesIO(bytes(value['bytes']))).convert('RGB')
+  raise TypeError(f'Unsupported ChartQAPro image value: {type(value)!r}.')
+
+
+def _chart_image_hash(value: Any) -> str:
+  """Return a storage-independent identity for chart-group splitting."""
+  image = _decode_image(value)
+  digest = hashlib.sha256()
+  digest.update(f'{image.mode}:{image.width}x{image.height}'.encode())
+  digest.update(b'\0')
+  digest.update(image.tobytes())
+  return digest.hexdigest()
+
+
+def chartqapro_partition_indices(
+    dataset: Sequence[dict[str, Any]],
+    *,
+    train_fraction: float,
+    seed: int,
+) -> tuple[list[int], list[int]]:
+  """Create deterministic chart-disjoint train and held-out row indices."""
+  if not 0 < train_fraction < 1:
+    raise ValueError('train_fraction must be strictly between 0 and 1.')
+  groups: dict[str, list[int]] = {}
+  for index in range(len(dataset)):
+    chart_hash = _chart_image_hash(dataset[index]['image'])
+    groups.setdefault(chart_hash, []).append(index)
+  if len(groups) < 2:
+    raise ValueError('ChartQAPro split requires at least two distinct charts.')
+
+  ordered = sorted(
+      groups,
+      key=lambda chart_hash: hashlib.sha256(
+          f'{seed}:{chart_hash}'.encode()
+      ).digest(),
+  )
+  heldout_target = round((1.0 - train_fraction) * len(dataset))
+  cumulative = 0
+  best_group_count = 1
+  best_distance = len(dataset)
+  for group_count, chart_hash in enumerate(ordered[:-1], start=1):
+    cumulative += len(groups[chart_hash])
+    distance = abs(cumulative - heldout_target)
+    if distance < best_distance:
+      best_distance = distance
+      best_group_count = group_count
+  heldout_hashes = set(ordered[:best_group_count])
+  heldout = sorted(
+      index
+      for chart_hash in heldout_hashes
+      for index in groups[chart_hash]
+  )
+  heldout_set = set(heldout)
+  train = [index for index in range(len(dataset)) if index not in heldout_set]
+  return train, heldout
+
+
+class PrepareChartQAPro(grain.MapTransform):
+  """Convert one official ChartQAPro row to the shared GRPO record."""
+
+  def __init__(self, image_size: int):
+    self._image_size = image_size
+
+  def map(self, element: dict[str, Any]) -> dict[str, Any]:
+    from lmms_eval.tasks.chartqa_pro import utils as chartqapro_utils
+
+    image = _decode_image(element['image'])
+    image = image.resize((self._image_size, self._image_size))
+    answers = element['Answer']
+    if not isinstance(answers, list):
+      answers = [answers]
+    reward_document = {
+        'Question': element['Question'],
+        'Answer': list(answers),
+        'Question Type': str(element['Question Type']),
+        'Year': element.get('Year', []),
+    }
+    question = chartqapro_utils.chartqa_pro_doc_to_text_alt(
+        reward_document, {'pre_prompt': '', 'post_prompt': ''}
+    )
+    return {
+        'image': image,
+        'question': question,
+        'label': list(answers),
+        'reward_document': reward_document,
+    }
+
+
 def _load_hf_dataset(dataset_id: str, split: str) -> datasets.Dataset:
   """Load either a Hub dataset or a local ``save_to_disk`` artifact."""
   is_saved_to_disk = os.path.isdir(dataset_id) and any(
@@ -59,8 +157,21 @@ def _load_hf_dataset(dataset_id: str, split: str) -> datasets.Dataset:
 
 
 def create_dataset(config: TrainerConfig) -> grain.DataLoader:
-  """Create the process-sharded ChartQA input stream."""
+  """Create the process-sharded ChartQA or ChartQAPro input stream."""
   hf_ds = _load_hf_dataset(config.dataset_id, config.dataset_split)
+  if config.dataset_task == 'chartqapro':
+    train_indices, heldout_indices = chartqapro_partition_indices(
+        hf_ds,
+        train_fraction=config.chartqapro_train_fraction,
+        seed=config.chartqapro_split_seed,
+    )
+    if config.chartqapro_partition == 'train':
+      hf_ds = hf_ds.select(train_indices)
+    elif config.chartqapro_partition == 'heldout':
+      hf_ds = hf_ds.select(heldout_indices)
+    prepare = PrepareChartQAPro(config.max_image_size)
+  else:
+    prepare = PrepareChartQA(config.max_image_size)
   if config.overfit or config.replicate_prompts or jax.process_count() == 1:
     shard_options = grain.NoSharding()
   else:
@@ -71,8 +182,10 @@ def create_dataset(config: TrainerConfig) -> grain.DataLoader:
           num_records=len(hf_ds),
           num_epochs=1000,
           shard_options=shard_options,
+          shuffle=config.data_shuffle_seed is not None,
+          seed=config.data_shuffle_seed,
       ),
-      operations=[PrepareChartQA(config.max_image_size)],
+      operations=[prepare],
       worker_count=0,
   )
 
@@ -118,22 +231,48 @@ def score_completions(
     completions: Sequence[str],
     labels: Sequence[Sequence[str]],
     reward_alpha: float,
+    *,
+    dataset_task: str = 'chartqa',
+    reward_documents: Sequence[dict[str, Any]] | None = None,
 ) -> tuple[
     np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
 ]:
   """Return raw/weighted answer, raw/weighted format, and total rewards."""
-  raw_answer_rewards = np.asarray(
-      chartqa_reward.check_answer(
-          prompts=questions, completions=completions, label=labels, r=1.0
-      ),
-      dtype=np.float32,
-  )
-  raw_format_rewards = np.asarray(
-      chartqa_reward.check_format(
-          prompts=questions, completions=completions, r=1.0
-      ),
-      dtype=np.float32,
-  )
+  if dataset_task == 'chartqapro':
+    if reward_documents is None or len(reward_documents) != len(completions):
+      raise ValueError(
+          'ChartQAPro scoring requires one reward document per completion.'
+      )
+    from lmms_eval.tasks._task_utils.answer_extraction import (
+        extract_final_answer,
+    )
+    from lmms_eval.tasks.chartqa_pro import utils as chartqapro_utils
+
+    raw_answer_rewards = np.asarray([
+        chartqapro_utils.relaxed_correctness(
+            extract_final_answer(completion), document['Answer'], doc=document
+        )
+        for completion, document in zip(completions, reward_documents)
+    ], dtype=np.float32)
+    raw_format_rewards = np.asarray([
+        float(_has_balanced_boxed_answer(completion))
+        for completion in completions
+    ], dtype=np.float32)
+  elif dataset_task == 'chartqa':
+    raw_answer_rewards = np.asarray(
+        chartqa_reward.check_answer(
+            prompts=questions, completions=completions, label=labels, r=1.0
+        ),
+        dtype=np.float32,
+    )
+    raw_format_rewards = np.asarray(
+        chartqa_reward.check_format(
+            prompts=questions, completions=completions, r=1.0
+        ),
+        dtype=np.float32,
+    )
+  else:
+    raise ValueError(f'Unsupported dataset task: {dataset_task!r}.')
   answer_rewards = (1.0 - reward_alpha) * raw_answer_rewards
   format_rewards = reward_alpha * raw_format_rewards
   return (
@@ -143,6 +282,28 @@ def score_completions(
       format_rewards,
       answer_rewards + format_rewards,
   )
+
+
+def _has_balanced_boxed_answer(text: str) -> bool:
+  r"""Return whether ``text`` contains a complete ``\boxed{...}``."""
+  start = 0
+  found = False
+  while True:
+    boxed = text.find('\\boxed{', start)
+    if boxed < 0:
+      return found
+    depth = 1
+    position = boxed + len('\\boxed{')
+    while position < len(text) and depth:
+      if text[position] == '{':
+        depth += 1
+      elif text[position] == '}':
+        depth -= 1
+      position += 1
+    if depth:
+      return found
+    found = True
+    start = position
 
 
 def dapo_overlong_rewards(
