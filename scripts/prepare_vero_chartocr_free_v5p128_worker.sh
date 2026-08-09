@@ -64,7 +64,7 @@ dataset_valid() {
 }
 
 free_bytes() {
-  df -PB1 --output=avail "$local_root" | tail -1 | tr -d ' '
+  df -B1 --output=avail "$local_root" | tail -1 | tr -d ' '
 }
 
 arrow_cache_valid() {
