@@ -70,6 +70,54 @@ def test_vision_actor_mlp_remat_preserves_output_and_parameter_gradients() -> No
     )
 
 
+def test_vision_actor_norm_mlp_remat_preserves_block_output_and_gradients() -> None:
+  spec = _config()
+  plain = vision.VisionBlock(
+      spec,
+      dtype=jnp.float32,
+      param_dtype=jnp.float32,
+      rngs=nnx.Rngs(31),
+  )
+  rematerialized = vision.VisionBlock(
+      spec,
+      dtype=jnp.float32,
+      param_dtype=jnp.float32,
+      rngs=nnx.Rngs(31),
+  )
+  hidden = jnp.arange(32, dtype=jnp.float32).reshape(1, 4, 8) / 37
+  cos = jnp.ones((1, 4, 8), dtype=jnp.float32)
+  sin = jnp.zeros((1, 4, 8), dtype=jnp.float32)
+  cu_seqlens = jnp.asarray([[0, 4]], dtype=jnp.int32)
+
+  def loss_fn(module, *, actor):
+    output = module(
+        hidden,
+        cos,
+        sin,
+        cu_seqlens,
+        data_axis='fsdp' if actor else None,
+    )
+    return jnp.sum(jnp.square(output)), output
+
+  (plain_loss, plain_output), plain_grads = nnx.value_and_grad(
+      lambda module: loss_fn(module, actor=False), has_aux=True
+  )(plain)
+  (remat_loss, remat_output), remat_grads = nnx.value_and_grad(
+      lambda module: loss_fn(module, actor=True), has_aux=True
+  )(rematerialized)
+
+  np.testing.assert_allclose(remat_output, plain_output, rtol=1e-6, atol=1e-6)
+  np.testing.assert_allclose(remat_loss, plain_loss, rtol=1e-6, atol=1e-6)
+  plain_grad_leaves = jax.tree.leaves(plain_grads)
+  remat_grad_leaves = jax.tree.leaves(remat_grads)
+  assert len(remat_grad_leaves) == len(plain_grad_leaves)
+  assert any(np.any(np.asarray(grad) != 0) for grad in plain_grad_leaves)
+  for remat_grad, plain_grad in zip(remat_grad_leaves, plain_grad_leaves):
+    np.testing.assert_allclose(
+        remat_grad, plain_grad, rtol=1e-6, atol=1e-6
+    )
+
+
 @pytest.mark.parametrize('use_postshuffle_norm', [False, True])
 def test_vision_actor_merger_remat_preserves_output_and_parameter_gradients(
     use_postshuffle_norm: bool,

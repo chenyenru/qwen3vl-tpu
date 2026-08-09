@@ -38,7 +38,7 @@ def rotate_half(x: jax.Array) -> jax.Array:
 
 _VISION_SPLASH_BLOCK_SIZE = 128
 VISION_ATTENTION_SEMANTICS = (
-    'tpu-splash-batched-fsdp-legacy-mesh-actor-mlp-merger-remat-full-v8'
+    'tpu-splash-batched-fsdp-legacy-mesh-actor-norm-mlp-merger-remat-full-v9'
 )
 
 
@@ -1039,6 +1039,10 @@ class VisionBlock(nnx.Module):
         rngs=rngs,
     )
 
+  def norm_mlp_block(self, x: jax.Array) -> jax.Array:
+    """Pure post-attention sub-block that is safe to rematerialize."""
+    return self.mlp.block(self.norm2(x))
+
   def __call__(
       self,
       x: jax.Array,
@@ -1055,9 +1059,15 @@ class VisionBlock(nnx.Module):
         cu_seqlens,
         data_axis=data_axis,
     )
-    x = x + self.mlp(
-        self.norm2(x), remat=data_axis is not None
-    )
+    if data_axis is not None:
+      # Keep norm2 inside the checkpoint. With it outside, each of the 27
+      # actor vision layers retained another [owner, patches, hidden] BF16
+      # tensor even though the MLP projections themselves were recomputed.
+      # This sub-block is pure dense math and contains no Splash shard_map.
+      mlp_out = nnx.remat(self.norm_mlp_block.__func__)(self, x)
+    else:
+      mlp_out = self.norm_mlp_block(x)
+    x = x + mlp_out
     return x
 
 
