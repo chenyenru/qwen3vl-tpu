@@ -74,34 +74,51 @@ def _local_splash_vision_attention(
     interpret: bool,
 ) -> jax.Array:
   """Execute one per-device Splash kernel inside a shard-map boundary."""
-  segments = splash_attention.SegmentIds(q=segment_ids, kv=segment_ids)
   kernel = _vision_splash_kernel(
-      int(q.shape[0]), int(q.shape[1]), interpret=interpret
+      int(q.shape[-3]), int(q.shape[-2]), interpret=interpret
   )
-  return kernel(q, k, v, segments)
+  segments = splash_attention.SegmentIds(q=segment_ids, kv=segment_ids)
+  if q.ndim == 3:
+    return kernel(q, k, v, segments)
+  if q.ndim == 4:
+    return jax.vmap(kernel)(q, k, v, segments)
+  raise ValueError(f'Vision Splash expects rank-3/4 QKV, got {q.shape}.')
 
 
 @functools.lru_cache(maxsize=16)
 def _vision_splash_shard_map(
     mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh,
+    batch_axis: str | None,
     *,
     interpret: bool,
 ) -> Any:
-  """Build a replicated per-device boundary for a Mosaic Splash call.
+  """Build the explicit per-device boundary for a Mosaic Splash call.
 
   Mosaic kernels cannot be passed through JAX's automatic SPMD partitioner.
-  The vision tower is intentionally replicated across tensor-parallel devices,
-  so each shard-map instance consumes and returns a replicated head tensor.
-  The outer actor vmap assigns its owner row to ``fsdp`` separately.
+  Actor calls enter with ``[owner, head, patch, dim]`` and shard the owner
+  batch directly over ``fsdp`` at this one boundary.  This avoids nesting a
+  shard-map for Splash inside ``vmap(spmd_axis_name='fsdp')``, which loses the
+  vmap axis during multi-host lowering.  The vision heads stay replicated
+  across tensor parallel devices.  Local rollout calls are unbatched and
+  replicated exactly as before.
   """
-  replicated = jax.sharding.PartitionSpec()
+  qkv_spec = (
+      jax.sharding.PartitionSpec(batch_axis, None, None, None)
+      if batch_axis is not None
+      else jax.sharding.PartitionSpec()
+  )
+  segment_spec = (
+      jax.sharding.PartitionSpec(batch_axis, None)
+      if batch_axis is not None
+      else jax.sharding.PartitionSpec()
+  )
   return jax.shard_map(
       functools.partial(
           _local_splash_vision_attention, interpret=interpret
       ),
       mesh=mesh,
-      in_specs=(replicated, replicated, replicated, replicated),
-      out_specs=replicated,
+      in_specs=(qkv_spec, qkv_spec, qkv_spec, segment_spec),
+      out_specs=qkv_spec,
       check_vma=False,
   )
 
@@ -147,10 +164,39 @@ def _segment_ids_from_cu_seqlens(
 ) -> jax.Array:
   """Expand cumulative frame boundaries into per-patch segment IDs."""
   positions = jnp.arange(sequence_length, dtype=jnp.int32)
-  boundaries = jnp.asarray(cu_seqlens, dtype=jnp.int32)[1:]
+  cu_seqlens = jnp.asarray(cu_seqlens, dtype=jnp.int32)
+  if cu_seqlens.ndim > 1:
+    boundaries = cu_seqlens[..., 1:]
+    positions = positions.reshape(
+        (1,) * (boundaries.ndim - 1) + (sequence_length, 1)
+    )
+    return jnp.sum(
+        positions >= boundaries[..., None, :], axis=-1
+    ).astype(jnp.int32)
+  boundaries = cu_seqlens[1:]
   return jnp.sum(
       positions[:, None] >= boundaries[None, :], axis=-1
   ).astype(jnp.int32)
+
+
+def _vision_batch_axis(
+    mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh,
+    requested_axis: str | None,
+    batch_size: int,
+) -> str | None:
+  """Use the actor data axis only when it exists and divides the batch."""
+  if requested_axis is None:
+    return None
+  axis_names = tuple(getattr(mesh, 'axis_names', ()))
+  if not axis_names:
+    axis_names = tuple(getattr(mesh, 'shape', {}).keys())
+  if requested_axis not in axis_names:
+    return None
+  return (
+      requested_axis
+      if batch_size % int(mesh.shape[requested_axis]) == 0
+      else None
+  )
 
 
 def _splash_vision_attention(
@@ -160,6 +206,7 @@ def _splash_vision_attention(
     cu_seqlens: jax.Array,
     *,
     scale: float,
+    data_axis: str | None = None,
     interpret: bool = False,
 ) -> jax.Array:
   """Run memory-bounded full attention with dynamic frame segmentation.
@@ -168,7 +215,12 @@ def _splash_vision_attention(
   patches receive a fresh segment ID, just like the explicit structural
   padding produced by :func:`pad_vision_inputs`, and are removed afterward.
   """
-  sequence_length = int(q.shape[1])
+  if q.ndim not in (3, 4) or k.shape != q.shape or v.shape != q.shape:
+    raise ValueError(
+        f'Vision Splash expects equal rank-3/4 QKV, got '
+        f'{q.shape}/{k.shape}/{v.shape}.'
+    )
+  sequence_length = int(q.shape[-2])
   padded_length = (
       (sequence_length + _VISION_SPLASH_BLOCK_SIZE - 1)
       // _VISION_SPLASH_BLOCK_SIZE
@@ -176,7 +228,8 @@ def _splash_vision_attention(
   )
   padding = padded_length - sequence_length
   if padding:
-    pad_width = ((0, 0), (0, padding), (0, 0))
+    pad_width = [(0, 0)] * q.ndim
+    pad_width[-2] = (0, padding)
     q = jnp.pad(q, pad_width)
     k = jnp.pad(k, pad_width)
     v = jnp.pad(v, pad_width)
@@ -186,10 +239,15 @@ def _splash_vision_attention(
   )
   q = q * jnp.asarray(scale, dtype=q.dtype)
   mesh = _vision_splash_execution_mesh(q)
+  batch_axis = _vision_batch_axis(
+      mesh,
+      data_axis,
+      int(q.shape[0]) if q.ndim == 4 else 1,
+  )
   out = _vision_splash_shard_map(
-      mesh, interpret=interpret
+      mesh, batch_axis, interpret=interpret
   )(q, k, v, segment_ids)
-  return out[:, :sequence_length, :]
+  return out[..., :sequence_length, :]
 
 
 @struct.dataclass
@@ -779,51 +837,58 @@ class VisionAttention(nnx.Module):
         Attention bias mask of shape (1, 1, seq_len, seq_len)
     """
     positions = jnp.arange(seq_len)
-    starts = cu_seqlens[:-1]
-    ends = cu_seqlens[1:]
+    starts = cu_seqlens[..., :-1]
+    ends = cu_seqlens[..., 1:]
+    positions = positions.reshape(
+        (1,) * (cu_seqlens.ndim - 1) + (seq_len, 1)
+    )
 
     # Determine which window each position belongs to
-    in_segment = (positions[:, None] >= starts[None, :]) & (
-        positions[:, None] < ends[None, :]
+    in_segment = (positions >= starts[..., None, :]) & (
+        positions < ends[..., None, :]
     )
     segment_ids = jnp.argmax(in_segment.astype(jnp.int32), axis=-1)
 
     # Create block-diagonal mask
-    same_segment = segment_ids[:, None] == segment_ids[None, :]
+    same_segment = (
+        segment_ids[..., :, None] == segment_ids[..., None, :]
+    )
     attention_mask = jnp.where(
         same_segment, 0.0, jnp.finfo(self.dtype).min
     ).astype(self.dtype)
 
-    return attention_mask[None, None, :, :]  # (1, 1, seq_len, seq_len)
+    return attention_mask[..., None, :, :]
 
   def __call__(
-      self, x: jax.Array, cos: jax.Array, sin: jax.Array, cu_seqlens: jax.Array
+      self,
+      x: jax.Array,
+      cos: jax.Array,
+      sin: jax.Array,
+      cu_seqlens: jax.Array,
+      *,
+      data_axis: str | None = None,
   ) -> jax.Array:
     qkv = self.qkv_proj(x)
     q, k, v = jnp.split(qkv, 3, axis=-1)
 
-    seq_len = x.shape[0]
-    q = q.reshape(seq_len, self.num_heads, self.head_dim)
-    k = k.reshape(seq_len, self.num_heads, self.head_dim)
-    v = v.reshape(seq_len, self.num_heads, self.head_dim)
+    seq_len = x.shape[-2]
+    q = q.reshape(*q.shape[:-1], self.num_heads, self.head_dim)
+    k = k.reshape(*k.shape[:-1], self.num_heads, self.head_dim)
+    v = v.reshape(*v.shape[:-1], self.num_heads, self.head_dim)
 
     # Apply RoPE in float32 then cast back, matching PyTorch's
     # apply_rotary_pos_emb_vision: q,k = q.float(), k.float(); ...to(orig_dtype)
-    cos_f = cos[:, : self.head_dim][
-        :, None, :
-    ]  # (seq_len, 1, head_dim) float32
-    sin_f = sin[:, : self.head_dim][
-        :, None, :
-    ]  # (seq_len, 1, head_dim) float32
-    q_f = q.astype(jnp.float32)  # (seq_len, num_heads, head_dim)
+    cos_f = cos[..., : self.head_dim][..., None, :]
+    sin_f = sin[..., : self.head_dim][..., None, :]
+    q_f = q.astype(jnp.float32)
     k_f = k.astype(jnp.float32)
     q = (q_f * cos_f + rotate_half(q_f) * sin_f).astype(self.dtype)
     k = (k_f * cos_f + rotate_half(k_f) * sin_f).astype(self.dtype)
 
-    # Transpose to (num_heads, seq_len, head_dim) for attention
-    q = jnp.transpose(q, (1, 0, 2))
-    k = jnp.transpose(k, (1, 0, 2))
-    v = jnp.transpose(v, (1, 0, 2))
+    # Move heads before patches: [..., num_heads, seq_len, head_dim].
+    q = jnp.swapaxes(q, -3, -2)
+    k = jnp.swapaxes(k, -3, -2)
+    v = jnp.swapaxes(v, -3, -2)
 
     if jax.default_backend() == 'tpu':
       # Qwen's production vision path uses Flash Attention. The previous eager
@@ -833,28 +898,35 @@ class VisionAttention(nnx.Module):
       # accepts dynamic segment IDs, so real frames and structural padding
       # remain isolated without an O(patches**2) HBM value.
       out = _splash_vision_attention(
-          q, k, v, cu_seqlens, scale=self.scale
+          q,
+          k,
+          v,
+          cu_seqlens,
+          scale=self.scale,
+          data_axis=data_axis,
       )
     else:
       # QK in bfloat16, matching PyTorch eager: torch.matmul(query, key.T) in
       # query dtype. Keep this compact reference path on CPU/GPU for parity
       # diagnostics and small unit tests.
       scores = (
-          jnp.einsum("hqd,hkd->hqk", q, k) * self.scale
-      )  # (num_heads, L, L) bfloat16
+          jnp.einsum("...hqd,...hkd->...hqk", q, k) * self.scale
+      )
 
       # Create and apply attention mask.
       attn_mask = self._create_attention_mask(cu_seqlens, seq_len)
-      scores = scores + attn_mask.squeeze(0)
+      scores = scores + attn_mask
 
       # Softmax in float32, cast to bfloat16, then bfloat16 AV.
       weights = jax.nn.softmax(scores.astype(jnp.float32), axis=-1).astype(
           self.dtype
       )
-      out = jnp.einsum("hqk,hkd->hqd", weights, v)
+      out = jnp.einsum("...hqk,...hkd->...hqd", weights, v)
 
-    # Transpose back to [L, num_heads, head_dim] and reshape
-    out = jnp.transpose(out, (1, 0, 2)).reshape(seq_len, self.hidden_size)
+    # Move patches before heads and merge the head dimensions.
+    out = jnp.swapaxes(out, -3, -2).reshape(
+        *out.shape[:-3], seq_len, self.hidden_size
+    )
     return self.out_proj(out)
 
 
@@ -935,9 +1007,21 @@ class VisionBlock(nnx.Module):
     )
 
   def __call__(
-      self, x: jax.Array, cos: jax.Array, sin: jax.Array, cu_seqlens: jax.Array
+      self,
+      x: jax.Array,
+      cos: jax.Array,
+      sin: jax.Array,
+      cu_seqlens: jax.Array,
+      *,
+      data_axis: str | None = None,
   ) -> jax.Array:
-    x = x + self.attn(self.norm1(x), cos, sin, cu_seqlens)
+    x = x + self.attn(
+        self.norm1(x),
+        cos,
+        sin,
+        cu_seqlens,
+        data_axis=data_axis,
+    )
     x = x + self.mlp(self.norm2(x))
     return x
 
@@ -987,11 +1071,15 @@ class VisionPatchMerger(nnx.Module):
 
   def __call__(self, x: jax.Array) -> jax.Array:
     if self.use_postshuffle_norm:
-      x = x.reshape(-1, self.unit * self.context_dim)
+      x = x.reshape(
+          *x.shape[:-2], -1, self.unit * self.context_dim
+      )
       x = self.norm(x)
     else:
       x = self.norm(x)
-      x = x.reshape(-1, self.unit * self.context_dim)
+      x = x.reshape(
+          *x.shape[:-2], -1, self.unit * self.context_dim
+      )
     x = jax.nn.gelu(self.linear_fc1(x), approximate=False)
     return self.linear_fc2(x)
 
@@ -1080,6 +1168,8 @@ class VisionModel(nnx.Module):
       self,
       pixel_values: jax.Array,
       precomputed: VisionGridData,
+      *,
+      data_axis: str | None = None,
   ) -> tuple[jax.Array, tuple]:
     x = self.patch_embed(pixel_values)
 
@@ -1089,12 +1179,14 @@ class VisionModel(nnx.Module):
       raw = self.pos_embed.embedding[
           precomputed.pos_embed_idx
       ]  # [4, total_hw, hidden]
-      patch_embeds = (raw * precomputed.pos_embed_weights[..., None]).sum(
-          0
-      )  # [total_hw, hidden]
-      pos_embeds = patch_embeds[
-          precomputed.pos_embed_gather
-      ]  # [total_patches, hidden]
+      patch_embeds = (
+          raw * precomputed.pos_embed_weights[..., None]
+      ).sum(axis=-3)
+      pos_embeds = jnp.take_along_axis(
+          patch_embeds,
+          precomputed.pos_embed_gather[..., None],
+          axis=-2,
+      )
       x = x + pos_embeds.astype(x.dtype)
 
     cos, sin, cu_seqlens = (
@@ -1105,7 +1197,13 @@ class VisionModel(nnx.Module):
 
     deepstack_feats = []
     for i, block in enumerate(self.blocks):
-      x = block(x, cos, sin, cu_seqlens)
+      x = block(
+          x,
+          cos,
+          sin,
+          cu_seqlens,
+          data_axis=data_axis,
+      )
       if i in self.deepstack_visual_indexes:
         feat = self.deepstack_mergers[len(deepstack_feats)](x)
         deepstack_feats.append(feat)

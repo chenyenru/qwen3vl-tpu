@@ -4,6 +4,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import nnx
+import pytest
 
 from qwen3vl import model
 from qwen3vl import vision
@@ -228,28 +229,38 @@ def test_splash_recovers_named_sharding_mesh_without_active_mesh() -> None:
   assert bool(jnp.all(jnp.isfinite(output)))
 
 
-def test_splash_vmap_preserves_fsdp_owner_axis() -> None:
-  devices = np.asarray(jax.devices()[:1], dtype=object).reshape((1, 1))
+def test_batched_splash_preserves_fsdp_owner_axis_and_gradient() -> None:
+  if len(jax.devices()) < 2:
+    pytest.skip('requires two CPU devices to exercise a nontrivial FSDP axis')
+  devices = np.asarray(jax.devices()[:2], dtype=object).reshape((2, 1))
   mesh = jax.sharding.Mesh(devices, ('fsdp', 'tp'))
   length = 103
-  q = jnp.ones((1, 1, length, 8), dtype=jnp.bfloat16)
-  cu_seqlens = jnp.asarray([[0, 67, length]], dtype=jnp.int32)
+  q = jnp.ones((2, 1, length, 8), dtype=jnp.bfloat16)
+  cu_seqlens = jnp.asarray(
+      [[0, 67, length], [0, 67, length]], dtype=jnp.int32
+  )
 
-  def attention(query: jax.Array, segments: jax.Array) -> jax.Array:
+  def attention(query: jax.Array) -> jax.Array:
     return vision._splash_vision_attention(  # pylint: disable=protected-access
         query,
         query,
         query,
-        segments,
+        cu_seqlens,
         scale=8**-0.5,
+        data_axis='fsdp',
         interpret=True,
     )
 
   with jax.set_mesh(mesh):
-    output = jax.vmap(attention, spmd_axis_name='fsdp')(q, cu_seqlens)
+    output = jax.jit(attention)(q)
+    gradient = jax.jit(
+        jax.grad(lambda query: attention(query).astype(jnp.float32).sum())
+    )(q)
 
   assert output.shape == q.shape
+  assert gradient.shape == q.shape
   assert bool(jnp.all(jnp.isfinite(output)))
+  assert bool(jnp.all(jnp.isfinite(gradient)))
 
 
 def test_actor_vision_targets_bucket_host_divergent_images() -> None:

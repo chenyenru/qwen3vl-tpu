@@ -1367,12 +1367,9 @@ class Qwen3VL(BackendMappingMixin, nnx.Module):
     if pixel_values.ndim == 2:
       tokens, deepstack = self.visual(pixel_values, precomputed)
     elif pixel_values.ndim == 3:
-      tokens, deepstack = jax.vmap(
-          lambda owned_pixels, owned_grid: self.visual(
-              owned_pixels, owned_grid
-          ),
-          spmd_axis_name='fsdp',
-      )(pixel_values, precomputed)
+      tokens, deepstack = self.visual(
+          pixel_values, precomputed, data_axis='fsdp'
+      )
       # Vision is data-parallel by text-row owner. Keep its hidden dimension
       # replicated across TP so the tower has the same arithmetic as the local
       # rollout; reshard only when injecting into TP-sharded text activations.
