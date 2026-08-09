@@ -79,7 +79,13 @@ def run(
       num_completions * jax.process_count(),
   )
   output = runtime_lib.generate_in_chunks(
-      rollout, prompts, images, rollout_config, rollout_splits, step=1
+      rollout,
+      prompts,
+      images,
+      rollout_config,
+      rollout_splits,
+      step=1,
+      host_config=config,
   )
   runtime_lib.block_until_ready({
       'tokens': output.tokens,

@@ -425,13 +425,16 @@ def compute_grid_data(
       image_offset += image_count
 
   return VisionGridData(
-      cos=jnp.asarray(cos),
-      sin=jnp.asarray(sin),
-      cu_seqlens=jnp.asarray(cu_seqlens),
-      pos_embed_idx=jnp.asarray(pos_embed_idx),
-      pos_embed_weights=jnp.asarray(pos_embed_weights),
-      pos_embed_gather=jnp.asarray(gather_idx),
-      row_token_counts=jnp.asarray(row_token_counts),
+      # Grid construction is explicitly outside JIT. Keep these host-backed
+      # until the caller has globally aligned variable image shapes; eager
+      # device dispatch here can race a fast host into the next collective.
+      cos=cos,
+      sin=sin,
+      cu_seqlens=cu_seqlens,
+      pos_embed_idx=pos_embed_idx,
+      pos_embed_weights=pos_embed_weights,
+      pos_embed_gather=gather_idx,
+      row_token_counts=row_token_counts,
   )
 
 
@@ -480,24 +483,38 @@ def pad_vision_inputs(
         f'hw {hw}/{target_hw}. Raise the caps (they must bound the largest '
         'per-host image shard).'
     )
+  # This is deliberately host NumPy rather than jnp.pad. VERO supplies
+  # variable-resolution images; compiling seven padding graphs for every raw
+  # input width would defeat the bounded output buckets and create thousands
+  # of throwaway TPU executables before the actual model calls.
   dp = target_patches - n
-  pv = jnp.pad(jnp.asarray(pixel_values), [(0, dp), (0, 0)])
-  cos = jnp.pad(data.cos, [(0, dp), (0, 0)], constant_values=1.0)
-  sin = jnp.pad(data.sin, [(0, dp), (0, 0)], constant_values=0.0)
-  gather = jnp.pad(data.pos_embed_gather, [(0, dp)])            # -> index 0
-  idx = jnp.pad(data.pos_embed_idx, [(0, 0), (0, target_hw - hw)])
-  wts = jnp.pad(data.pos_embed_weights, [(0, 0), (0, target_hw - hw)])
+  pv = np.pad(np.asarray(pixel_values), [(0, dp), (0, 0)])
+  cos = np.pad(
+      np.asarray(data.cos), [(0, dp), (0, 0)], constant_values=1.0
+  )
+  sin = np.pad(
+      np.asarray(data.sin), [(0, dp), (0, 0)], constant_values=0.0
+  )
+  gather = np.pad(np.asarray(data.pos_embed_gather), [(0, dp)])
+  idx = np.pad(
+      np.asarray(data.pos_embed_idx), [(0, 0), (0, target_hw - hw)]
+  )
+  wts = np.pad(
+      np.asarray(data.pos_embed_weights),
+      [(0, 0), (0, target_hw - hw)],
+  )
   # Close the pad window at target_patches, then fill to the fixed window count
   # with target_patches (yielding empty [target_patches, target_patches) windows
   # that own no positions). ``data.cu_seqlens`` currently ends at n.
-  fill = jnp.full(
-      (target_windows + 1 - w,), target_patches, dtype=data.cu_seqlens.dtype
+  real_cu = np.asarray(data.cu_seqlens)
+  fill = np.full(
+      (target_windows + 1 - w,), target_patches, dtype=real_cu.dtype
   )
-  cu = jnp.concatenate([data.cu_seqlens, fill])
+  cu = np.concatenate([real_cu, fill])
   return pv, VisionGridData(
       cos=cos, sin=sin, cu_seqlens=cu,
       pos_embed_idx=idx, pos_embed_weights=wts, pos_embed_gather=gather,
-      row_token_counts=data.row_token_counts,
+      row_token_counts=np.asarray(data.row_token_counts),
   )
 
 

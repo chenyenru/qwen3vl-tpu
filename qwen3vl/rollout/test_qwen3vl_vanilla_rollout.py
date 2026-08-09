@@ -229,6 +229,19 @@ class RolloutTest(unittest.TestCase):
     self.assertEqual(r._sampler.last_kwargs['forced_vision_windows'], 5)
     self.assertEqual(r._sampler.last_kwargs['forced_vision_hw'], 4096)
 
+  def test_dynamic_vision_target_replaces_but_cannot_exceed_hard_caps(self):
+    r = self._make_with_vision_caps()
+    r.set_vision_padding_target((1024, 2, 2048))
+    cfg = base_rollout.RolloutConfig(
+        max_tokens_to_generate=4, max_prompt_length=8, temperature=1.0
+    )
+    r.generate(prompts=['p1'], rollout_config=cfg, images=[object()])
+    self.assertEqual(r._sampler.last_kwargs['forced_vision_length'], 1024)
+    self.assertEqual(r._sampler.last_kwargs['forced_vision_windows'], 2)
+    self.assertEqual(r._sampler.last_kwargs['forced_vision_hw'], 2048)
+    with self.assertRaisesRegex(ValueError, 'exceeds hard caps'):
+      r.set_vision_padding_target((8192, 2, 4096))
+
   def test_partial_forced_vision_caps_are_rejected(self):
     with mock.patch.object(
         rollout_lib.qwen3vl_sampler_lib, 'Qwen3VLSampler', _FakeSampler

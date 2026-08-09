@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import itertools
 import logging
+import math
 import os
 import time
 from typing import Any
@@ -34,6 +35,7 @@ import jax
 import jax.numpy as jnp
 from jax.experimental import multihost_utils
 import numpy as np
+from PIL import Image
 from qwen3vl import model as model_lib
 from qwen3vl.grpo import config as config_lib
 from qwen3vl.grpo import data as data_lib
@@ -69,11 +71,16 @@ ROLLOUT_PROMPT_LEN = CONFIG.rollout_prompt_len
 GRAD_CLIP = CONFIG.grad_clip
 CLIP_EPS_LOW = CONFIG.clip_eps_low
 CLIP_EPS_HIGH = CONFIG.clip_eps_high
+CLIP_RATIO_C = CONFIG.clip_ratio_c
+ADVANTAGE_EPSILON = CONFIG.advantage_epsilon
 KL_COEFF = CONFIG.kl_coeff
 LOSS_AGG_MODE = CONFIG.loss_agg_mode
 REWARD_ALPHA = CONFIG.reward_alpha
 DAPO_OVERLONG_BUFFER_LENGTH = CONFIG.dapo_overlong_buffer_length
 DAPO_OVERLONG_BUFFER_PENALTY = CONFIG.dapo_overlong_buffer_penalty
+DAPO_OVERLONG_MAX_RESPONSE_LENGTH = (
+    CONFIG.dapo_overlong_max_response_length
+)
 TRAIN_MICRO_BATCH_SIZE = CONFIG.train_micro_batch_size
 COMPLETION_MICRO_BATCH_SIZE = CONFIG.completion_micro_batch_size
 DATA_SHUFFLE_SEED = CONFIG.data_shuffle_seed
@@ -83,7 +90,6 @@ CKPT_EVERY_N_STEPS = CONFIG.ckpt_every_n_steps
 DISABLE_CHECKPOINTS = CONFIG.disable_checkpoints
 WANDB_ENABLED = CONFIG.wandb_enabled
 WANDB_ENTROPY_EVERY_N_ROLLOUTS = CONFIG.wandb_entropy_every_n_rollouts
-WANDB_LOGGED_UNTIL_FILENAME = tracking.WANDB_LOGGED_UNTIL_FILENAME
 CKPT_DIR = CONFIG.ckpt_dir
 RESUME_FROM = CONFIG.resume_from
 RESUME_FROM_STEP = CONFIG.resume_from_step
@@ -102,12 +108,23 @@ GRADIENT_DIAGNOSTICS_ENABLED = CONFIG.gradient_diagnostics_enabled
 def _global_actor_model_inputs(
     mesh: jax.sharding.Mesh,
     encoded: Any,
+    vision_padding_target: tuple[int, int, int] | None = None,
 ) -> dict[str, Any]:
   """Build the global FSDP text inputs for one process-local micro-batch."""
+  pixel_values = encoded.pixel_values
+  vision_grid = encoded.vision_grid
+  if vision_padding_target is not None:
+    pixel_values, vision_grid = runtime_lib.vision_lib.pad_vision_inputs(
+        pixel_values,
+        vision_grid,
+        target_patches=vision_padding_target[0],
+        target_windows=vision_padding_target[1],
+        target_hw=vision_padding_target[2],
+    )
   pixel_values, vision_grid = runtime_lib.make_process_global_vision_inputs(
       mesh,
-      encoded.pixel_values,
-      encoded.vision_grid,
+      pixel_values,
+      vision_grid,
       spatial_merge_size=2,
       dtype=jnp.bfloat16,
   )
@@ -182,6 +199,19 @@ def _run_completion_grad_memory_probe(
 
   question = str(example['question'])
   image = example['image']
+  if os.environ.get('QWEN3VL_MEMORY_PROBE_MAX_IMAGE', '0') == '1':
+    image_side = min(
+        CONFIG.max_image_size, math.isqrt(CONFIG.max_image_pixels)
+    )
+    image = Image.new('RGB', (image_side, image_side), color=(127, 127, 127))
+    logger.info(
+        '[grad-memory-probe] using synthetic max-area image size=%dx%d '
+        'pixels=%d cap=%d',
+        image_side,
+        image_side,
+        image_side * image_side,
+        CONFIG.max_image_pixels,
+    )
   prompt_text = data_lib.apply_chat_template(
       processor, question, SYSTEM_PROMPT
   )
@@ -199,6 +229,7 @@ def _run_completion_grad_memory_probe(
       rollout_config,
       num_splits=1,
       step=0,
+      host_config=CONFIG,
   )
   runtime_lib.block_until_ready({
       'tokens': rollout_out.tokens,
@@ -224,6 +255,15 @@ def _run_completion_grad_memory_probe(
     )
 
   probe_buckets = COMPLETION_GRAD_MEMORY_PROBE
+  probe_vision_target = (
+      CONFIG.forced_vision_length,
+      CONFIG.forced_vision_windows,
+      CONFIG.forced_vision_hw,
+  )
+  if any(value is None for value in probe_vision_target):
+    raise ValueError(
+        'Completion-gradient memory probe requires all forced vision caps.'
+    )
   first_probe = probe_buckets[0]
   warm_buckets = tuple(
       bucket for bucket in TRAIN_SEQ_LEN_BUCKETS if bucket < first_probe
@@ -259,12 +299,34 @@ def _run_completion_grad_memory_probe(
         max_seq_len=bucket,
     )
 
+  # Trajectory/image preprocessing is variable-duration host work. Build and
+  # drain every shape before any process enters make_process_global_array()
+  # below; otherwise a fast host can dispatch the first global actor
+  # collective while a peer is still preprocessing a longer bucket. Reuse
+  # the same host-backed trajectories for the warm and step-two passes.
+  all_trajectory_buckets = (*warm_buckets, *probe_buckets)
+  prebuilt_trajectories = {
+      bucket: build_trajectory(bucket) for bucket in all_trajectory_buckets
+  }
+  runtime_lib.block_until_ready(tuple(prebuilt_trajectories.values()))
+  logger.info(
+      '[grad-memory-probe] host trajectories ready buckets=%s proc=%d/%d',
+      all_trajectory_buckets,
+      jax.process_index(),
+      jax.process_count(),
+  )
+  runtime_lib.host_barrier(
+      CONFIG, 'grad_memory_probe_trajectories_ready_before_actor_collectives'
+  )
+
   def prepare_old_logps(buckets: tuple[int, ...]):
     prepared = []
     with mesh:
       for bucket in buckets:
-        encoded = build_trajectory(bucket)
-        model_inputs = _global_actor_model_inputs(mesh, encoded)
+        encoded = prebuilt_trajectories[bucket]
+        model_inputs = _global_actor_model_inputs(
+            mesh, encoded, probe_vision_target
+        )
         old_logps = training.logps_step(model, **model_inputs)
         runtime_lib.block_until_ready(old_logps)
         expected_input_shape = (jax.process_count(), bucket)
@@ -297,7 +359,9 @@ def _run_completion_grad_memory_probe(
     with mesh:
       for bucket, encoded, old_logps in prepared:
         common_kwargs = {
-            **_global_actor_model_inputs(mesh, encoded),
+            **_global_actor_model_inputs(
+                mesh, encoded, probe_vision_target
+            ),
             **_global_actor_loss_inputs(
                 mesh, encoded, np.ones((1,), dtype=np.float32)
             ),
@@ -310,6 +374,7 @@ def _run_completion_grad_memory_probe(
             ref_per_token_logps=None,
             clip_eps_low=CLIP_EPS_LOW,
             clip_eps_high=CLIP_EPS_HIGH,
+            clip_ratio_c=CLIP_RATIO_C,
             kl_coeff=KL_COEFF,
             loss_agg_mode=LOSS_AGG_MODE,
             log_metrics=True,
@@ -390,7 +455,7 @@ def _run_completion_grad_memory_probe(
   # Recreate the step-2 live state: behavior log-probabilities for every
   # observed shape remain referenced while small-bucket gradients accumulate
   # ahead of the first 6,144-token target.
-  step_two_buckets = (*warm_buckets, *probe_buckets)
+  step_two_buckets = all_trajectory_buckets
   step_two_prepared = prepare_old_logps(step_two_buckets)
   accumulated_grads = run_gradients(
       step_two_prepared, accumulated_grads
@@ -525,10 +590,55 @@ def main():
   sampling_manifest = data_lib.dataset_sampling_manifest(
       CONFIG, process_count=jax.process_count()
   )
+  if CONFIG.dataset_task == 'vero_chart_ocr':
+    if (
+        CONFIG.lr_schedule_updates_per_step
+        != optimizer_updates_per_outer_step
+    ):
+      raise RuntimeError(
+          'VERO advances its LR scheduler once per outer rollout, so '
+          'QWEN3VL_LR_SCHEDULE_UPDATES_PER_STEP must equal the resolved '
+          'optimizer updates per outer step: '
+          f'{CONFIG.lr_schedule_updates_per_step} != '
+          f'{optimizer_updates_per_outer_step}.'
+      )
+    if (
+        CONFIG.vero_prompt_audit_sha256 is None
+        or CONFIG.vero_prompt_audit_max_tokens is None
+        or CONFIG.vero_prompt_audit_selected_rows
+        != data_lib.VERO_CHART_OCR_FREE_RESPONSE_ROWS
+    ):
+      raise RuntimeError(
+          'VERO training requires a complete exact prompt-expansion audit '
+          f'for all {data_lib.VERO_CHART_OCR_FREE_RESPONSE_ROWS} selected rows.'
+      )
+    if CONFIG.vero_prompt_audit_max_tokens > ROLLOUT_PROMPT_LEN:
+      raise RuntimeError(
+          'VERO prompt audit exceeds QWEN3VL_ROLLOUT_PROMPT_LEN: '
+          f'{CONFIG.vero_prompt_audit_max_tokens} > {ROLLOUT_PROMPT_LEN}.'
+      )
+  if CONFIG.dataset_task == 'vero_chart_ocr' and not DISABLE_CHECKPOINTS:
+    expected_updates = (
+        sampling_manifest['prompt_dataset_target_rollouts']
+        * optimizer_updates_per_outer_step
+    )
+    if MAX_STEPS != expected_updates:
+      raise ValueError(
+          'Exact VERO epoch accounting requires QWEN3VL_MAX_STEPS='
+          f'{expected_updates}; received {MAX_STEPS}. '
+          f'epochs={CONFIG.train_epochs} '
+          'selected_rows='
+          f'{sampling_manifest["prompt_dataset_selected_rows"]} '
+          'global_prompt_batch='
+          f'{sampling_manifest["prompt_dataset_target_global_batch"]}.'
+      )
   run_manifest = tracking.build_run_manifest(
       immutable={
           'source_manifest_hash': os.environ.get(
               'QWEN3VL_SOURCE_MANIFEST_HASH', 'unverified'
+          ),
+          'source_git_commit': os.environ.get(
+              'QWEN3VL_SOURCE_GIT_COMMIT', 'unverified'
           ),
           'model_id': MODEL_ID,
           'resolved_model_dir': (
@@ -554,6 +664,8 @@ def main():
           'beta': KL_COEFF,
           'epsilon': CLIP_EPS_LOW,
           'epsilon_high': CLIP_EPS_HIGH,
+          'clip_ratio_c': CLIP_RATIO_C,
+          'advantage_epsilon': ADVANTAGE_EPSILON,
           'global_prompt_train_micro_batch': train_micro_batch_global,
           'local_prompt_train_micro_batch': train_micro_batch_local,
           'logical_train_splits': num_splits,
@@ -574,23 +686,37 @@ def main():
           'rollout_prompt_len': ROLLOUT_PROMPT_LEN,
           'train_seq_len_buckets': list(TRAIN_SEQ_LEN_BUCKETS),
           'max_image_size': CONFIG.max_image_size,
+          'max_image_pixels': CONFIG.max_image_pixels,
           'forced_vision_length': CONFIG.forced_vision_length,
           'forced_vision_windows': CONFIG.forced_vision_windows,
           'forced_vision_hw': CONFIG.forced_vision_hw,
+          'actor_vision_padding_semantics': (
+              runtime_lib.ACTOR_VISION_PADDING_SEMANTICS
+          ),
+          'actor_vision_patch_buckets': list(
+              runtime_lib.ACTOR_VISION_PATCH_BUCKETS
+          ),
           'temperature': CONFIG.temperature,
           'top_p': CONFIG.top_p,
           'top_k': CONFIG.top_k,
           'stable_parity_math': config.stable_parity_math,
           'actor_remat': config.remat_config.name,
           'learning_rate': CONFIG.learning_rate,
+          'weight_decay': CONFIG.weight_decay,
           'grad_clip': CONFIG.grad_clip,
           'lr_warmup_steps': CONFIG.lr_warmup_steps,
+          'lr_schedule_updates_per_step': (
+              CONFIG.lr_schedule_updates_per_step
+          ),
+          'lr_warmup_unit': 'scheduler-steps',
           'reward_alpha': REWARD_ALPHA,
           'answer_reward_weight': 1.0 - REWARD_ALPHA,
           'format_reward_weight': REWARD_ALPHA,
           'dapo_overlong_buffer_length': DAPO_OVERLONG_BUFFER_LENGTH,
           'dapo_overlong_buffer_penalty': DAPO_OVERLONG_BUFFER_PENALTY,
-          'dapo_overlong_max_response_length': MAX_NEW_TOKENS,
+          'dapo_overlong_max_response_length': (
+              DAPO_OVERLONG_MAX_RESPONSE_LENGTH
+          ),
           'dapo_overlong_length_unit': 'generated_tokens',
           'step_interpretation': 'optimizer-updates',
       },
@@ -802,6 +928,15 @@ def main():
     questions = [b['question'] for b in batch for _ in range(NUM_GENERATIONS)]
     images = [b['image'] for b in batch for _ in range(NUM_GENERATIONS)]
     labels = [b['label'] for b in batch for _ in range(NUM_GENERATIONS)]
+    reward_types = [
+        b.get('reward_type') for b in batch for _ in range(NUM_GENERATIONS)
+    ]
+    tolerances = [
+        b.get('tolerance') for b in batch for _ in range(NUM_GENERATIONS)
+    ]
+    prompt_sample_weights = np.asarray(
+        [b.get('sample_weight', 1.0) for b in batch], dtype=np.float32
+    )
     reward_documents = [
         b.get('reward_document') for b in batch for _ in range(NUM_GENERATIONS)
     ]
@@ -825,6 +960,7 @@ def main():
           rollout_config,
           rollout_num_splits,
           step,
+          host_config=CONFIG,
       )
     finally:
       stop_rollout_heartbeat()
@@ -898,12 +1034,22 @@ def main():
         reward_documents=(
             reward_documents if CONFIG.dataset_task == 'chartqapro' else None
         ),
+        reward_types=(
+            reward_types
+            if CONFIG.dataset_task == 'vero_chart_ocr'
+            else None
+        ),
+        tolerances=(
+            tolerances
+            if CONFIG.dataset_task == 'vero_chart_ocr'
+            else None
+        ),
     )
     dapo_overlong_rewards = data_lib.dapo_overlong_rewards(
         completion_lengths,
         buffer_length=DAPO_OVERLONG_BUFFER_LENGTH,
         buffer_penalty=DAPO_OVERLONG_BUFFER_PENALTY,
-        max_response_length=MAX_NEW_TOKENS,
+        max_response_length=DAPO_OVERLONG_MAX_RESPONSE_LENGTH,
     )
     rewards = rewards + dapo_overlong_rewards
     if step == 1 and is_primary:
@@ -919,7 +1065,7 @@ def main():
           REWARD_ALPHA,
           CONFIG.dapo_overlong_enabled,
           DAPO_OVERLONG_BUFFER_LENGTH,
-          MAX_NEW_TOKENS,
+          DAPO_OVERLONG_MAX_RESPONSE_LENGTH,
           DAPO_OVERLONG_BUFFER_PENALTY,
       )
     completion_terminated = getattr(rollout_out, 'terminated', None)
@@ -974,7 +1120,37 @@ def main():
     # 5. Group-relative advantages: (r - mean) / (sample std + 1e-4).
     grouped = rewards.reshape(NUM_PROMPTS, NUM_GENERATIONS)
     std = grouped.std(axis=-1, ddof=1, keepdims=True)
-    advantages_np = training.compute_advantages(rewards, NUM_GENERATIONS)
+    advantages_np = training.compute_advantages(
+        rewards, NUM_GENERATIONS, epsilon=ADVANTAGE_EPSILON
+    )
+    if CONFIG.dataset_task == 'vero_chart_ocr':
+      gathered_prompt_weights = np.asarray(
+          multihost_utils.process_allgather(
+              jnp.asarray(prompt_sample_weights, dtype=jnp.float32)
+          ),
+          dtype=np.float32,
+      ).reshape((-1, NUM_PROMPTS))
+      (
+          advantages_np,
+          global_real_prompts_per_chunk,
+          padding_loss_scales,
+      ) = data_lib.apply_prompt_sample_weights(
+          advantages_np,
+          prompt_sample_weights,
+          gathered_prompt_weights,
+          num_generations=NUM_GENERATIONS,
+          local_prompts_per_logical_batch=train_micro_batch_local,
+      )
+      if np.any(prompt_sample_weights == 0) or is_primary:
+        logger.info(
+            '[step %d] VERO real_prompts_per_logical_batch=%s '
+            'padding_loss_scales=%s local_real_prompts=%d/%d',
+            step,
+            global_real_prompts_per_chunk,
+            tuple(round(value, 8) for value in padding_loss_scales),
+            int(prompt_sample_weights.sum()),
+            NUM_PROMPTS,
+        )
 
     logger.info(
         '[step %d] rewards mean=%.3f min=%.3f max=%.3f advantages |range|=[%.3f, %.3f]',
@@ -1106,6 +1282,66 @@ def main():
               ),
               dtype=np.float32,
           )
+      chunks.append({'micro_chunks': micro_chunks})
+
+    if CONFIG.dataset_task == 'vero_chart_ocr':
+      vision_caps = (
+          CONFIG.forced_vision_length,
+          CONFIG.forced_vision_windows,
+          CONFIG.forced_vision_hw,
+      )
+      if any(value is None for value in vision_caps):
+        raise RuntimeError(
+            'VERO actor training requires all QWEN3VL_FORCED_VISION_* '
+            'values as hard caps for synchronized vision bucketing.'
+        )
+      flat_micros = [
+          micro for chunk in chunks for micro in chunk['micro_chunks']
+      ]
+      # Trajectory/image preprocessing is variable-duration host work. Do not
+      # let a fast process enter the global shape collective while a peer is
+      # still finishing or draining it (the same race class as rollout).
+      runtime_lib.block_until_ready([
+          micro['encoded'].positions for micro in flat_micros
+      ])
+      vision_targets = (
+          runtime_lib.resolve_process_actor_vision_targets(
+              [micro['encoded'] for micro in flat_micros],
+              config=CONFIG,
+              phase=f'actor_vision_shapes_{step}',
+              max_patches=CONFIG.forced_vision_length,
+              max_windows=CONFIG.forced_vision_windows,
+              max_hw=CONFIG.forced_vision_hw,
+              spatial_merge_size=config.vision_config.spatial_merge_size,
+          )
+      )
+      for micro, target in zip(flat_micros, vision_targets):
+        # Store only three integers. Padding is host-backed and applied to one
+        # micro-batch immediately before each model call; retaining 128 padded
+        # 65k-patch images would consume tens of GiB of host/device memory.
+        micro['vision_padding_target'] = target
+      vision_target_counts = {
+          target: vision_targets.count(target)
+          for target in sorted(set(vision_targets))
+      }
+      logger.info(
+          '[step %d] actor_vision_buckets counts=%s proc=%d/%d',
+          step,
+          vision_target_counts,
+          jax.process_index(),
+          jax.process_count(),
+      )
+    else:
+      # All trajectory builders use JAX M-RoPE helpers and return host arrays.
+      # A host barrier after the complete local build prevents a fast process
+      # from issuing the loss-scale TPU collective while a peer still has
+      # preprocessing work in flight.
+      runtime_lib.host_barrier(CONFIG, f'actor_trajectories_{step}')
+
+    # Only now, after every host completed every trajectory, may vanilla use
+    # the global completion-count collective.
+    for chunk in chunks:
+      micro_chunks = chunk['micro_chunks']
       scale_masks = [
           micro['encoded'].completion_mask for micro in micro_chunks
       ]
@@ -1145,7 +1381,6 @@ def main():
             micro['prompt_group_complete'] = (
                 group_idx == len(prompt_micro_chunks) - 1
             )
-      chunks.append({'micro_chunks': micro_chunks})
 
     # 6b. Vanilla uses the exact sampled behavior logps for every update.
     # Reference logps and the legacy vLLM fallback are evaluated once before
@@ -1160,7 +1395,9 @@ def main():
         for c in chunks:
           for logps_chunk in c['micro_chunks']:
             e = logps_chunk['encoded']
-            logps_kwargs = _global_actor_model_inputs(mesh, e)
+            logps_kwargs = _global_actor_model_inputs(
+                mesh, e, logps_chunk.get('vision_padding_target')
+            )
             sampled_old_logps = logps_chunk.get('sampled_old_logps')
             if sampled_old_logps is not None:
               sampled_old_logps = runtime_lib.make_process_global_array(
@@ -1240,7 +1477,9 @@ def main():
         for micro in c['micro_chunks']:
           e = micro['encoded']
           common_kwargs = {
-              **_global_actor_model_inputs(mesh, e),
+              **_global_actor_model_inputs(
+                  mesh, e, micro.get('vision_padding_target')
+              ),
               **_global_actor_loss_inputs(
                   mesh, e, micro['advantages']
               ),
@@ -1277,6 +1516,7 @@ def main():
               ref_per_token_logps=micro.get('ref_logps'),
               clip_eps_low=CLIP_EPS_LOW,
               clip_eps_high=CLIP_EPS_HIGH,
+              clip_ratio_c=CLIP_RATIO_C,
               kl_coeff=KL_COEFF,
               loss_agg_mode=LOSS_AGG_MODE,
               # The vanilla finite-update gate consumes ratio extrema even
@@ -1557,6 +1797,7 @@ def main():
         total_updates,
         float(last_loss),
     )
+    wandb_watermark_error = None
     if WANDB_ENABLED and is_primary and wandb is not None:
       rollout_metrics = tracking.aggregate_rollout_metrics(
           rewards=np.asarray(gathered_metrics['rewards']).reshape(-1),
@@ -1658,14 +1899,28 @@ def main():
           )),
       )
       try:
-        tracking.write_int_file(
-            CKPT_DIR, WANDB_LOGGED_UNTIL_FILENAME, wandb_step
+        watermark_written = tracking.persist_wandb_logged_until(
+            CKPT_DIR,
+            wandb_step,
+            checkpoints_disabled=DISABLE_CHECKPOINTS,
         )
-      except OSError as e:
-        logger.warning(
-            '[wandb] failed to save logged-step watermark in %s: %s',
-            CKPT_DIR, e,
-        )
+        if not watermark_written:
+          logger.info(
+              '[wandb] checkpointing disabled; not persisting logged-step '
+              'watermark'
+          )
+      except Exception as error:  # Publish the fatal I/O error to every host.
+        wandb_watermark_error = error
+
+    # A missing production watermark makes append-only W&B recovery unsafe.
+    # Coordinate the outcome before any host enters the collective checkpoint
+    # save, so process-0 filesystem failures cannot strand its peers.
+    if WANDB_ENABLED and not DISABLE_CHECKPOINTS:
+      runtime_lib.coordinate_primary_initialization(
+          CONFIG,
+          f'wandb_watermark_step_{total_updates}',
+          wandb_watermark_error,
+      )
 
     # 7b. Characterize peak HBM after step 1 (rollout + train step both
     # done) so we know our margin to OOM. Cheap; one-shot.

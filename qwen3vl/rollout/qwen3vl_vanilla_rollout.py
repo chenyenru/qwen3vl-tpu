@@ -97,6 +97,60 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
     self._forced_vision_length = forced_vision_length
     self._forced_vision_windows = forced_vision_windows
     self._forced_vision_hw = forced_vision_hw
+    self._active_vision_padding_target: tuple[int, int, int] | None = None
+
+  @property
+  def vision_hard_caps(self) -> tuple[int, int, int] | None:
+    if self._forced_vision_length is None:
+      return None
+    return (
+        self._forced_vision_length,
+        self._forced_vision_windows,
+        self._forced_vision_hw,
+    )
+
+  def measure_vision_shape(
+      self, images: Sequence[Any]
+  ) -> tuple[int, int, int]:
+    """Return exact processor patch/window/HW widths without model dispatch."""
+    flat_images = []
+    for image_or_row in images:
+      if isinstance(image_or_row, (list, tuple)):
+        flat_images.extend(image_or_row)
+      elif image_or_row is not None:
+        flat_images.append(image_or_row)
+    if not flat_images:
+      raise ValueError('Vision shape measurement requires at least one image.')
+    inputs = self._processor.image_processor(
+        images=flat_images, return_tensors=None
+    )
+    grid = np.asarray(inputs['image_grid_thw'], dtype=np.int64)
+    if grid.ndim != 2 or grid.shape[1] != 3 or np.any(grid < 1):
+      raise ValueError(
+          f'Processor returned invalid image_grid_thw {grid.tolist()}.'
+      )
+    patches = int(np.sum(np.prod(grid, axis=1, dtype=np.int64)))
+    windows = int(np.sum(grid[:, 0])) + 1
+    hw = int(np.sum(grid[:, 1] * grid[:, 2], dtype=np.int64))
+    return patches, windows, hw
+
+  def set_vision_padding_target(
+      self, target: tuple[int, int, int] | None
+  ) -> None:
+    """Set the synchronized bucket for the next local rollout call."""
+    if target is None:
+      self._active_vision_padding_target = None
+      return
+    caps = self.vision_hard_caps
+    if caps is None:
+      raise ValueError('Cannot set a vision target without hard caps.')
+    if len(target) != 3 or any(value < 1 for value in target):
+      raise ValueError(f'Invalid rollout vision padding target {target}.')
+    if any(value > cap for value, cap in zip(target, caps)):
+      raise ValueError(
+          f'Rollout vision padding target {target} exceeds hard caps {caps}.'
+      )
+    self._active_vision_padding_target = tuple(int(v) for v in target)
 
   # ------------------------------------------------------------------
   # Image staging (called by the launcher before rl_cluster.generate)
@@ -174,6 +228,9 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
     )
     self._sampler.debug_step = getattr(self, 'debug_step', None)
     self._sampler.debug_outer_chunk = getattr(self, 'debug_outer_chunk', None)
+    vision_target = self._active_vision_padding_target
+    if vision_target is None:
+      vision_target = self.vision_hard_caps
     out = self._sampler.generate_with_tokens(
         prompts=prompts,
         max_new_tokens=rollout_config.max_tokens_to_generate,
@@ -191,9 +248,15 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
         forced_prompt_length=rollout_config.max_prompt_length,
         # Fix every ragged vision dimension cluster-wide. The sampler requires
         # all three caps together before it activates pad_vision_inputs().
-        forced_vision_length=self._forced_vision_length,
-        forced_vision_windows=self._forced_vision_windows,
-        forced_vision_hw=self._forced_vision_hw,
+        forced_vision_length=(
+            vision_target[0] if vision_target is not None else None
+        ),
+        forced_vision_windows=(
+            vision_target[1] if vision_target is not None else None
+        ),
+        forced_vision_hw=(
+            vision_target[2] if vision_target is not None else None
+        ),
     )
     logger.info(
         '[rollout] proc=%d stage=sampler_generate_done elapsed_sec=%.2f',

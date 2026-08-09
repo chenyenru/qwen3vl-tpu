@@ -56,7 +56,7 @@ ensure_os_login_ssh_key() {
 # ----------------------------------------------------------------------------
 if [ "${TPU_VLM_ON_WORKER:-0}" != "1" ]; then
   # shellcheck disable=SC1091
-  source "$HERE/config.sh"
+  source "${QWEN3VL_CONFIG_FILE:-$HERE/config.sh}"
   REMOTE_USER="${REMOTE_USER:-rebecca}"
   ensure_agent_keys
   ensure_os_login_ssh_key

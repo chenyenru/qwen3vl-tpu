@@ -33,6 +33,8 @@ def test_defaults_are_fixed_tunix_v1() -> None:
   assert not config.dapo_overlong_enabled
   assert config.dapo_overlong_buffer_length == 0
   assert config.dapo_overlong_buffer_penalty == 1.0
+  assert config.dapo_overlong_max_response_length == config.max_new_tokens
+  assert config.lr_schedule_updates_per_step == 1
   assert not config.gradient_diagnostics_enabled
   assert not config.replicate_prompts
   assert not config.vllm_global_mesh
@@ -75,15 +77,28 @@ def test_dapo_overlong_config_is_explicit_and_bounded() -> None:
   config = config_lib.TrainerConfig.from_env({
       'QWEN3VL_DAPO_OVERLONG_BUFFER_LENGTH': '32',
       'QWEN3VL_DAPO_OVERLONG_BUFFER_PENALTY': '0.5',
+      'QWEN3VL_DAPO_OVERLONG_MAX_RESPONSE_LENGTH': '96',
   })
   assert config.dapo_overlong_enabled
   assert config.dapo_overlong_buffer_length == 32
   assert config.dapo_overlong_buffer_penalty == 0.5
+  assert config.dapo_overlong_max_response_length == 96
 
   for env, message in (
       ({'QWEN3VL_DAPO_OVERLONG_BUFFER_LENGTH': '-1'}, 'non-negative'),
       ({'QWEN3VL_DAPO_OVERLONG_BUFFER_LENGTH': '129'}, 'must not exceed'),
       ({'QWEN3VL_DAPO_OVERLONG_BUFFER_PENALTY': '-0.1'}, 'non-negative'),
+      (
+          {'QWEN3VL_DAPO_OVERLONG_MAX_RESPONSE_LENGTH': '129'},
+          'must not exceed',
+      ),
+      (
+          {
+              'QWEN3VL_DAPO_OVERLONG_BUFFER_LENGTH': '33',
+              'QWEN3VL_DAPO_OVERLONG_MAX_RESPONSE_LENGTH': '32',
+          },
+          'must not exceed',
+      ),
   ):
     with pytest.raises(ValueError, match=message):
       config_lib.TrainerConfig.from_env(env)
@@ -597,6 +612,30 @@ def test_post_rollout_barrier_precedes_first_global_collective() -> None:
   assert rollout_drain < barrier < first_collective
 
 
+def test_memory_probe_prebuild_barrier_precedes_actor_collectives() -> None:
+  source = (_REPO_ROOT / 'qwen3vl' / 'grpo' / 'runner.py').read_text()
+  probe = source.index('def _run_completion_grad_memory_probe(')
+  prebuild = source.index('prebuilt_trajectories = {', probe)
+  drain = source.index(
+      'runtime_lib.block_until_ready(tuple(prebuilt_trajectories.values()))',
+      prebuild,
+  )
+  barrier = source.index(
+      "'grad_memory_probe_trajectories_ready_before_actor_collectives'",
+      drain,
+  )
+  prepare_definition = source.index('  def prepare_old_logps(', barrier)
+  prepare_end = source.index('  def run_gradients(', prepare_definition)
+  prepare_body = source[prepare_definition:prepare_end]
+  first_prepare_call = source.index(
+      'prepare_old_logps(warm_buckets)', prepare_end
+  )
+
+  assert prebuild < drain < barrier < first_prepare_call
+  assert 'encoded = prebuilt_trajectories[bucket]' in prepare_body
+  assert 'encoded = build_trajectory(bucket)' not in prepare_body
+
+
 def test_global_bucket_selection_precedes_actor_training() -> None:
   source = (_REPO_ROOT / 'qwen3vl' / 'grpo' / 'runner.py').read_text()
   barrier = source.index('runtime_lib.post_rollout_barrier(CONFIG, step)')
@@ -677,6 +716,7 @@ def test_manifest_captures_all_behavior_changing_vanilla_settings() -> None:
   manifest_end = source.index('\n  if RESUME_FROM:', manifest_start)
   manifest = source[manifest_start:manifest_end]
   for field in (
+      "'source_git_commit': os.environ.get(",
       "'rollout_batch_size': ROLLOUT_BATCH_SIZE",
       "'rollout_fsdp': CONFIG.rollout_fsdp",
       "'replicate_prompts': CONFIG.replicate_prompts",
@@ -685,8 +725,58 @@ def test_manifest_captures_all_behavior_changing_vanilla_settings() -> None:
       "'optimizer_updates_per_rollout':",
       "'rollout_num_splits': rollout_num_splits",
       "'logical_train_splits': num_splits",
+      "'weight_decay': CONFIG.weight_decay",
   ):
     assert field in manifest
+
+
+def test_weight_decay_is_configurable_and_non_negative() -> None:
+  config = config_lib.TrainerConfig.from_env({
+      'QWEN3VL_WEIGHT_DECAY': '0.01',
+  })
+  assert config.weight_decay == pytest.approx(0.01)
+  with pytest.raises(ValueError, match='weight decay'):
+    config_lib.TrainerConfig.from_env({'QWEN3VL_WEIGHT_DECAY': '-0.01'})
+  config = config_lib.TrainerConfig.from_env({
+      'QWEN3VL_LR_WARMUP_STEPS': '40',
+      'QWEN3VL_LR_SCHEDULE_UPDATES_PER_STEP': '2',
+  })
+  assert config.lr_warmup_steps == 40
+  assert config.lr_schedule_updates_per_step == 2
+  with pytest.raises(ValueError, match='schedule updates per step'):
+    config_lib.TrainerConfig.from_env({
+        'QWEN3VL_LR_SCHEDULE_UPDATES_PER_STEP': '0',
+    })
+
+
+def test_vero_grpo_scalars_are_configurable_and_validated() -> None:
+  config = config_lib.TrainerConfig.from_env({
+      'QWEN3VL_CLIP_RATIO_C': '10',
+      'QWEN3VL_ADVANTAGE_EPSILON': '1e-6',
+  })
+  assert config.clip_ratio_c == pytest.approx(10.0)
+  assert config.advantage_epsilon == pytest.approx(1e-6)
+  with pytest.raises(ValueError, match='CLIP_RATIO_C'):
+    config_lib.TrainerConfig.from_env({'QWEN3VL_CLIP_RATIO_C': '0.5'})
+  with pytest.raises(ValueError, match='ADVANTAGE_EPSILON'):
+      config_lib.TrainerConfig.from_env({
+        'QWEN3VL_ADVANTAGE_EPSILON': '0'
+    })
+
+
+def test_launcher_forwards_optimizer_and_vero_grpo_scalars() -> None:
+  launcher = (_REPO_ROOT / 'scripts' / 'grpo_launch.sh').read_text()
+  for name in (
+      'QWEN3VL_WEIGHT_DECAY',
+      'QWEN3VL_CLIP_RATIO_C',
+      'QWEN3VL_ADVANTAGE_EPSILON',
+  ):
+    assert f"export {name}='${{{name}}}';" in launcher
+  assert (
+      "export QWEN3VL_LR_SCHEDULE_UPDATES_PER_STEP="
+      "'${QWEN3VL_LR_SCHEDULE_UPDATES_PER_STEP:-1}';"
+      in launcher
+  )
 
 
 def test_first_executed_resume_rollout_checks_prompt_length() -> None:

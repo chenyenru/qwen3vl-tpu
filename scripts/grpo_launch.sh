@@ -16,13 +16,18 @@
 #   QWEN3VL_DATA_SHUFFLE_SEED=<uint32>  (prompt epochs + logical train chunks)
 #   QWEN3VL_TRAIN_SEQ_LEN_BUCKETS=auto|1024,1536,...,<MAX_SEQ_LEN>
 #   QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE=6144,17152  (diagnostic-only)
-#   QWEN3VL_MAX_STEPS=4               QWEN3VL_LR=1e-6             QWEN3VL_GRAD_CLIP=0
+#   QWEN3VL_MAX_STEPS=4               QWEN3VL_LR=1e-6
+#   QWEN3VL_WEIGHT_DECAY=1e-4         QWEN3VL_GRAD_CLIP=0
+#   QWEN3VL_CLIP_RATIO_C=<optional>    QWEN3VL_ADVANTAGE_EPSILON=1e-4
 #   QWEN3VL_REWARD_ALPHA=0.2          (answer=1-alpha, format=alpha)
 #   QWEN3VL_DAPO_OVERLONG_BUFFER_LENGTH=0  (generated tokens; 0 disables)
 #   QWEN3VL_DAPO_OVERLONG_BUFFER_PENALTY=1.0
+#   QWEN3VL_DAPO_OVERLONG_MAX_RESPONSE_LENGTH=<MAX_NEW_TOKENS>
 #   QWEN3VL_DISABLE_CHECKPOINTS=0      (smoke wrapper forces this to 1)
 #   QWEN3VL_WANDB_ENTROPY_EVERY_N_ROLLOUTS=10  (0 disables sampled entropy)
 #   QWEN3VL_OVERFIT=0                 QWEN3VL_MAX_NEW_TOKENS=128  QWEN3VL_MAX_IMAGE_SIZE=512
+#   QWEN3VL_MAX_IMAGE_PIXELS=<side^2> (smart-resize area cap; Vero uses 16777216)
+#   QWEN3VL_EXPECTED_RUNTIME_FINGERPRINT=<64-hex> (optional fail-closed gate)
 #   QWEN3VL_FORCED_VISION_LENGTH=<patches> QWEN3VL_FORCED_VISION_WINDOWS=<cu cap>
 #   QWEN3VL_FORCED_VISION_HW=<positional entries>  (vanilla; set all three)
 #   QWEN3VL_TEMPERATURE=1.0           QWEN3VL_TOP_P=0.95          QWEN3VL_TOP_K=-1
@@ -35,7 +40,8 @@
 # as a resume id; leave WANDB_RUN_ID and WANDB_RESUME unset for normal use.
 # ============================================================================
 set -euo pipefail
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/config.sh"
+DEFAULT_CONFIG="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/config.sh"
+source "${QWEN3VL_CONFIG_FILE:-$DEFAULT_CONFIG}"
 
 # Do this before the first subprocess. W&B runs only on process 0 and reads
 # that worker's ~/.netrc; no gcloud, preflight, monitor, or trainer command
@@ -56,6 +62,7 @@ ENGINE="${QWEN3VL_ROLLOUT_ENGINE:-vanilla}"
 # so it's importable regardless — the cd below is best-effort and skipped if
 # the dir is absent.
 REPO_DIR="${REPO_DIR:-$REPO_ROOT/qwen3vl-tpu}"
+CONTROLLER_REPO_DIR="${QWEN3VL_CONTROLLER_REPO_DIR:-$REPO_DIR}"
 
 # --- knobs (defaults match the proven smoke) --------------------------------
 QWEN3VL_MODEL_SIZE="${QWEN3VL_MODEL_SIZE:-$MODEL_SIZE}"
@@ -76,10 +83,14 @@ QWEN3VL_MAX_SEQ_LEN="${QWEN3VL_MAX_SEQ_LEN:-1536}"
 QWEN3VL_ROLLOUT_CACHE_SIZE="${QWEN3VL_ROLLOUT_CACHE_SIZE:-1536}"
 QWEN3VL_ROLLOUT_PROMPT_LEN="${QWEN3VL_ROLLOUT_PROMPT_LEN:-768}"
 QWEN3VL_MAX_IMAGE_SIZE="${QWEN3VL_MAX_IMAGE_SIZE:-512}"
+QWEN3VL_MAX_IMAGE_PIXELS="${QWEN3VL_MAX_IMAGE_PIXELS:-$((QWEN3VL_MAX_IMAGE_SIZE * QWEN3VL_MAX_IMAGE_SIZE))}"
 QWEN3VL_LR="${QWEN3VL_LR:-1e-6}"
+QWEN3VL_WEIGHT_DECAY="${QWEN3VL_WEIGHT_DECAY:-1e-4}"
 QWEN3VL_GRAD_CLIP="${QWEN3VL_GRAD_CLIP:-0}"
 QWEN3VL_CLIP_EPS_LOW="${QWEN3VL_CLIP_EPS_LOW:-0.2}"
 QWEN3VL_CLIP_EPS_HIGH="${QWEN3VL_CLIP_EPS_HIGH:-$QWEN3VL_CLIP_EPS_LOW}"
+QWEN3VL_CLIP_RATIO_C="${QWEN3VL_CLIP_RATIO_C:-}"
+QWEN3VL_ADVANTAGE_EPSILON="${QWEN3VL_ADVANTAGE_EPSILON:-1e-4}"
 QWEN3VL_KL_COEFF="${QWEN3VL_KL_COEFF:-0.04}"
 QWEN3VL_LOSS_AGG_MODE="${QWEN3VL_LOSS_AGG_MODE:-sequence-mean-token-mean}"
 legacy_format_reward_var=QWEN3VL_FORMAT_"REWARD"
@@ -90,6 +101,7 @@ fi
 QWEN3VL_REWARD_ALPHA="${QWEN3VL_REWARD_ALPHA:-0.2}"
 QWEN3VL_DAPO_OVERLONG_BUFFER_LENGTH="${QWEN3VL_DAPO_OVERLONG_BUFFER_LENGTH:-0}"
 QWEN3VL_DAPO_OVERLONG_BUFFER_PENALTY="${QWEN3VL_DAPO_OVERLONG_BUFFER_PENALTY:-1.0}"
+QWEN3VL_DAPO_OVERLONG_MAX_RESPONSE_LENGTH="${QWEN3VL_DAPO_OVERLONG_MAX_RESPONSE_LENGTH:-$QWEN3VL_MAX_NEW_TOKENS}"
 QWEN3VL_MAX_STEPS="${QWEN3VL_MAX_STEPS:-4}"
 QWEN3VL_CKPT_EVERY_N_STEPS="${QWEN3VL_CKPT_EVERY_N_STEPS:-2}"
 QWEN3VL_DISABLE_CHECKPOINTS="${QWEN3VL_DISABLE_CHECKPOINTS:-0}"
@@ -98,8 +110,10 @@ RUN_NAME="${RUN_NAME:-qwen3vl_${QWEN3VL_MODEL_SIZE}_chartqa_grpo}"
 QWEN3VL_RUN_ID="${QWEN3VL_RUN_ID:-$RUN_NAME}"
 JAX_ENABLE_COMPILATION_CACHE="${JAX_ENABLE_COMPILATION_CACHE:-false}"
 
-# ChartQA normalizes every sample to one fixed square image. Resolve fixed
-# vision caps for vanilla rollout unless the caller supplied explicit values.
+# Resolve fixed vision caps from the configured maximum image area for the
+# vanilla rollout unless the caller supplied explicit values. ChartQA uses a
+# fixed square; Vero preserves aspect ratio and lets Qwen smart-resize under
+# this area cap.
 # Qwen3-VL uses 16x16 spatial patches; cu_seqlens has one frame boundary per
 # image, plus one extra isolated padding window required by pad_vision_inputs.
 if [ "$ENGINE" = "vanilla" ]; then
@@ -117,8 +131,8 @@ if [ "$ENGINE" = "vanilla" ]; then
   fi
   if [ "$VISION_CAP_COUNT" -eq 0 ]; then
     VISION_ROLLOUT_BATCH="${QWEN3VL_ROLLOUT_BATCH_SIZE:-$((QWEN3VL_NUM_PROMPTS * QWEN3VL_NUM_GENERATIONS))}"
-    VISION_PATCH_SIDE=$((QWEN3VL_MAX_IMAGE_SIZE / 16))
-    QWEN3VL_FORCED_VISION_LENGTH=$((VISION_ROLLOUT_BATCH * VISION_PATCH_SIDE * VISION_PATCH_SIDE))
+    VISION_PATCHES_PER_IMAGE=$(((QWEN3VL_MAX_IMAGE_PIXELS + 255) / 256))
+    QWEN3VL_FORCED_VISION_LENGTH=$((VISION_ROLLOUT_BATCH * VISION_PATCHES_PER_IMAGE))
     QWEN3VL_FORCED_VISION_WINDOWS=$((VISION_ROLLOUT_BATCH + 1))
     QWEN3VL_FORCED_VISION_HW="$QWEN3VL_FORCED_VISION_LENGTH"
   fi
@@ -130,8 +144,9 @@ QWEN3VL_CKPT_DIR="${QWEN3VL_CKPT_DIR:-${RUN_ROOT}/checkpoints}"
 LOCAL_LOG_DIR="${LOCAL_LOG_DIR:-$(pwd)/logs/${DATE_TIME_STR}_${RUN_NAME}}"
 RUN_SAFE="${RUN_NAME//[^A-Za-z0-9_.-]/_}"
 REMOTE_LOG="/tmp/qwen3vl_grpo_run_$(whoami).log"
-SOURCE_MANIFEST_HASH="${QWEN3VL_SOURCE_MANIFEST_HASH:-$(git -C "$REPO_DIR" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)}"
-if ! git -C "$REPO_DIR" diff --no-ext-diff --quiet -- . 2>/dev/null; then
+SOURCE_GIT_COMMIT="$(git -C "$CONTROLLER_REPO_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
+SOURCE_MANIFEST_HASH="${QWEN3VL_SOURCE_MANIFEST_HASH:-${SOURCE_GIT_COMMIT:0:12}}"
+if ! git -C "$CONTROLLER_REPO_DIR" diff --no-ext-diff --quiet -- . 2>/dev/null; then
   SOURCE_MANIFEST_HASH="${SOURCE_MANIFEST_HASH}-dirty"
 fi
 mkdir -p "$LOCAL_LOG_DIR"
@@ -139,13 +154,14 @@ mkdir -p "$LOCAL_LOG_DIR"
 echo "[grpo] TPU=$TPU_NAME zone=$ZONE  engine=$ENGINE  venv=$VENV_PYTHON"
 echo "[grpo] model=$QWEN3VL_MODEL_DIR size=$QWEN3VL_MODEL_SIZE  mesh=$QWEN3VL_MESH_SHAPE"
 echo "[grpo] dataset=$QWEN3VL_DATASET split=$QWEN3VL_DATASET_SPLIT task=$QWEN3VL_DATASET_TASK partition=$QWEN3VL_CHARTQAPRO_PARTITION train_fraction=$QWEN3VL_CHARTQAPRO_TRAIN_FRACTION split_seed=$QWEN3VL_CHARTQAPRO_SPLIT_SEED"
+echo "[grpo] image_side_bound=$QWEN3VL_MAX_IMAGE_SIZE image_area_cap=$QWEN3VL_MAX_IMAGE_PIXELS"
 echo "[grpo] vllm_dp=${QWEN3VL_VLLM_DP:-1} (1=one rank per controller in global-mesh mode)"
 echo "[grpo] semantics=tunix-v1  iterations=$QWEN3VL_NUM_ITERATIONS  loss_agg=$QWEN3VL_LOSS_AGG_MODE"
-echo "[grpo] N_prompts=$QWEN3VL_NUM_PROMPTS  G=$QWEN3VL_NUM_GENERATIONS  steps=$QWEN3VL_MAX_STEPS  lr=$QWEN3VL_LR  clip=$QWEN3VL_GRAD_CLIP  overfit=${QWEN3VL_OVERFIT:-0}"
+echo "[grpo] N_prompts=$QWEN3VL_NUM_PROMPTS  G=$QWEN3VL_NUM_GENERATIONS  steps=$QWEN3VL_MAX_STEPS  lr=$QWEN3VL_LR  weight_decay=$QWEN3VL_WEIGHT_DECAY  clip=$QWEN3VL_GRAD_CLIP  overfit=${QWEN3VL_OVERFIT:-0}"
 echo "[grpo] forced_vision_padding length=${QWEN3VL_FORCED_VISION_LENGTH:-off} windows=${QWEN3VL_FORCED_VISION_WINDOWS:-off} hw=${QWEN3VL_FORCED_VISION_HW:-off}"
-echo "[grpo] lr_warmup_steps=${QWEN3VL_LR_WARMUP_STEPS:-0}  kl_coeff=$QWEN3VL_KL_COEFF  clip_eps=[$QWEN3VL_CLIP_EPS_LOW,$QWEN3VL_CLIP_EPS_HIGH]  train_micro_batch_global=${QWEN3VL_TRAIN_MICRO_BATCH_SIZE:-all-prompts}"
+echo "[grpo] lr_warmup_steps=${QWEN3VL_LR_WARMUP_STEPS:-0} lr_schedule_updates_per_step=${QWEN3VL_LR_SCHEDULE_UPDATES_PER_STEP:-1}  kl_coeff=$QWEN3VL_KL_COEFF  clip_eps=[$QWEN3VL_CLIP_EPS_LOW,$QWEN3VL_CLIP_EPS_HIGH]  clip_ratio_c=${QWEN3VL_CLIP_RATIO_C:-off} advantage_epsilon=$QWEN3VL_ADVANTAGE_EPSILON  train_micro_batch_global=${QWEN3VL_TRAIN_MICRO_BATCH_SIZE:-all-prompts}"
 echo "[grpo] reward_alpha=$QWEN3VL_REWARD_ALPHA  answer_weight=1-alpha  format_weight=alpha  run_id=$QWEN3VL_RUN_ID  wandb_id=${WANDB_RUN_ID:-auto}  wandb_resume=${WANDB_RESUME:-auto-safe}"
-echo "[grpo] dapo_overlong buffer_tokens=$QWEN3VL_DAPO_OVERLONG_BUFFER_LENGTH  max_tokens=$QWEN3VL_MAX_NEW_TOKENS  penalty=$QWEN3VL_DAPO_OVERLONG_BUFFER_PENALTY"
+echo "[grpo] dapo_overlong buffer_tokens=$QWEN3VL_DAPO_OVERLONG_BUFFER_LENGTH  reward_max_tokens=$QWEN3VL_DAPO_OVERLONG_MAX_RESPONSE_LENGTH  rollout_max_tokens=$QWEN3VL_MAX_NEW_TOKENS  penalty=$QWEN3VL_DAPO_OVERLONG_BUFFER_PENALTY"
 echo "[grpo] ckpt=$QWEN3VL_CKPT_DIR"
 echo "[grpo] checkpointing_disabled=$QWEN3VL_DISABLE_CHECKPOINTS"
 echo "[grpo] ssh_batch_size=$QWEN3VL_SSH_BATCH_SIZE"
@@ -202,7 +218,7 @@ if ! timeout "${QWEN3VL_PREFLIGHT_TIMEOUT_SEC:-1800}" \
   exit 4
 fi
 PREFLIGHT_COMPARE_OUTPUT="$(
-  "$VENV_PYTHON" "$REPO_DIR/scripts/grpo_multihost_preflight.py" \
+  "$VENV_PYTHON" "$CONTROLLER_REPO_DIR/scripts/grpo_multihost_preflight.py" \
     --compare "$PREFLIGHT_REPORT" --expected-workers "$NUM_WORKERS"
 )"
 echo "$PREFLIGHT_COMPARE_OUTPUT"
@@ -213,6 +229,17 @@ SOURCE_MANIFEST_HASH="$(
 if [ -z "$SOURCE_MANIFEST_HASH" ]; then
   echo "[preflight] comparison did not return a source fingerprint" >&2
   exit 4
+fi
+if [ -n "${QWEN3VL_EXPECTED_RUNTIME_FINGERPRINT:-}" ]; then
+  if [[ ! "$QWEN3VL_EXPECTED_RUNTIME_FINGERPRINT" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "[preflight] expected runtime fingerprint is not 64 lowercase hex" >&2
+    exit 4
+  fi
+  if [ "$SOURCE_MANIFEST_HASH" != "$QWEN3VL_EXPECTED_RUNTIME_FINGERPRINT" ]; then
+    echo "[preflight] runtime fingerprint changed: expected=$QWEN3VL_EXPECTED_RUNTIME_FINGERPRINT observed=$SOURCE_MANIFEST_HASH" >&2
+    exit 4
+  fi
+  echo "[preflight] runtime fingerprint matches trusted earlier stage"
 fi
 
 PREFLIGHT_COLLECTIVE_CMD="set -euo pipefail; cd '${REPO_DIR}'; \
@@ -312,7 +339,8 @@ fi
 # Optional exports (only emitted when set) ------------------------------------
 SYS_PROMPT_EXPORT=""
 if [ -n "${QWEN3VL_SYSTEM_PROMPT:-}" ]; then
-  SYS_PROMPT_EXPORT="export QWEN3VL_SYSTEM_PROMPT='${QWEN3VL_SYSTEM_PROMPT}';"
+  printf -v SYS_PROMPT_QUOTED '%q' "$QWEN3VL_SYSTEM_PROMPT"
+  SYS_PROMPT_EXPORT="export QWEN3VL_SYSTEM_PROMPT=${SYS_PROMPT_QUOTED};"
 fi
 RESUME_EXPORT_LINES=""
 if [ -n "${QWEN3VL_RESUME_FROM:-}" ]; then
@@ -325,13 +353,18 @@ for name in \
   QWEN3VL_ACTOR_TRAIN_COMPLETION_MICRO_BATCH_SIZE \
   QWEN3VL_TRAIN_SEQ_LEN_BUCKETS \
   QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE \
-  QWEN3VL_DATA_SHUFFLE_SEED; do
+  QWEN3VL_DATA_SHUFFLE_SEED \
+  QWEN3VL_TRAIN_EPOCHS \
+  QWEN3VL_VERO_PROMPT_AUDIT_SHA256 \
+  QWEN3VL_VERO_PROMPT_AUDIT_MAX_TOKENS \
+  QWEN3VL_VERO_PROMPT_AUDIT_SELECTED_ROWS; do
   if [ -n "${!name:-}" ]; then
     TUNIX_BATCH_EXPORTS="${TUNIX_BATCH_EXPORTS} export ${name}='${!name}';"
     echo "[grpo] ${name}=${!name}"
   fi
 done
 for name in \
+  QWEN3VL_SAMPLE_DUMP_DIR \
   QWEN3VL_GRADIENT_DIAGNOSTICS_DIR \
   QWEN3VL_REPLICATE_PROMPTS; do
   if [ -n "${!name:-}" ]; then
@@ -361,6 +394,7 @@ for name in \
   QWEN3VL_VISION_BATCH_DIAGNOSTIC_ONLY \
   QWEN3VL_LONG_DECODE_DIAGNOSTIC_ONLY \
   QWEN3VL_LONG_DECODE_TOKENS \
+  QWEN3VL_MEMORY_PROBE_MAX_IMAGE \
   QWEN3VL_INPUT_OWNERSHIP_DIAGNOSTIC_ONLY \
   QWEN3VL_INPUT_OWNERSHIP_B4_ONLY \
   QWEN3VL_VISION_LAYER_DIAGNOSTIC_ONLY \
@@ -423,16 +457,22 @@ REMOTE_CMD="set -uo pipefail; \
   export QWEN3VL_ROLLOUT_CACHE_SIZE='${QWEN3VL_ROLLOUT_CACHE_SIZE}'; \
   export QWEN3VL_ROLLOUT_PROMPT_LEN='${QWEN3VL_ROLLOUT_PROMPT_LEN}'; \
   export QWEN3VL_MAX_IMAGE_SIZE='${QWEN3VL_MAX_IMAGE_SIZE}'; \
+  export QWEN3VL_MAX_IMAGE_PIXELS='${QWEN3VL_MAX_IMAGE_PIXELS}'; \
   export QWEN3VL_LR='${QWEN3VL_LR}'; \
+  export QWEN3VL_WEIGHT_DECAY='${QWEN3VL_WEIGHT_DECAY}'; \
   export QWEN3VL_GRAD_CLIP='${QWEN3VL_GRAD_CLIP}'; \
   export QWEN3VL_CLIP_EPS_LOW='${QWEN3VL_CLIP_EPS_LOW}'; \
   export QWEN3VL_CLIP_EPS_HIGH='${QWEN3VL_CLIP_EPS_HIGH}'; \
+  export QWEN3VL_CLIP_RATIO_C='${QWEN3VL_CLIP_RATIO_C}'; \
+  export QWEN3VL_ADVANTAGE_EPSILON='${QWEN3VL_ADVANTAGE_EPSILON}'; \
   export QWEN3VL_KL_COEFF='${QWEN3VL_KL_COEFF}'; \
   export QWEN3VL_LOSS_AGG_MODE='${QWEN3VL_LOSS_AGG_MODE}'; \
   export QWEN3VL_REWARD_ALPHA='${QWEN3VL_REWARD_ALPHA}'; \
   export QWEN3VL_DAPO_OVERLONG_BUFFER_LENGTH='${QWEN3VL_DAPO_OVERLONG_BUFFER_LENGTH}'; \
   export QWEN3VL_DAPO_OVERLONG_BUFFER_PENALTY='${QWEN3VL_DAPO_OVERLONG_BUFFER_PENALTY}'; \
+  export QWEN3VL_DAPO_OVERLONG_MAX_RESPONSE_LENGTH='${QWEN3VL_DAPO_OVERLONG_MAX_RESPONSE_LENGTH}'; \
   export QWEN3VL_LR_WARMUP_STEPS='${QWEN3VL_LR_WARMUP_STEPS:-0}'; \
+  export QWEN3VL_LR_SCHEDULE_UPDATES_PER_STEP='${QWEN3VL_LR_SCHEDULE_UPDATES_PER_STEP:-1}'; \
   export QWEN3VL_MAX_STEPS='${QWEN3VL_MAX_STEPS}'; \
   export QWEN3VL_CKPT_EVERY_N_STEPS='${QWEN3VL_CKPT_EVERY_N_STEPS}'; \
   export QWEN3VL_DISABLE_CHECKPOINTS='${QWEN3VL_DISABLE_CHECKPOINTS}'; \
@@ -455,6 +495,7 @@ REMOTE_CMD="set -uo pipefail; \
   export QWEN3VL_RUN_ID='${QWEN3VL_RUN_ID}'; \
   export QWEN3VL_RUN_SAFE='${RUN_SAFE}'; \
   export QWEN3VL_SOURCE_MANIFEST_HASH='${SOURCE_MANIFEST_HASH}'; \
+  export QWEN3VL_SOURCE_GIT_COMMIT='${SOURCE_GIT_COMMIT}'; \
   export QWEN3VL_DIAGNOSTICS_INCLUDE_JAX=1; \
   ${SYS_PROMPT_EXPORT} \
   ${RESUME_EXPORT_LINES} \

@@ -12,6 +12,7 @@ import pytest
 from qwen3vl.grpo import config as config_lib
 from qwen3vl.grpo import runtime
 from qwen3vl.grpo import tracking
+from qwen3vl.grpo import wandb_continuation
 
 
 def _config(tmp_path, **changes):
@@ -70,6 +71,89 @@ def test_metadata_round_trip_retains_legacy_id(tmp_path) -> None:
   )
   assert raw['schema_version'] == 1
   assert raw['original_name'] == 'original-name'
+
+
+def test_logged_watermark_is_mandatory_only_for_resumable_runs(
+    tmp_path, monkeypatch
+) -> None:
+  calls = []
+
+  def write(directory, filename, value):
+    calls.append((directory, filename, value))
+
+  monkeypatch.setattr(tracking, 'write_int_file', write)
+  assert not tracking.persist_wandb_logged_until(
+      tmp_path, 8, checkpoints_disabled=True
+  )
+  assert calls == []
+  assert tracking.persist_wandb_logged_until(
+      tmp_path, 8, checkpoints_disabled=False
+  )
+  assert calls == [(tmp_path, tracking.WANDB_LOGGED_UNTIL_FILENAME, 8)]
+
+
+def test_logged_watermark_io_failure_is_fatal_for_resumable_run(
+    tmp_path, monkeypatch
+) -> None:
+  def fail(*_args, **_kwargs):
+    raise OSError('gcsfuse write failed')
+
+  monkeypatch.setattr(tracking, 'write_int_file', fail)
+  with pytest.raises(OSError, match='gcsfuse write failed'):
+    tracking.persist_wandb_logged_until(
+        tmp_path, 8, checkpoints_disabled=False
+    )
+
+
+def _continuation_checkpoint(
+    tmp_path, *, step: int, updates_per_rollout: int, rollout_step: int
+):
+  manifest = tracking.build_run_manifest(
+      immutable={
+          'optimizer_updates_per_rollout': updates_per_rollout,
+      },
+      mutable={},
+  )
+  tracking.ensure_run_manifest(tmp_path, manifest)
+  step_path = tmp_path / str(step)
+  step_path.mkdir()
+  (step_path / '_CHECKPOINT_METADATA').write_text(json.dumps({
+      'custom_metadata': {
+          'qwen3vl_full_state_schema_version': 1,
+          'total_updates': step,
+          'optimizer_step': step,
+          'rollout_step': rollout_step,
+      },
+  }))
+
+
+def test_continuation_counters_derive_rollout_from_v2_manifest(tmp_path) -> None:
+  _continuation_checkpoint(
+      tmp_path, step=12, updates_per_rollout=3, rollout_step=4
+  )
+  assert wandb_continuation._checkpoint_counters(str(tmp_path), 12) == {
+      'qwen3vl_full_state_schema_version': 1,
+      'total_updates': 12,
+      'optimizer_step': 12,
+      'rollout_step': 4,
+  }
+
+
+def test_continuation_counters_reject_manifest_or_counter_drift(
+    tmp_path,
+) -> None:
+  _continuation_checkpoint(
+      tmp_path, step=10, updates_per_rollout=3, rollout_step=3
+  )
+  with pytest.raises(RuntimeError, match='expected'):
+    wandb_continuation._checkpoint_counters(str(tmp_path), 10)
+
+  manifest_path = tmp_path / tracking.RUN_MANIFEST_FILENAME
+  manifest = json.loads(manifest_path.read_text())
+  manifest['immutable']['optimizer_updates_per_rollout'] = True
+  manifest_path.write_text(json.dumps(manifest))
+  with pytest.raises(RuntimeError, match='optimizer_updates_per_rollout'):
+    wandb_continuation._checkpoint_counters(str(tmp_path), 10)
 
 
 def test_metadata_rejects_legacy_id_disagreement(tmp_path) -> None:

@@ -24,7 +24,10 @@ _SPEC.loader.exec_module(preflight)
 
 
 def test_preflight_pins_wandb_resume_semantics_and_imports_entrypoint() -> None:
-  assert preflight.REQUIRED_DISTRIBUTION_VERSIONS == {'wandb': '0.28.0'}
+  assert preflight.REQUIRED_DISTRIBUTION_VERSIONS == {
+      'math-verify': '0.9.0',
+      'wandb': '0.28.0',
+  }
   assert preflight.RUNTIME_SUBMODULES == {
       'vendor/tunix': ('tunix/',),
       'vendor/tpu-vero-eval': ('lmms_eval/',),

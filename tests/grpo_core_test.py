@@ -23,6 +23,28 @@ from tunix.rl import common as tunix_common
 from tunix.rl.grpo import grpo_learner
 
 
+def test_vero_lr_schedule_groups_both_updates_per_outer_rollout() -> None:
+  config = config_lib.TrainerConfig.from_env({
+      'QWEN3VL_LR': '1e-6',
+      'QWEN3VL_LR_WARMUP_STEPS': '40',
+      'QWEN3VL_LR_SCHEDULE_UPDATES_PER_STEP': '2',
+  })
+  schedule = training.create_learning_rate_schedule(config)
+  observed = np.asarray([
+      float(schedule(count)) for count in (0, 1, 2, 3, 4, 5, 76, 77, 78,
+                                           79, 80, 81)
+  ])
+  expected = np.asarray([
+      0.0, 0.0,
+      1e-6 / 40, 1e-6 / 40,
+      2e-6 / 40, 2e-6 / 40,
+      38e-6 / 40, 38e-6 / 40,
+      39e-6 / 40, 39e-6 / 40,
+      1e-6, 1e-6,
+  ])
+  np.testing.assert_allclose(observed, expected, rtol=2e-6, atol=0)
+
+
 def test_load_hf_dataset_uses_load_dataset_for_non_saved_path(
     monkeypatch,
 ) -> None:
@@ -152,6 +174,16 @@ def test_disabled_dapo_overlong_reward_is_exactly_zero() -> None:
   np.testing.assert_array_equal(rewards, np.zeros(2, dtype=np.float32))
 
 
+def test_dapo_overlong_reward_allows_vero_rollout_above_reward_max() -> None:
+  rewards = data_lib.dapo_overlong_rewards(
+      [14_336, 15_360, 16_384, 18_432],
+      buffer_length=2_048,
+      buffer_penalty=1.0,
+      max_response_length=16_384,
+  )
+  np.testing.assert_allclose(rewards, [0.0, -0.5, -1.0, -2.0])
+
+
 def test_compute_advantages_matches_tunix() -> None:
   rewards = np.array([0.0, 0.5, 1.0, 1.5, 3.0, 3.0, 5.0, 7.0])
   np.testing.assert_allclose(
@@ -160,6 +192,15 @@ def test_compute_advantages_matches_tunix() -> None:
       rtol=1e-12,
       atol=1e-12,
   )
+
+
+def test_compute_advantages_accepts_vero_epsilon() -> None:
+  rewards = np.asarray([0.0, 0.0, 0.0, 1e-5])
+  default = training.compute_advantages(rewards, 4)
+  vero = training.compute_advantages(rewards, 4, epsilon=1e-6)
+  assert np.max(np.abs(vero)) > np.max(np.abs(default))
+  with pytest.raises(ValueError, match='epsilon'):
+    training.compute_advantages(rewards, 4, epsilon=0)
 
 
 @pytest.mark.parametrize(
@@ -282,6 +323,50 @@ def test_single_iteration_stop_gradient_has_value_one_ratio_and_gradient() -> No
   np.testing.assert_allclose(loss, -advantages.mean(), rtol=1e-6, atol=1e-6)
   assert np.all(np.isfinite(np.asarray(gradient)))
   assert np.any(np.asarray(gradient) != 0)
+
+
+def test_vero_dual_clip_caps_negative_advantage_loss() -> None:
+  current = jnp.asarray([[np.log(20.0)]], dtype=jnp.float32)
+  old = jnp.zeros_like(current)
+  mask = jnp.ones_like(current)
+  advantages = jnp.asarray([-1.0], dtype=jnp.float32)
+  loss, aux = training.grpo_objective(
+      current,
+      mask,
+      advantages,
+      old_per_token_logps=old,
+      ref_per_token_logps=None,
+      config=training.CoreGRPOConfig(
+          num_generations=2,
+          beta=0,
+          epsilon=0.0003,
+          epsilon_high=0.0004,
+          clip_ratio_c=10.0,
+      ),
+  )
+  np.testing.assert_allclose(loss, 10.0, rtol=1e-6)
+  np.testing.assert_allclose(aux['pg_dual_clipfrac'], 1.0)
+
+
+def test_vero_log_ratio_clamp_is_finite_at_extreme_deltas() -> None:
+  current = jnp.asarray([[1e6], [-1e6]], dtype=jnp.float32)
+  old = jnp.zeros_like(current)
+  loss, aux = training.grpo_objective(
+      current,
+      jnp.ones_like(current),
+      jnp.asarray([1.0, -1.0]),
+      old_per_token_logps=old,
+      ref_per_token_logps=None,
+      config=training.CoreGRPOConfig(
+          num_generations=2,
+          beta=0,
+          epsilon=0.0003,
+          epsilon_high=0.0004,
+          clip_ratio_c=10.0,
+      ),
+  )
+  assert np.isfinite(np.asarray(loss))
+  assert np.isfinite(np.asarray(aux['ratio_mean']))
 
 
 def test_selected_token_logps_matches_log_softmax_value_and_gradient() -> None:

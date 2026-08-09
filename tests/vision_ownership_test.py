@@ -6,6 +6,7 @@ from flax import nnx
 
 from qwen3vl import model
 from qwen3vl import vision
+from qwen3vl.grpo import runtime
 
 
 def _config() -> vision.VisionModelConfig:
@@ -85,6 +86,61 @@ def test_forced_padding_preserves_real_row_token_counts() -> None:
   )
 
   np.testing.assert_array_equal(padded.row_token_counts, [4])
+
+
+def test_actor_vision_targets_bucket_host_divergent_images() -> None:
+  # Micro-batch 0 is small on host 0 and large on host 1; micro-batch 1 is
+  # the reverse. Every host must resolve the same non-FSDP width per call.
+  gathered = np.asarray([
+      [[256, 2, 256], [1024, 2, 1024]],
+      [[1024, 2, 1024], [256, 2, 256]],
+  ], dtype=np.int32)
+  targets = runtime.resolve_actor_vision_padding_targets(
+      gathered,
+      max_patches=65536,
+      max_windows=2,
+      max_hw=65536,
+  )
+  assert targets == ((1024, 2, 1024), (1024, 2, 1024))
+
+  owned_shapes = []
+  for patches in (256, 1024):
+    side = int(np.sqrt(patches))
+    grid = vision.compute_grid_data(
+        np.asarray([[1, side, side]], dtype=np.int32),
+        _config(),
+        row_image_counts=[1],
+    )
+    pixels = np.ones((patches, 12), dtype=np.float32)
+    pixels, grid = vision.pad_vision_inputs(
+        pixels,
+        grid,
+        target_patches=targets[0][0],
+        target_windows=targets[0][1],
+        target_hw=targets[0][2],
+    )
+    owned_pixels, owned_grid = vision.with_row_owner_axis(
+        pixels, grid, spatial_merge_size=2
+    )
+    owned_shapes.append((
+        owned_pixels.shape,
+        owned_grid.cu_seqlens.shape,
+        owned_grid.pos_embed_idx.shape,
+    ))
+    assert isinstance(pixels, np.ndarray)
+    assert isinstance(grid.cos, np.ndarray)
+  assert owned_shapes[0] == owned_shapes[1]
+
+
+def test_actor_vision_targets_fail_closed_above_hard_cap() -> None:
+  gathered = np.asarray([[[1024, 2, 1024]]], dtype=np.int32)
+  with np.testing.assert_raises_regex(ValueError, 'hard caps'):
+    runtime.resolve_actor_vision_padding_targets(
+        gathered,
+        max_patches=512,
+        max_windows=2,
+        max_hw=1024,
+    )
 
 
 def test_row_owner_axis_preserves_process_local_row_order() -> None:

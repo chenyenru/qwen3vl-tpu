@@ -182,6 +182,29 @@ def write_int_file(
   write_text_file(directory, filename, str(int(value)))
 
 
+def persist_wandb_logged_until(
+    directory: str | os.PathLike[str],
+    step: int,
+    *,
+    checkpoints_disabled: bool,
+) -> bool:
+  """Durably record W&B progress when a resumable checkpoint can exist.
+
+  A production run must not continue after logging metrics that are newer than
+  its durable watermark: a later checkpoint resume could otherwise replay
+  those optimizer updates into the same append-only W&B history. Diagnostic
+  runs with checkpointing disabled are deliberately non-resumable, so they do
+  not need or write this checkpoint-side watermark.
+
+  Returns:
+    Whether a watermark was written.
+  """
+  if checkpoints_disabled:
+    return False
+  write_int_file(directory, WANDB_LOGGED_UNTIL_FILENAME, step)
+  return True
+
+
 def _read_json_object(
     directory: str | os.PathLike[str] | None, filename: str
 ) -> dict[str, Any] | None:
@@ -577,11 +600,18 @@ def initialize_wandb(
           'model_size': config.model_size,
           'grpo_semantics': SEMANTICS_VERSION,
           'lr': config.learning_rate,
+          'weight_decay': config.weight_decay,
           'grad_clip': config.grad_clip,
           'lr_warmup_steps': config.lr_warmup_steps,
+          'lr_schedule_updates_per_step': (
+              config.lr_schedule_updates_per_step
+          ),
+          'lr_warmup_unit': 'scheduler-steps',
           'grad_accum_steps': 1,
           'clip_eps_low': config.clip_eps_low,
           'clip_eps_high': config.clip_eps_high,
+          'clip_ratio_c': config.clip_ratio_c,
+          'advantage_epsilon': config.advantage_epsilon,
           'kl_coeff': config.kl_coeff,
           'num_prompts': config.num_prompts,
           'num_generations': config.num_generations,
@@ -613,7 +643,9 @@ def initialize_wandb(
           'dapo_overlong_buffer_penalty': (
               config.dapo_overlong_buffer_penalty
           ),
-          'dapo_overlong_max_response_length': config.max_new_tokens,
+          'dapo_overlong_max_response_length': (
+              config.dapo_overlong_max_response_length
+          ),
           'max_new_tokens': config.max_new_tokens,
           'max_seq_len': config.max_seq_len,
           'train_seq_len_buckets': list(config.train_seq_len_buckets),

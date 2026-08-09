@@ -38,6 +38,20 @@ logger = logging.getLogger(__name__)
 
 _QWEN_STOP_TOKEN_IDS = (151643, 151645)
 _ROLLOUT_DUMP_SCHEMA_VERSION = 1
+ACTOR_VISION_PADDING_SEMANTICS = (
+    'per-rollout-global-max-power-of-two-buckets-v1'
+)
+ACTOR_VISION_PATCH_BUCKETS = (
+    256,
+    512,
+    1024,
+    2048,
+    4096,
+    8192,
+    16384,
+    32768,
+    65536,
+)
 
 
 def qwen_stop_token_ids(processor: Any) -> list[int]:
@@ -432,6 +446,126 @@ def make_process_global_vision_inputs(
   )
 
 
+def resolve_actor_vision_padding_targets(
+    gathered_shapes: Any,
+    *,
+    max_patches: int,
+    max_windows: int,
+    max_hw: int,
+    patch_buckets: tuple[int, ...] = ACTOR_VISION_PATCH_BUCKETS,
+) -> tuple[tuple[int, int, int], ...]:
+  """Resolve one bounded vision shape per micro-batch across all hosts.
+
+  ``gathered_shapes`` is ``[process, micro_batch, 3]`` and stores raw patch,
+  ``cu_seqlens``, and positional-HW widths. Patch/HW values are rounded up to
+  a small immutable bucket set so variable VERO images do not compile a new
+  actor graph for every exact resolution. Window widths are already tiny for
+  the one-image VERO rows and use the exact cross-host maximum.
+  """
+  shapes = np.asarray(gathered_shapes, dtype=np.int64)
+  if shapes.ndim != 3 or shapes.shape[-1] != 3 or shapes.shape[1] < 1:
+    raise ValueError(
+        'Gathered actor vision shapes must have shape [process, micro, 3]; '
+        f'got {shapes.shape}.'
+    )
+  if np.any(shapes < 1):
+    raise ValueError(
+        f'Actor vision shapes must be positive; got {shapes.tolist()}.'
+    )
+  if not patch_buckets or any(value < 1 for value in patch_buckets):
+    raise ValueError('Actor vision patch buckets must be positive.')
+  buckets = tuple(sorted(set(int(value) for value in patch_buckets)))
+  maxima = shapes.max(axis=0)
+  hard_caps = np.asarray(
+      [max_patches, max_windows, max_hw], dtype=np.int64
+  )
+  if np.any(maxima > hard_caps[None, :]):
+    raise ValueError(
+        'Actor vision input exceeds the configured hard caps: maxima='
+        f'{maxima.tolist()} caps={hard_caps.tolist()}.'
+    )
+
+  def _bucket(value: int, cap: int) -> int:
+    # Include a non-power-of-two hard cap so custom configurations remain
+    # usable without silently exceeding their declared bound.
+    for candidate in (*tuple(v for v in buckets if v <= cap), cap):
+      if candidate >= value:
+        return candidate
+    raise AssertionError(f'No actor vision bucket covers {value}/{cap}.')
+
+  return tuple(
+      (
+          _bucket(int(patches), max_patches),
+          int(windows),
+          _bucket(int(hw), max_hw),
+      )
+      for patches, windows, hw in maxima.tolist()
+  )
+
+
+def resolve_process_actor_vision_targets(
+    encoded_batches: list[Any],
+    *,
+    config: TrainerConfig,
+    phase: str,
+    max_patches: int,
+    max_windows: int,
+    max_hw: int,
+    spatial_merge_size: int,
+) -> tuple[tuple[int, int, int], ...]:
+  """Resolve synchronized, bucketed host shapes for VERO actor batches.
+
+  One shape all-gather covers every encoded micro-batch in the rollout. This
+  must run before any globally sharded actor call: non-FSDP dimensions passed
+  to ``jax.make_array_from_process_local_data`` must match on all processes.
+  """
+  if not encoded_batches:
+    raise ValueError('Actor vision alignment requires at least one batch.')
+  local_shapes = []
+  unit = int(spatial_merge_size) ** 2
+  for index, encoded in enumerate(encoded_batches):
+    if encoded.pixel_values is None or encoded.vision_grid is None:
+      raise ValueError(
+          f'VERO actor micro-batch {index} is missing vision inputs.'
+      )
+    pixels = np.asarray(encoded.pixel_values)
+    grid = encoded.vision_grid
+    counts = np.asarray(grid.row_token_counts, dtype=np.int64)
+    if pixels.ndim != 2 or counts.shape != (1,):
+      raise ValueError(
+          'VERO actor vision alignment requires one image-owning row per '
+          f'micro-batch; pixels={pixels.shape} owners={counts.shape}.'
+      )
+    if int(counts[0]) * unit != int(pixels.shape[0]):
+      raise ValueError(
+          'VERO actor row token count does not match its raw patches: '
+          f'{int(counts[0])}*{unit} != {pixels.shape[0]}.'
+      )
+    local_shapes.append((
+        int(pixels.shape[0]),
+        int(np.asarray(grid.cu_seqlens).shape[0]),
+        int(np.asarray(grid.pos_embed_idx).shape[1]),
+    ))
+  local_shapes_array = np.asarray(local_shapes, dtype=np.int32)
+  gathered_shapes = gather_host_int_array(
+      config, phase, local_shapes_array
+  )
+  expected_shape = (
+      jax.process_count(), len(encoded_batches), 3
+  )
+  if gathered_shapes.shape != expected_shape:
+    raise RuntimeError(
+        'Actor vision shape all-gather returned an unexpected shape: '
+        f'{gathered_shapes.shape}; expected {expected_shape}.'
+    )
+  return resolve_actor_vision_padding_targets(
+      gathered_shapes,
+      max_patches=max_patches,
+      max_windows=max_windows,
+      max_hw=max_hw,
+  )
+
+
 def make_local_rollout_mesh(use_fsdp: bool) -> jax.sharding.Mesh:
   """Create a fully addressable per-host rollout mesh."""
   devices = jax.local_devices() if use_fsdp else [jax.local_devices()[0]]
@@ -501,7 +635,21 @@ def load_model_stack(
     logger.info('[model] reference loaded proc=%d', jax.process_index())
     host_barrier(config, 'model_load_05_after_reference')
     show_hbm_usage()
-  return model, reference_model, load_processor(model_directory)
+  processor = load_processor(model_directory)
+  image_size = getattr(processor.image_processor, 'size', None)
+  if not isinstance(image_size, dict):
+    raise RuntimeError(
+        'Qwen image processor must expose a mutable size mapping.'
+    )
+  image_size['longest_edge'] = config.max_image_pixels
+  processor.image_processor.max_pixels = config.max_image_pixels
+  logger.info(
+      '[processor] image_size=%s max_image_pixels=%d dataset_task=%s',
+      image_size,
+      config.max_image_pixels,
+      config.dataset_task,
+  )
+  return model, reference_model, processor
 
 
 def build_rollout_engine(
@@ -607,7 +755,7 @@ def build_rollout_engine(
         # shapes instead of that unreachable worst case.
         rollout_vllm_kwargs={
             'mm_processor_kwargs': {
-                'max_pixels': config.max_image_size * config.max_image_size,
+                'max_pixels': config.max_image_pixels,
             },
         },
     )
@@ -695,11 +843,74 @@ def generate_in_chunks(
     rollout_config: base_rollout.RolloutConfig,
     num_splits: int,
     step: int,
+    host_config: TrainerConfig | None = None,
 ) -> base_rollout.RolloutOutput:
   """Generate local rollout chunks and restore original batch ordering."""
   if num_splits < 1 or len(prompt_texts) % num_splits:
     raise ValueError(
         f'Prompt batch {len(prompt_texts)} is not divisible by {num_splits}.'
+    )
+  chunk_size = len(prompt_texts) // num_splits
+  vision_targets = None
+  measure_vision_shape = getattr(rollout, 'measure_vision_shape', None)
+  set_vision_padding_target = getattr(
+      rollout, 'set_vision_padding_target', None
+  )
+  vision_hard_caps = getattr(rollout, 'vision_hard_caps', None)
+  if (
+      callable(measure_vision_shape)
+      and callable(set_vision_padding_target)
+      and vision_hard_caps is not None
+      and images
+  ):
+    # Measure only unique image-object groups. VERO repeats each prompt image
+    # G times, so this preprocesses 16 rather than 128 images per host. One
+    # all-gather then resolves every chunk's cross-host bucket up front.
+    shape_cache: dict[tuple[int, ...], tuple[int, int, int]] = {}
+    local_shapes = []
+    for index in range(num_splits):
+      lo, hi = index * chunk_size, (index + 1) * chunk_size
+      image_group = images[lo:hi]
+      cache_key = tuple(id(image) for image in image_group)
+      if cache_key not in shape_cache:
+        shape_cache[cache_key] = measure_vision_shape(image_group)
+      local_shapes.append(shape_cache[cache_key])
+    local_shapes_array = np.asarray(local_shapes, dtype=np.int32)
+    if jax.process_count() > 1 and host_config is None:
+      raise RuntimeError(
+          'Dynamic multi-host rollout vision bucketing requires host_config.'
+      )
+    gathered_shapes = (
+        local_shapes_array[None, ...]
+        if host_config is None
+        else gather_host_int_array(
+            host_config,
+            f'rollout_vision_shapes_{step}',
+            local_shapes_array,
+        )
+    )
+    expected_shape = (jax.process_count(), num_splits, 3)
+    if gathered_shapes.shape != expected_shape:
+      raise RuntimeError(
+          'Rollout vision shape all-gather returned an unexpected shape: '
+          f'{gathered_shapes.shape}; expected {expected_shape}.'
+      )
+    vision_targets = resolve_actor_vision_padding_targets(
+        gathered_shapes,
+        max_patches=vision_hard_caps[0],
+        max_windows=vision_hard_caps[1],
+        max_hw=vision_hard_caps[2],
+    )
+    target_counts = {
+        target: vision_targets.count(target)
+        for target in sorted(set(vision_targets))
+    }
+    logger.info(
+        '[step %d] rollout_vision_buckets counts=%s proc=%d/%d',
+        step,
+        target_counts,
+        jax.process_index(),
+        jax.process_count(),
     )
   if num_splits == 1:
     started = time.perf_counter()
@@ -718,6 +929,8 @@ def generate_in_chunks(
         chunk_index=0,
         num_splits=1,
     )
+    if vision_targets is not None:
+      set_vision_padding_target(vision_targets[0])
     output = rollout.generate(
         prompts=prompt_texts, rollout_config=rollout_config, images=images
     )
@@ -732,7 +945,6 @@ def generate_in_chunks(
     )
     return output
 
-  chunk_size = len(prompt_texts) // num_splits
   base_seed = rollout_config.seed
   texts: list[str] = []
   tokens: list[np.ndarray] = []
@@ -763,6 +975,8 @@ def generate_in_chunks(
         chunk_index=index,
         num_splits=num_splits,
     )
+    if vision_targets is not None:
+      set_vision_padding_target(vision_targets[index])
     output = rollout.generate(
         prompts=prompt_texts[lo:hi],
         rollout_config=rollout_config,
@@ -853,6 +1067,58 @@ def host_barrier(
       barrier_name, jax.process_index(), time.perf_counter() - started,
       runtime_identity(),
   )
+
+
+def gather_host_int_array(
+    config: TrainerConfig,
+    phase: str,
+    local_value: Any,
+    *,
+    timeout_ms: int | None = None,
+) -> np.ndarray:
+  """Gather a small integer array through coordination KV, never the TPU."""
+  local = np.asarray(local_value, dtype=np.int32)
+  if local.size < 1:
+    raise ValueError('Host integer gather requires a non-empty array.')
+  if jax.process_count() == 1:
+    return local[None, ...]
+  client = jax_distributed.global_state.client
+  if client is None:
+    raise RuntimeError(
+        f'Multi-host integer gather has no client during {phase!r}.'
+    )
+  if timeout_ms is None:
+    timeout_ms = int(os.environ.get(
+        'QWEN3VL_POST_ROLLOUT_BARRIER_TIMEOUT_MS', '1800000'
+    ))
+  prefix = f'{config.run_id}_{phase}'
+  payload = {
+      'shape': list(local.shape),
+      'values': local.reshape(-1).tolist(),
+  }
+  client.key_value_set(
+      f'{prefix}_{jax.process_index()}',
+      json.dumps(payload, separators=(',', ':')),
+  )
+  client.wait_at_barrier(f'{prefix}_ready', timeout_ms)
+  arrays = []
+  for process in range(jax.process_count()):
+    record = json.loads(client.blocking_key_value_get(
+        f'{prefix}_{process}', timeout_ms
+    ))
+    shape = tuple(int(value) for value in record['shape'])
+    if shape != local.shape:
+      raise RuntimeError(
+          f'Host integer gather shape mismatch during {phase!r}: process '
+          f'{process} has {shape}, local process has {local.shape}.'
+      )
+    values = np.asarray(record['values'], dtype=np.int32)
+    if values.size != local.size:
+      raise RuntimeError(
+          f'Host integer gather payload size mismatch during {phase!r}.'
+      )
+    arrays.append(values.reshape(shape))
+  return np.stack(arrays, axis=0)
 
 
 def coordinate_primary_initialization(

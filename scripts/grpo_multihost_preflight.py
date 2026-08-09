@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
 import importlib
 import importlib.metadata
@@ -32,6 +33,9 @@ REQUIRED_DISTRIBUTION_VERSIONS = {
     # Resume/rewind behavior and Run.step semantics are verified against this
     # SDK version. Drift here can silently fork or overlap training history.
     'wandb': '0.28.0',
+    # VERO numeric rewards import this package directly; scorer drift changes
+    # the optimization target even when every source file is identical.
+    'math-verify': '0.9.0',
 }
 RUNTIME_SUBMODULES = {
     # Vanilla training imports Tunix. The retained vLLM and tpu-inference
@@ -40,6 +44,26 @@ RUNTIME_SUBMODULES = {
     # ChartQAPro training imports the official prompt templates, answer
     # extraction, and relaxed scoring implementation from this pinned tree.
     'vendor/tpu-vero-eval': ('lmms_eval/',),
+}
+
+VERO_CHART_OCR_TRAIN_SHARDS = {
+    'CoSyn_400k_chart': 6,
+    'CoSyn_400k_diagram': 4,
+    'CoSyn_400k_table': 5,
+    'arxivqa_formatted': 21,
+    'chartqa_difficulty': 2,
+    'ecd_vqa': 2,
+    'evochart': 3,
+    'infographic_vqa': 28,
+    'reachqa': 11,
+}
+VERO_FREE_RESPONSE_TYPES = frozenset({'numeric', 'string_match'})
+VERO_CHART_OCR_TRAIN_ROWS = 100_000
+VERO_CHART_OCR_FREE_RESPONSE_ROWS = 87_670
+VERO_CHART_OCR_REWARD_TYPE_COUNTS = {
+    'multiple_choice': 12_330,
+    'numeric': 65_444,
+    'string_match': 22_226,
 }
 
 
@@ -193,8 +217,13 @@ def _source_identity(repo: Path) -> dict[str, Any]:
               '.gitmodules',
               'pyproject.toml',
               'scripts/grpo_launch.sh',
+              'scripts/prepare_vero_chartocr_free_v5p128_worker.sh',
               'scripts/run_rl_vanilla.sh',
+              'scripts/run_vero_chartocr_free_v5p128.sh',
               'scripts/grpo_multihost_preflight.py',
+              'scripts/audit_vero_chartocr_prompt_lengths.py',
+              'scripts/validate_vero_chartocr_checkpoint.py',
+              'scripts/setup_env.sh',
           )
       )
       and (repo / name).is_file()
@@ -221,7 +250,7 @@ def _import_identity(repo: Path) -> dict[str, Any]:
       'python_version': '.'.join(map(str, sys.version_info[:3])),
   }
   for name in (
-      'datasets', 'flax', 'jax', 'libtpu', 'numpy', 'optax',
+      'datasets', 'flax', 'jax', 'libtpu', 'math_verify', 'numpy', 'optax',
       'orbax.checkpoint', 'safetensors', 'tensorstore', 'transformers',
       'tunix', 'wandb', 'qwen3vl', 'qwen3vl.grpo.__main__',
       'lmms_eval.tasks.chartqa_pro.utils',
@@ -234,7 +263,7 @@ def _import_identity(repo: Path) -> dict[str, Any]:
   result['distributions'] = {
       name: importlib.metadata.version(name)
       for name in (
-          'datasets', 'flax', 'jax', 'jaxlib', 'libtpu', 'optax',
+          'datasets', 'flax', 'jax', 'jaxlib', 'libtpu', 'math-verify', 'optax',
           'orbax-checkpoint', 'safetensors', 'tensorstore', 'transformers',
           'wandb',
       )
@@ -324,6 +353,93 @@ def _dataset_identity(
   import datasets
 
   saved_path = Path(dataset_id)
+  vero_files = (
+      sorted(saved_path.glob(f'chart_ocr-*/{split}-*.parquet'))
+      if saved_path.is_dir()
+      else []
+  )
+  if vero_files:
+    if split != 'train':
+      raise RuntimeError(
+          'The production Vero Chart/OCR mixture supports only train.'
+      )
+    import pyarrow.parquet as pq
+
+    source_counts = Counter(
+        path.parent.name.removeprefix('chart_ocr-') for path in vero_files
+    )
+    if dict(source_counts) != VERO_CHART_OCR_TRAIN_SHARDS:
+      raise RuntimeError(
+          'Unexpected Vero Chart/OCR shard closure: '
+          f'expected={VERO_CHART_OCR_TRAIN_SHARDS} '
+          f'actual={dict(source_counts)}'
+      )
+    for source, expected_count in VERO_CHART_OCR_TRAIN_SHARDS.items():
+      expected_names = {
+          f'train-{index:05d}-of-{expected_count:05d}.parquet'
+          for index in range(expected_count)
+      }
+      actual_names = {
+          path.name
+          for path in vero_files
+          if path.parent.name == f'chart_ocr-{source}'
+      }
+      if actual_names != expected_names:
+        raise RuntimeError(
+            f'Unexpected Vero shard names for {source}: '
+            f'expected={sorted(expected_names)} actual={sorted(actual_names)}'
+        )
+    total_rows = 0
+    reward_types: Counter[str] = Counter()
+    abilities: Counter[str] = Counter()
+    schemas = set()
+    for path in vero_files:
+      parquet = pq.ParquetFile(path)
+      total_rows += parquet.metadata.num_rows
+      schemas.add(str(parquet.schema_arrow))
+      metadata = pq.read_table(
+          path, columns=['ability', 'extra_info.reward_type']
+      )
+      abilities.update(map(str, metadata.column('ability').to_pylist()))
+      reward_types.update(
+          map(str, metadata.column('reward_type').to_pylist())
+      )
+    if total_rows != VERO_CHART_OCR_TRAIN_ROWS:
+      raise RuntimeError(
+          f'Expected {VERO_CHART_OCR_TRAIN_ROWS} Vero rows, got {total_rows}.'
+      )
+    if abilities != {'chart_ocr': VERO_CHART_OCR_TRAIN_ROWS}:
+      raise RuntimeError(f'Unexpected Vero abilities: {dict(abilities)}')
+    if reward_types != Counter(VERO_CHART_OCR_REWARD_TYPE_COUNTS):
+      raise RuntimeError(
+          'Unexpected Vero reward-type counts: '
+          f'{dict(sorted(reward_types.items()))}'
+      )
+    if len(schemas) != 1:
+      raise RuntimeError(
+          f'Expected one Vero Parquet schema, observed {len(schemas)}.'
+      )
+    selected_rows = sum(
+        reward_types[reward_type]
+        for reward_type in VERO_FREE_RESPONSE_TYPES
+    )
+    if selected_rows != VERO_CHART_OCR_FREE_RESPONSE_ROWS:
+      raise RuntimeError(
+          'Unexpected Vero free-response selection size: '
+          f'{selected_rows}.'
+      )
+    return {
+        'id': dataset_id,
+        'split': split,
+        'dataset_fingerprint': 'vero-chart-ocr-free-response-v1',
+        'row_count': selected_rows,
+        'source_row_count': total_rows,
+        'selection': sorted(VERO_FREE_RESPONSE_TYPES),
+        'reward_type_counts': dict(sorted(reward_types.items())),
+        'source_shard_counts': dict(sorted(source_counts.items())),
+        'schema_count': len(schemas),
+        'artifacts': _file_set_identity(saved_path, vero_files),
+    }
   if saved_path.is_dir() and (
       (saved_path / 'dataset_dict.json').is_file()
       or (saved_path / 'state.json').is_file()

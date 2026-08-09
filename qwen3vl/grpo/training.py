@@ -26,6 +26,7 @@ class CoreGRPOConfig:
   beta: float = 0.04
   epsilon: float = 0.2
   epsilon_high: float | None = None
+  clip_ratio_c: float | None = None
   loss_agg_mode: str = 'sequence-mean-token-mean'
 
   def __post_init__(self) -> None:
@@ -37,6 +38,8 @@ class CoreGRPOConfig:
       raise ValueError('beta and epsilon must be non-negative.')
     if self.resolved_epsilon_high < 0:
       raise ValueError('epsilon_high must be non-negative.')
+    if self.clip_ratio_c is not None and self.clip_ratio_c <= 1:
+      raise ValueError('clip_ratio_c must exceed 1 when set.')
     if self.loss_agg_mode not in SUPPORTED_LOSS_AGG_MODES:
       raise ValueError(
           f'Unsupported loss aggregation mode: {self.loss_agg_mode!r}.'
@@ -48,7 +51,10 @@ class CoreGRPOConfig:
 
 
 def compute_advantages(
-    rewards: np.ndarray | Sequence[float], num_generations: int
+    rewards: np.ndarray | Sequence[float],
+    num_generations: int,
+    *,
+    epsilon: float = 1e-4,
 ) -> np.ndarray:
   """Compute Tunix group-relative advantages exactly."""
   if num_generations <= 1:
@@ -63,10 +69,12 @@ def compute_advantages(
         f'Reward count {rewards_array.size} is not divisible by '
         f'num_generations={num_generations}.'
     )
+  if epsilon <= 0:
+    raise ValueError('Advantage epsilon must be positive.')
   grouped = rewards_array.reshape(-1, num_generations)
   means = grouped.mean(axis=-1).repeat(num_generations)
   stds = grouped.std(axis=-1, ddof=1).repeat(num_generations)
-  return (rewards_array - means) / (stds + 1e-4)
+  return (rewards_array - means) / (stds + epsilon)
 
 
 def grpo_objective(
@@ -106,7 +114,9 @@ def grpo_objective(
       else old_per_token_logps.astype(jnp.float32)
   )
   advantages = advantages.astype(jnp.float32)
-  ratio = jnp.exp(current - old)
+  # Match veRL's numerically safe GRPO ratio. The clamp is behaviorally inert
+  # in the normal PPO trust region and prevents inf/NaN on extreme deltas.
+  ratio = jnp.exp(jnp.clip(current - old, min=-20.0, max=20.0))
   clipped_ratio = jnp.clip(
       ratio, 1.0 - config.epsilon, 1.0 + config.resolved_epsilon_high
   )
@@ -114,6 +124,19 @@ def grpo_objective(
   pg_losses_1 = -ratio * expanded_advantages
   pg_losses_2 = -clipped_ratio * expanded_advantages
   per_token_policy_loss = jnp.maximum(pg_losses_1, pg_losses_2)
+  dual_clip_applied = jnp.zeros_like(per_token_policy_loss, dtype=jnp.bool_)
+  if config.clip_ratio_c is not None:
+    dual_clip_limit = -config.clip_ratio_c * expanded_advantages
+    dual_clipped = jnp.minimum(dual_clip_limit, per_token_policy_loss)
+    dual_clip_applied = (
+        (expanded_advantages < 0)
+        & (dual_clipped < per_token_policy_loss)
+    )
+    per_token_policy_loss = jnp.where(
+        expanded_advantages < 0,
+        dual_clipped,
+        per_token_policy_loss,
+    )
   per_token_loss = per_token_policy_loss
   raw_token_count = mask.sum()
   token_count = jnp.clip(raw_token_count, min=1.0)
@@ -141,6 +164,7 @@ def grpo_objective(
       'policy_loss': policy_loss,
       'kl_penalty_loss': kl_penalty_loss,
       'pg_clipfrac': pg_clipfrac,
+      'pg_dual_clipfrac': (dual_clip_applied * mask).sum() / token_count,
       'ratio_mean': (ratio * mask).sum() / token_count,
       'ppo_kl': ((old - current) * mask).sum() / token_count,
       'logp_mean': (current * mask).sum() / token_count,
@@ -210,6 +234,7 @@ def grpo_loss_fn(
     ref_per_token_logps: jax.Array | None = None,
     clip_eps_low: float = 0.2,
     clip_eps_high: float = 0.2,
+    clip_ratio_c: float | None = None,
     kl_coeff: float = 0.0,
     loss_agg_mode: str = 'sequence-mean-token-mean',
     log_metrics: bool = False,
@@ -237,6 +262,7 @@ def grpo_loss_fn(
           beta=kl_coeff,
           epsilon=clip_eps_low,
           epsilon_high=clip_eps_high,
+          clip_ratio_c=clip_ratio_c,
           loss_agg_mode=loss_agg_mode,
       ),
   )
@@ -279,6 +305,7 @@ def _train_step_impl(
     ref_per_token_logps=None,
     clip_eps_low=0.2,
     clip_eps_high=0.2,
+    clip_ratio_c=None,
     kl_coeff=0.0,
     loss_agg_mode='sequence-mean-token-mean',
     log_metrics=False,
@@ -297,6 +324,7 @@ def _train_step_impl(
         ref_per_token_logps,
         clip_eps_low,
         clip_eps_high,
+        clip_ratio_c,
         kl_coeff,
         loss_agg_mode,
         log_metrics,
@@ -312,7 +340,8 @@ train_step = nnx.jit(
     _train_step_impl,
     donate_argnames=('optimizer',),
     static_argnames=(
-        'clip_eps_low', 'clip_eps_high', 'kl_coeff', 'loss_agg_mode',
+        'clip_eps_low', 'clip_eps_high', 'clip_ratio_c', 'kl_coeff',
+        'loss_agg_mode',
         'log_metrics',
     ),
 )
@@ -331,6 +360,7 @@ def _completion_grad_step_impl(
     ref_per_token_logps=None,
     clip_eps_low=0.2,
     clip_eps_high=0.2,
+    clip_ratio_c=None,
     kl_coeff=0.0,
     loss_agg_mode='sequence-mean-token-mean',
     log_metrics=False,
@@ -349,6 +379,7 @@ def _completion_grad_step_impl(
         ref_per_token_logps,
         clip_eps_low,
         clip_eps_high,
+        clip_ratio_c,
         kl_coeff,
         loss_agg_mode,
         log_metrics,
@@ -361,7 +392,8 @@ def _completion_grad_step_impl(
 completion_grad_step = nnx.jit(
     _completion_grad_step_impl,
     static_argnames=(
-        'clip_eps_low', 'clip_eps_high', 'kl_coeff', 'loss_agg_mode',
+        'clip_eps_low', 'clip_eps_high', 'clip_ratio_c', 'kl_coeff',
+        'loss_agg_mode',
         'log_metrics',
     ),
 )
@@ -480,14 +512,12 @@ def shard_optimizer_state(
   )
 
 
-def create_optimizer(
-    model: model_lib.Qwen3VL,
-    mesh: jax.sharding.Mesh,
+def create_learning_rate_schedule(
     config: TrainerConfig,
-) -> tuple[nnx.Optimizer, Callable[[Any], Any]]:
-  """Construct the single-update-per-logical-batch AdamW optimizer."""
+) -> Callable[[Any], Any]:
+  """Return the optimizer-count-indexed learning-rate schedule."""
   if config.lr_warmup_steps > 0:
-    schedule = optax.join_schedules(
+    outer_schedule = optax.join_schedules(
         schedules=[
             optax.linear_schedule(
                 init_value=0.0,
@@ -498,11 +528,26 @@ def create_optimizer(
         ],
         boundaries=[config.lr_warmup_steps],
     )
-    transform = optax.adamw(schedule)
-    lr_fn = schedule
-  else:
-    transform = optax.adamw(config.learning_rate)
-    lr_fn = lambda _count: config.learning_rate
+    # Some upstream recipes advance their scheduler once after a group of
+    # optimizer mutations (for example, Vero performs two mini-batch updates
+    # and then one scheduler step per outer rollout). Floor-dividing the
+    # restored optimizer counter reproduces that staircase exactly and keeps
+    # resume behavior deterministic.
+    schedule = lambda count: outer_schedule(
+        count // config.lr_schedule_updates_per_step
+    )
+    return schedule
+  return lambda _count: config.learning_rate
+
+
+def create_optimizer(
+    model: model_lib.Qwen3VL,
+    mesh: jax.sharding.Mesh,
+    config: TrainerConfig,
+) -> tuple[nnx.Optimizer, Callable[[Any], Any]]:
+  """Construct the single-update-per-logical-batch AdamW optimizer."""
+  lr_fn = create_learning_rate_schedule(config)
+  transform = optax.adamw(lr_fn, weight_decay=config.weight_decay)
   if config.grad_clip > 0:
     transform = optax.chain(
         optax.clip_by_global_norm(config.grad_clip), transform

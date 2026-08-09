@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 import dataclasses
 import os
+import re
 
 from qwen3vl.grpo import SEMANTICS_VERSION
 
@@ -160,6 +161,7 @@ class TrainerConfig:
   dataset_id: str
   dataset_split: str
   dataset_task: str
+  train_epochs: int
   chartqapro_partition: str
   chartqapro_train_fraction: float
   chartqapro_split_seed: int
@@ -173,16 +175,25 @@ class TrainerConfig:
   rollout_cache_size: int
   rollout_prompt_len: int
   max_image_size: int
+  max_image_pixels: int
+  vero_prompt_audit_sha256: str | None
+  vero_prompt_audit_max_tokens: int | None
+  vero_prompt_audit_selected_rows: int | None
   learning_rate: float
+  weight_decay: float
   grad_clip: float
   lr_warmup_steps: int
+  lr_schedule_updates_per_step: int
   clip_eps_low: float
   clip_eps_high: float
+  clip_ratio_c: float | None
+  advantage_epsilon: float
   kl_coeff: float
   loss_agg_mode: str
   reward_alpha: float
   dapo_overlong_buffer_length: int
   dapo_overlong_buffer_penalty: float
+  dapo_overlong_max_response_length: int
   train_micro_batch_size: int | None
   completion_micro_batch_size: int
   data_shuffle_seed: int | None
@@ -262,6 +273,12 @@ class TrainerConfig:
 
     clip_low = float(env.get('QWEN3VL_CLIP_EPS_LOW', '0.2'))
     clip_high = float(env.get('QWEN3VL_CLIP_EPS_HIGH', str(clip_low)))
+    clip_ratio_c_text = env.get('QWEN3VL_CLIP_RATIO_C', '')
+    clip_ratio_c = (
+        None
+        if clip_ratio_c_text in ('', 'none', 'None')
+        else float(clip_ratio_c_text)
+    )
     top_p_text = env.get('QWEN3VL_TOP_P', '0.95')
     top_p = None if top_p_text in ('', 'none', 'None') else float(top_p_text)
     top_k_text = env.get('QWEN3VL_TOP_K', '-1')
@@ -283,6 +300,7 @@ class TrainerConfig:
     rollout_prompt_len = int(
         env.get('QWEN3VL_ROLLOUT_PROMPT_LEN', '768')
     )
+    max_image_size = int(env.get('QWEN3VL_MAX_IMAGE_SIZE', '512'))
     config = cls(
         model_id=env.get(
             'QWEN3VL_MODEL_DIR', 'Qwen/Qwen3-VL-4B-Instruct'
@@ -292,6 +310,7 @@ class TrainerConfig:
         dataset_id=env.get('QWEN3VL_DATASET', 'HuggingFaceM4/ChartQA'),
         dataset_split=env.get('QWEN3VL_DATASET_SPLIT', 'train'),
         dataset_task=env.get('QWEN3VL_DATASET_TASK', 'chartqa').lower(),
+        train_epochs=int(env.get('QWEN3VL_TRAIN_EPOCHS', '1')),
         chartqapro_partition=env.get(
             'QWEN3VL_CHARTQAPRO_PARTITION', 'all'
         ).lower(),
@@ -318,12 +337,32 @@ class TrainerConfig:
             env.get('QWEN3VL_ROLLOUT_CACHE_SIZE', '1536')
         ),
         rollout_prompt_len=rollout_prompt_len,
-        max_image_size=int(env.get('QWEN3VL_MAX_IMAGE_SIZE', '512')),
+        max_image_size=max_image_size,
+        max_image_pixels=int(env.get(
+            'QWEN3VL_MAX_IMAGE_PIXELS', str(max_image_size**2)
+        )),
+        vero_prompt_audit_sha256=(
+            env.get('QWEN3VL_VERO_PROMPT_AUDIT_SHA256') or None
+        ),
+        vero_prompt_audit_max_tokens=_optional_int(
+            env, 'QWEN3VL_VERO_PROMPT_AUDIT_MAX_TOKENS'
+        ),
+        vero_prompt_audit_selected_rows=_optional_int(
+            env, 'QWEN3VL_VERO_PROMPT_AUDIT_SELECTED_ROWS'
+        ),
         learning_rate=float(env.get('QWEN3VL_LR', '1e-6')),
+        weight_decay=float(env.get('QWEN3VL_WEIGHT_DECAY', '1e-4')),
         grad_clip=float(env.get('QWEN3VL_GRAD_CLIP', '0')),
         lr_warmup_steps=int(env.get('QWEN3VL_LR_WARMUP_STEPS', '0')),
+        lr_schedule_updates_per_step=int(
+            env.get('QWEN3VL_LR_SCHEDULE_UPDATES_PER_STEP', '1')
+        ),
         clip_eps_low=clip_low,
         clip_eps_high=clip_high,
+        clip_ratio_c=clip_ratio_c,
+        advantage_epsilon=float(
+            env.get('QWEN3VL_ADVANTAGE_EPSILON', '1e-4')
+        ),
         kl_coeff=float(env.get('QWEN3VL_KL_COEFF', '0.04')),
         loss_agg_mode=loss_agg_mode,
         reward_alpha=float(env.get('QWEN3VL_REWARD_ALPHA', '0.2')),
@@ -333,6 +372,10 @@ class TrainerConfig:
         dapo_overlong_buffer_penalty=float(
             env.get('QWEN3VL_DAPO_OVERLONG_BUFFER_PENALTY', '1.0')
         ),
+        dapo_overlong_max_response_length=int(env.get(
+            'QWEN3VL_DAPO_OVERLONG_MAX_RESPONSE_LENGTH',
+            str(max_new_tokens),
+        )),
         train_micro_batch_size=_optional_int(
             env, 'QWEN3VL_TRAIN_MICRO_BATCH_SIZE'
         ),
@@ -402,11 +445,14 @@ class TrainerConfig:
           'QWEN3VL_ROLLOUT_ENGINE must be vanilla or vllm; received '
           f'{self.rollout_engine!r}.'
       )
-    if self.dataset_task not in ('chartqa', 'chartqapro'):
+    if self.dataset_task not in ('chartqa', 'chartqapro', 'vero_chart_ocr'):
       raise ValueError(
-          'QWEN3VL_DATASET_TASK must be chartqa or chartqapro; received '
+          'QWEN3VL_DATASET_TASK must be chartqa, chartqapro, or '
+          'vero_chart_ocr; received '
           f'{self.dataset_task!r}.'
       )
+    if self.train_epochs < 1:
+      raise ValueError('QWEN3VL_TRAIN_EPOCHS must be at least 1.')
     if self.chartqapro_partition not in ('all', 'train', 'heldout'):
       raise ValueError(
           'QWEN3VL_CHARTQAPRO_PARTITION must be all, train, or heldout; '
@@ -438,6 +484,7 @@ class TrainerConfig:
         self.rollout_cache_size,
         self.rollout_prompt_len,
         self.max_image_size,
+        self.max_image_pixels,
         self.completion_micro_batch_size,
         self.ckpt_every_n_steps,
         self.ckpt_max_to_keep,
@@ -516,18 +563,44 @@ class TrainerConfig:
         )
     if self.clip_eps_low < 0 or self.clip_eps_high < 0:
       raise ValueError('GRPO clip epsilon values must be non-negative.')
+    if self.clip_ratio_c is not None and self.clip_ratio_c <= 1:
+      raise ValueError('QWEN3VL_CLIP_RATIO_C must exceed 1 when set.')
+    if self.advantage_epsilon <= 0:
+      raise ValueError('QWEN3VL_ADVANTAGE_EPSILON must be positive.')
+    audit_values = (
+        self.vero_prompt_audit_sha256,
+        self.vero_prompt_audit_max_tokens,
+        self.vero_prompt_audit_selected_rows,
+    )
+    if any(value is not None for value in audit_values):
+      if not all(value is not None for value in audit_values):
+        raise ValueError(
+            'All QWEN3VL_VERO_PROMPT_AUDIT_* values must be set together.'
+        )
+      if not re.fullmatch(r'[0-9a-f]{64}', self.vero_prompt_audit_sha256):
+        raise ValueError(
+            'QWEN3VL_VERO_PROMPT_AUDIT_SHA256 must be 64 lowercase hex.'
+        )
+      if (
+          self.vero_prompt_audit_max_tokens < 1
+          or self.vero_prompt_audit_selected_rows < 1
+      ):
+        raise ValueError('VERO prompt-audit counts must be positive.')
     if self.kl_coeff < 0:
       raise ValueError('QWEN3VL_KL_COEFF must be non-negative.')
     if (
         self.learning_rate < 0
         or (self.learning_rate == 0 and not self.logprob_parity_enabled)
+        or self.weight_decay < 0
         or self.grad_clip < 0
         or self.lr_warmup_steps < 0
+        or self.lr_schedule_updates_per_step < 1
     ):
       raise ValueError(
           'Learning rate must be positive for training (zero is allowed only '
-          'for log-probability parity diagnostics); grad clip and warmup must '
-          'be non-negative.'
+          'for log-probability parity diagnostics); weight decay, grad clip, '
+          'and warmup must be non-negative; schedule updates per step must be '
+          'at least 1.'
       )
     if not 0 <= self.reward_alpha <= 1:
       raise ValueError('QWEN3VL_REWARD_ALPHA must be between 0 and 1.')
@@ -536,10 +609,22 @@ class TrainerConfig:
           'QWEN3VL_DAPO_OVERLONG_BUFFER_LENGTH must be non-negative; '
           'use 0 to disable the penalty.'
       )
-    if self.dapo_overlong_buffer_length > self.max_new_tokens:
+    if (
+        self.dapo_overlong_max_response_length < 1
+        or self.dapo_overlong_max_response_length > self.max_new_tokens
+    ):
+      raise ValueError(
+          'QWEN3VL_DAPO_OVERLONG_MAX_RESPONSE_LENGTH must be positive and '
+          'must not exceed QWEN3VL_MAX_NEW_TOKENS.'
+      )
+    if (
+        self.dapo_overlong_buffer_length
+        > self.dapo_overlong_max_response_length
+    ):
       raise ValueError(
           'QWEN3VL_DAPO_OVERLONG_BUFFER_LENGTH must not exceed '
-          f'QWEN3VL_MAX_NEW_TOKENS={self.max_new_tokens}.'
+          'QWEN3VL_DAPO_OVERLONG_MAX_RESPONSE_LENGTH='
+          f'{self.dapo_overlong_max_response_length}.'
       )
     if self.dapo_overlong_buffer_penalty < 0:
       raise ValueError(
