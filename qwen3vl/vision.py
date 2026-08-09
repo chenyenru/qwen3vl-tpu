@@ -38,7 +38,7 @@ def rotate_half(x: jax.Array) -> jax.Array:
 
 _VISION_SPLASH_BLOCK_SIZE = 128
 VISION_ATTENTION_SEMANTICS = (
-    'tpu-splash-batched-fsdp-legacy-mesh-shard-map-segmented-full-v6'
+    'tpu-splash-batched-fsdp-legacy-mesh-actor-mlp-remat-full-v7'
 )
 
 
@@ -982,11 +982,20 @@ class VisionMLP(nnx.Module):
         rngs=rngs,
     )
 
-  def __call__(self, x: jax.Array) -> jax.Array:
+  def block(self, x: jax.Array) -> jax.Array:
     x = self.linear1(x)
     x = jax.nn.gelu(x, approximate=True)
     x = self.linear2(x)
     return x
+
+  def __call__(self, x: jax.Array, *, remat: bool = False) -> jax.Array:
+    # A max-area 65,536-patch actor row otherwise retains the 4,304-wide MLP
+    # intermediate for every one of the 27 vision blocks. Rematerializing this
+    # pure projection sub-block avoids the actor gradient's HBM reservation
+    # failure without nesting the vision Splash shard-map inside remat.
+    if remat:
+      return nnx.remat(self.block.__func__)(self, x)
+    return self.block(x)
 
 
 class VisionBlock(nnx.Module):
@@ -1046,7 +1055,9 @@ class VisionBlock(nnx.Module):
         cu_seqlens,
         data_axis=data_axis,
     )
-    x = x + self.mlp(self.norm2(x))
+    x = x + self.mlp(
+        self.norm2(x), remat=data_axis is not None
+    )
     return x
 
 

@@ -30,6 +30,46 @@ def _config() -> vision.VisionModelConfig:
   )
 
 
+def test_vision_actor_mlp_remat_preserves_output_and_parameter_gradients() -> None:
+  plain = vision.VisionMLP(
+      8,
+      16,
+      dtype=jnp.float32,
+      param_dtype=jnp.float32,
+      rngs=nnx.Rngs(29),
+  )
+  rematerialized = vision.VisionMLP(
+      8,
+      16,
+      dtype=jnp.float32,
+      param_dtype=jnp.float32,
+      rngs=nnx.Rngs(29),
+  )
+  hidden = jnp.arange(48, dtype=jnp.float32).reshape(2, 3, 8) / 31
+
+  def loss_fn(module, *, remat):
+    output = module(hidden, remat=remat)
+    return jnp.sum(jnp.square(output)), output
+
+  (plain_loss, plain_output), plain_grads = nnx.value_and_grad(
+      lambda module: loss_fn(module, remat=False), has_aux=True
+  )(plain)
+  (remat_loss, remat_output), remat_grads = nnx.value_and_grad(
+      lambda module: loss_fn(module, remat=True), has_aux=True
+  )(rematerialized)
+
+  np.testing.assert_allclose(remat_output, plain_output, rtol=1e-6, atol=1e-6)
+  np.testing.assert_allclose(remat_loss, plain_loss, rtol=1e-6, atol=1e-6)
+  plain_grad_leaves = jax.tree.leaves(plain_grads)
+  remat_grad_leaves = jax.tree.leaves(remat_grads)
+  assert len(remat_grad_leaves) == len(plain_grad_leaves)
+  assert any(np.any(np.asarray(grad) != 0) for grad in plain_grad_leaves)
+  for remat_grad, plain_grad in zip(remat_grad_leaves, plain_grad_leaves):
+    np.testing.assert_allclose(
+        remat_grad, plain_grad, rtol=1e-6, atol=1e-6
+    )
+
+
 def test_vision_embeddings_preserve_distinct_row_ownership() -> None:
   tokens = jnp.arange(12, dtype=jnp.float32).reshape(6, 2)
   deepstack = tokens + 100
