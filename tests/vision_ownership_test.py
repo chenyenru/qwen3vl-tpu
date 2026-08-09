@@ -1,5 +1,6 @@
 """Tests for explicit text-row ownership of flattened vision features."""
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import nnx
@@ -86,6 +87,69 @@ def test_forced_padding_preserves_real_row_token_counts() -> None:
   )
 
   np.testing.assert_array_equal(padded.row_token_counts, [4])
+
+
+def test_splash_vision_attention_matches_segmented_dense_reference() -> None:
+  # Exercise the helper's internal 128-patch alignment as well as segmentation.
+  length = 103
+  heads = 2
+  head_dim = 8
+  q = jax.random.normal(
+      jax.random.key(1), (heads, length, head_dim), dtype=jnp.bfloat16
+  )
+  k = jax.random.normal(
+      jax.random.key(2), (heads, length, head_dim), dtype=jnp.bfloat16
+  )
+  v = jax.random.normal(
+      jax.random.key(3), (heads, length, head_dim), dtype=jnp.bfloat16
+  )
+  cu_seqlens = jnp.asarray([0, 73, length], dtype=jnp.int32)
+  scale = head_dim**-0.5
+
+  actual = vision._splash_vision_attention(  # pylint: disable=protected-access
+      q, k, v, cu_seqlens, scale=scale, interpret=True
+  )
+  segment_ids = vision._segment_ids_from_cu_seqlens(  # pylint: disable=protected-access
+      cu_seqlens, length
+  )
+  scores = jnp.einsum('hqd,hkd->hqk', q, k) * scale
+  mask = segment_ids[:, None] == segment_ids[None, :]
+  weights = jax.nn.softmax(
+      jnp.where(mask, scores, jnp.finfo(jnp.bfloat16).min).astype(
+          jnp.float32
+      ),
+      axis=-1,
+  ).astype(jnp.bfloat16)
+  expected = jnp.einsum('hqk,hkd->hqd', weights, v)
+
+  np.testing.assert_allclose(
+      np.asarray(actual, dtype=np.float32),
+      np.asarray(expected, dtype=np.float32),
+      rtol=0.03,
+      atol=0.01,
+  )
+
+
+def test_splash_vision_attention_has_finite_backward() -> None:
+  length = 103
+  q = jnp.ones((1, length, 8), dtype=jnp.bfloat16)
+  k = jnp.ones((1, length, 8), dtype=jnp.bfloat16)
+  v = jnp.ones((1, length, 8), dtype=jnp.bfloat16)
+  cu_seqlens = jnp.asarray([0, 67, length], dtype=jnp.int32)
+
+  def loss(query: jax.Array) -> jax.Array:
+    return vision._splash_vision_attention(  # pylint: disable=protected-access
+        query,
+        k,
+        v,
+        cu_seqlens,
+        scale=8**-0.5,
+        interpret=True,
+    ).astype(jnp.float32).sum()
+
+  gradient = jax.grad(loss)(q)
+  assert gradient.shape == q.shape
+  assert bool(jnp.all(jnp.isfinite(gradient)))
 
 
 def test_actor_vision_targets_bucket_host_divergent_images() -> None:

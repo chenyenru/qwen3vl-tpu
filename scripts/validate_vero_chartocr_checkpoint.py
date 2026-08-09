@@ -183,6 +183,7 @@ def _validate_manifest(
           'forced_vision_length': 65_536,
           'forced_vision_windows': 2,
           'forced_vision_hw': 65_536,
+          'vision_attention_semantics': 'tpu-splash-segmented-full-v1',
           'actor_vision_padding_semantics': (
               'per-rollout-global-max-power-of-two-buckets-v1'
           ),

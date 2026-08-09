@@ -37,6 +37,7 @@ from jax.experimental import multihost_utils
 import numpy as np
 from PIL import Image
 from qwen3vl import model as model_lib
+from qwen3vl import vision as vision_lib
 from qwen3vl.grpo import config as config_lib
 from qwen3vl.grpo import data as data_lib
 from qwen3vl.grpo import logprob_parity
@@ -690,6 +691,9 @@ def main():
           'forced_vision_length': CONFIG.forced_vision_length,
           'forced_vision_windows': CONFIG.forced_vision_windows,
           'forced_vision_hw': CONFIG.forced_vision_hw,
+          'vision_attention_semantics': (
+              vision_lib.VISION_ATTENTION_SEMANTICS
+          ),
           'actor_vision_padding_semantics': (
               runtime_lib.ACTOR_VISION_PADDING_SEMANTICS
           ),

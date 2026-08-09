@@ -18,11 +18,13 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import dataclasses
+import functools
 from typing import Any, Optional
 
 from flax import nnx
 from flax import struct
 import jax
+from jax.experimental.pallas.ops.tpu import splash_attention
 from jax import numpy as jnp
 import numpy as np
 
@@ -31,6 +33,81 @@ def rotate_half(x: jax.Array) -> jax.Array:
   """Rotate half the hidden dims of the input"""
   x1, x2 = jnp.split(x, 2, axis=-1)
   return jnp.concatenate((-x2, x1), axis=-1)
+
+
+_VISION_SPLASH_BLOCK_SIZE = 128
+VISION_ATTENTION_SEMANTICS = 'tpu-splash-segmented-full-v1'
+
+
+@functools.lru_cache(maxsize=32)
+def _vision_splash_kernel(
+    num_heads: int, sequence_length: int, *, interpret: bool = False
+) -> Any:
+  """Build one reusable full-attention Splash kernel for a static shape."""
+  full = splash_attention.FullMask((sequence_length, sequence_length))
+  mask = splash_attention.MultiHeadMask(
+      tuple(full for _ in range(num_heads))
+  )
+  return splash_attention.make_splash_mha(
+      mask,
+      block_sizes=splash_attention.BlockSizes.get_default(),
+      head_shards=1,
+      q_seq_shards=1,
+      interpret=interpret,
+  )
+
+
+def _segment_ids_from_cu_seqlens(
+    cu_seqlens: jax.Array, sequence_length: int
+) -> jax.Array:
+  """Expand cumulative frame boundaries into per-patch segment IDs."""
+  positions = jnp.arange(sequence_length, dtype=jnp.int32)
+  boundaries = jnp.asarray(cu_seqlens, dtype=jnp.int32)[1:]
+  return jnp.sum(
+      positions[:, None] >= boundaries[None, :], axis=-1
+  ).astype(jnp.int32)
+
+
+def _splash_vision_attention(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    cu_seqlens: jax.Array,
+    *,
+    scale: float,
+    interpret: bool = False,
+) -> jax.Array:
+  """Run memory-bounded full attention with dynamic frame segmentation.
+
+  Splash requires block-aligned sequence lengths. Any internal alignment
+  patches receive a fresh segment ID, just like the explicit structural
+  padding produced by :func:`pad_vision_inputs`, and are removed afterward.
+  """
+  sequence_length = int(q.shape[1])
+  padded_length = (
+      (sequence_length + _VISION_SPLASH_BLOCK_SIZE - 1)
+      // _VISION_SPLASH_BLOCK_SIZE
+      * _VISION_SPLASH_BLOCK_SIZE
+  )
+  padding = padded_length - sequence_length
+  if padding:
+    pad_width = ((0, 0), (0, padding), (0, 0))
+    q = jnp.pad(q, pad_width)
+    k = jnp.pad(k, pad_width)
+    v = jnp.pad(v, pad_width)
+
+  segment_ids = _segment_ids_from_cu_seqlens(
+      cu_seqlens, padded_length
+  )
+  segments = splash_attention.SegmentIds(
+      q=segment_ids, kv=segment_ids
+  )
+  kernel = _vision_splash_kernel(
+      int(q.shape[0]), padded_length, interpret=interpret
+  )
+  q = q * jnp.asarray(scale, dtype=q.dtype)
+  out = kernel(q, k, v, segments)
+  return out[:, :sequence_length, :]
 
 
 @struct.dataclass
@@ -666,21 +743,33 @@ class VisionAttention(nnx.Module):
     k = jnp.transpose(k, (1, 0, 2))
     v = jnp.transpose(v, (1, 0, 2))
 
-    # QK in bfloat16, matching PyTorch eager: torch.matmul(query, key.T) in query dtype.
-    scores = (
-        jnp.einsum("hqd,hkd->hqk", q, k) * self.scale
-    )  # (num_heads, L, L) bfloat16
+    if jax.default_backend() == 'tpu':
+      # Qwen's production vision path uses Flash Attention. The previous eager
+      # formulation materialized [heads, patches, patches], which exceeds the
+      # TPU compiler's int32 allocation bound at the supported 65,536-patch
+      # image cap. Splash tiles the identical full bidirectional attention and
+      # accepts dynamic segment IDs, so real frames and structural padding
+      # remain isolated without an O(patches**2) HBM value.
+      out = _splash_vision_attention(
+          q, k, v, cu_seqlens, scale=self.scale
+      )
+    else:
+      # QK in bfloat16, matching PyTorch eager: torch.matmul(query, key.T) in
+      # query dtype. Keep this compact reference path on CPU/GPU for parity
+      # diagnostics and small unit tests.
+      scores = (
+          jnp.einsum("hqd,hkd->hqk", q, k) * self.scale
+      )  # (num_heads, L, L) bfloat16
 
-    # Create and apply attention mask
-    attn_mask = self._create_attention_mask(cu_seqlens, seq_len)
-    scores = scores + attn_mask.squeeze(0)  # Broadcast to [num_heads, L, L]
+      # Create and apply attention mask.
+      attn_mask = self._create_attention_mask(cu_seqlens, seq_len)
+      scores = scores + attn_mask.squeeze(0)
 
-    # Softmax in float32, cast to bfloat16, then bfloat16 AV.
-    # Matches PyTorch eager: F.softmax(..., dtype=float32).to(query.dtype) then matmul.
-    weights = jax.nn.softmax(scores.astype(jnp.float32), axis=-1).astype(
-        self.dtype
-    )
-    out = jnp.einsum("hqk,hkd->hqd", weights, v)  # (num_heads, L, head_dim)
+      # Softmax in float32, cast to bfloat16, then bfloat16 AV.
+      weights = jax.nn.softmax(scores.astype(jnp.float32), axis=-1).astype(
+          self.dtype
+      )
+      out = jnp.einsum("hqk,hkd->hqd", weights, v)
 
     # Transpose back to [L, num_heads, head_dim] and reshape
     out = jnp.transpose(out, (1, 0, 2)).reshape(seq_len, self.hidden_size)
