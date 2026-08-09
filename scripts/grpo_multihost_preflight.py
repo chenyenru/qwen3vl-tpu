@@ -244,17 +244,24 @@ def _source_identity(repo: Path) -> dict[str, Any]:
   }
 
 
-def _import_identity(repo: Path) -> dict[str, Any]:
+def _import_identity(repo: Path, dataset_task: str) -> dict[str, Any]:
   result = {
       'python_executable': os.path.realpath(sys.executable),
       'python_version': '.'.join(map(str, sys.version_info[:3])),
   }
-  for name in (
+  task_modules = {
+      'chartqa': ('qwen3vl.reward_fn.chartqa',),
+      'chartqapro': ('lmms_eval.tasks.chartqa_pro.utils',),
+      'vero_chart_ocr': ('qwen3vl.reward_fn.vero',),
+  }
+  if dataset_task not in task_modules:
+    raise RuntimeError(f'Unsupported dataset task {dataset_task!r}.')
+  module_names = (
       'datasets', 'flax', 'jax', 'libtpu', 'math_verify', 'numpy', 'optax',
       'orbax.checkpoint', 'safetensors', 'tensorstore', 'transformers',
       'tunix', 'wandb', 'qwen3vl', 'qwen3vl.grpo.__main__',
-      'lmms_eval.tasks.chartqa_pro.utils',
-  ):
+  ) + task_modules[dataset_task]
+  for name in module_names:
     module = importlib.import_module(name)
     result[name] = {
         'path': os.path.realpath(module.__file__ or ''),
@@ -284,10 +291,13 @@ def _import_identity(repo: Path) -> dict[str, Any]:
       'qwen3vl': (repo / 'qwen3vl').resolve(),
       'qwen3vl.grpo.__main__': (repo / 'qwen3vl').resolve(),
       'tunix': (repo / 'vendor' / 'tunix' / 'tunix').resolve(),
-      'lmms_eval.tasks.chartqa_pro.utils': (
-          repo / 'vendor' / 'tpu-vero-eval' / 'lmms_eval'
-      ).resolve(),
   }
+  if dataset_task == 'chartqapro':
+    expected_roots['lmms_eval.tasks.chartqa_pro.utils'] = (
+        repo / 'vendor' / 'tpu-vero-eval' / 'lmms_eval'
+    ).resolve()
+  else:
+    expected_roots[task_modules[dataset_task][0]] = (repo / 'qwen3vl').resolve()
   for name, expected_root in expected_roots.items():
     imported = Path(result[name]['path'])
     if not imported.is_relative_to(expected_root):
@@ -1005,7 +1015,7 @@ def build_report(args: argparse.Namespace) -> dict[str, Any]:
   }
   comparable: dict[str, Any] = {
       'source': _source_identity(repo),
-      'imports': _import_identity(repo),
+      'imports': _import_identity(repo, args.dataset_task),
       'model': _model_identity(args.model_dir.resolve()),
       'checkpoint': _checkpoint_identity(
           args.checkpoint_dir.resolve() if args.checkpoint_dir else None,
@@ -1166,6 +1176,9 @@ def parser() -> argparse.ArgumentParser:
   result.add_argument('--bucket-location')
   result.add_argument('--dataset-id')
   result.add_argument('--dataset-split')
+  result.add_argument(
+      '--dataset-task', choices=('chartqa', 'chartqapro', 'vero_chart_ocr')
+  )
   result.add_argument('--dataset-cache', type=Path)
   result.add_argument('--process-count', type=int)
   result.add_argument('--chips-per-host', type=int)
@@ -1195,7 +1208,8 @@ def main() -> None:
   required = (
       'repo', 'model_dir', 'bucket_mount', 'gcs_bucket', 'zone',
       'bucket_location', 'checkpoint_destination',
-      'dataset_id', 'dataset_split', 'dataset_cache', 'process_count',
+      'dataset_id', 'dataset_split', 'dataset_task', 'dataset_cache',
+      'process_count',
       'chips_per_host', 'mesh_shape',
   )
   missing = [name for name in required if getattr(args, name) is None]

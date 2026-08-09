@@ -36,6 +36,8 @@ def test_preflight_pins_wandb_resume_semantics_and_imports_entrypoint() -> None:
   assert "'wandb'," in source
   assert "'qwen3vl.grpo.__main__'," in source
   assert "'lmms_eval.tasks.chartqa_pro.utils'," in source
+  assert "'vero_chart_ocr': ('qwen3vl.reward_fn.vero',)" in source
+  assert "_import_identity(repo, args.dataset_task)" in source
   assert "'--ignore-submodules=all'" in source
 
 

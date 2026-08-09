@@ -203,6 +203,7 @@ PREFLIGHT_CMD="set -euo pipefail; cd '${REPO_DIR}'; \
   --checkpoint-destination '${QWEN3VL_CKPT_DIR}' \
   --dataset-id '${QWEN3VL_DATASET}' \
   --dataset-split '${QWEN3VL_DATASET_SPLIT}' \
+  --dataset-task '${QWEN3VL_DATASET_TASK}' \
   --dataset-cache '${HF_DATASETS_CACHE}' \
   --process-count '${NUM_WORKERS}' --chips-per-host '${CHIPS_PER_HOST}' \
   --mesh-shape '${QWEN3VL_MESH_SHAPE}' ${PREFLIGHT_RESUME_ARGS} \
