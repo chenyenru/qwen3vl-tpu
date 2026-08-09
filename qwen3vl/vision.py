@@ -38,7 +38,7 @@ def rotate_half(x: jax.Array) -> jax.Array:
 
 _VISION_SPLASH_BLOCK_SIZE = 128
 VISION_ATTENTION_SEMANTICS = (
-    'tpu-splash-batched-fsdp-legacy-mesh-actor-mlp-remat-full-v7'
+    'tpu-splash-batched-fsdp-legacy-mesh-actor-mlp-merger-remat-full-v8'
 )
 
 
@@ -1104,7 +1104,7 @@ class VisionPatchMerger(nnx.Module):
         rngs=rngs,
     )
 
-  def __call__(self, x: jax.Array) -> jax.Array:
+  def block(self, x: jax.Array) -> jax.Array:
     if self.use_postshuffle_norm:
       x = x.reshape(
           *x.shape[:-2], -1, self.unit * self.context_dim
@@ -1117,6 +1117,17 @@ class VisionPatchMerger(nnx.Module):
       )
     x = jax.nn.gelu(self.linear_fc1(x), approximate=False)
     return self.linear_fc2(x)
+
+  def __call__(self, x: jax.Array, *, remat: bool = False) -> jax.Array:
+    # At the maximum image area, each merger's first projection produces a
+    # large [owner, merged_patches, unit * context_dim] activation. Actor
+    # backward needs only the merger outputs, so recompute this pure
+    # projection block instead of retaining its intermediate. This remains
+    # outside every vision Splash call and therefore does not introduce the
+    # JAX 0.9.2 shard_map/remat composition failure.
+    if remat:
+      return nnx.remat(self.block.__func__)(self, x)
+    return self.block(x)
 
 
 class VisionModel(nnx.Module):
@@ -1240,8 +1251,10 @@ class VisionModel(nnx.Module):
           data_axis=data_axis,
       )
       if i in self.deepstack_visual_indexes:
-        feat = self.deepstack_mergers[len(deepstack_feats)](x)
+        feat = self.deepstack_mergers[len(deepstack_feats)](
+            x, remat=data_axis is not None
+        )
         deepstack_feats.append(feat)
 
-    x = self.merger(x)
+    x = self.merger(x, remat=data_axis is not None)
     return x, tuple(deepstack_feats)

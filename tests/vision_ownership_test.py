@@ -70,6 +70,48 @@ def test_vision_actor_mlp_remat_preserves_output_and_parameter_gradients() -> No
     )
 
 
+@pytest.mark.parametrize('use_postshuffle_norm', [False, True])
+def test_vision_actor_merger_remat_preserves_output_and_parameter_gradients(
+    use_postshuffle_norm: bool,
+) -> None:
+  def make_merger():
+    return vision.VisionPatchMerger(
+        context_dim=4,
+        out_dim=3,
+        spatial_merge_size=2,
+        use_postshuffle_norm=use_postshuffle_norm,
+        dtype=jnp.float32,
+        param_dtype=jnp.float32,
+        rngs=nnx.Rngs(37),
+    )
+
+  plain = make_merger()
+  rematerialized = make_merger()
+  hidden = jnp.arange(64, dtype=jnp.float32).reshape(1, 16, 4) / 43
+
+  def loss_fn(module, *, remat):
+    output = module(hidden, remat=remat)
+    return jnp.sum(jnp.square(output)), output
+
+  (plain_loss, plain_output), plain_grads = nnx.value_and_grad(
+      lambda module: loss_fn(module, remat=False), has_aux=True
+  )(plain)
+  (remat_loss, remat_output), remat_grads = nnx.value_and_grad(
+      lambda module: loss_fn(module, remat=True), has_aux=True
+  )(rematerialized)
+
+  np.testing.assert_allclose(remat_output, plain_output, rtol=1e-6, atol=1e-6)
+  np.testing.assert_allclose(remat_loss, plain_loss, rtol=1e-6, atol=1e-6)
+  plain_grad_leaves = jax.tree.leaves(plain_grads)
+  remat_grad_leaves = jax.tree.leaves(remat_grads)
+  assert len(remat_grad_leaves) == len(plain_grad_leaves)
+  assert any(np.any(np.asarray(grad) != 0) for grad in plain_grad_leaves)
+  for remat_grad, plain_grad in zip(remat_grad_leaves, plain_grad_leaves):
+    np.testing.assert_allclose(
+        remat_grad, plain_grad, rtol=1e-6, atol=1e-6
+    )
+
+
 def test_vision_embeddings_preserve_distinct_row_ownership() -> None:
   tokens = jnp.arange(12, dtype=jnp.float32).reshape(6, 2)
   deepstack = tokens + 100
