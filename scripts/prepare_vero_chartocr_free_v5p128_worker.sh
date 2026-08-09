@@ -60,7 +60,11 @@ dataset_valid() {
     count="$(find "$dataset_destination/$name" -maxdepth 1 -type f -name 'train-*.parquet' | wc -l)"
     [ "$count" -eq "${dataset_shards[$index]}" ] || return 1
   done
-  [ "$(find "$dataset_destination" -type f ! -name 'train-*.parquet' | wc -l)" -eq 0 ]
+  # The published dataset also contains six validation Parquet shards. The
+  # trainer deliberately discovers only train-*.parquet, so permit those
+  # ignored val shards while still rejecting unrelated files.
+  [ "$(find "$dataset_destination" -type f \
+      ! -name 'train-*.parquet' ! -name 'val-*.parquet' | wc -l)" -eq 0 ]
 }
 
 free_bytes() {
