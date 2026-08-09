@@ -92,6 +92,48 @@ def test_mlp_block_remat_preserves_output_and_parameter_gradients() -> None:
     )
 
 
+def test_decoder_norm_mlp_remat_preserves_output_and_parameter_gradients() -> None:
+  plain_config = dataclasses.replace(_tiny_config(), param_dtype=jnp.float32)
+  remat_config = dataclasses.replace(
+      plain_config, remat_config=model.RematConfig.BLOCK
+  )
+  plain = model.DecoderLayer(plain_config, rngs=nnx.Rngs(17))
+  rematerialized = model.DecoderLayer(remat_config, rngs=nnx.Rngs(17))
+  gate_weight = jnp.arange(24, dtype=jnp.float32).reshape(4, 6) / 17
+  up_weight = (jnp.arange(24, dtype=jnp.float32).reshape(4, 6) + 1) / 23
+  down_weight = (jnp.arange(24, dtype=jnp.float32).reshape(6, 4) - 7) / 29
+  for layer in (plain, rematerialized):
+    layer.mlp.gate_proj.kernel[...] = gate_weight
+    layer.mlp.up_proj.kernel[...] = up_weight
+    layer.mlp.down_proj.kernel[...] = down_weight
+  hidden = jnp.arange(24, dtype=jnp.float32).reshape(2, 3, 4) / 19
+
+  def loss_fn(layer, *, remat):
+    if remat:
+      output = nnx.remat(layer.norm_mlp_block.__func__)(layer, hidden)
+    else:
+      output = layer.norm_mlp_block(hidden)
+    return jnp.sum(jnp.square(output)), output
+
+  (plain_loss, plain_output), plain_grads = nnx.value_and_grad(
+      lambda layer: loss_fn(layer, remat=False), has_aux=True
+  )(plain)
+  (remat_loss, remat_output), remat_grads = nnx.value_and_grad(
+      lambda layer: loss_fn(layer, remat=True), has_aux=True
+  )(rematerialized)
+
+  np.testing.assert_allclose(remat_output, plain_output, rtol=1e-6, atol=1e-6)
+  np.testing.assert_allclose(remat_loss, plain_loss, rtol=1e-6, atol=1e-6)
+  plain_grad_leaves = jax.tree.leaves(plain_grads)
+  remat_grad_leaves = jax.tree.leaves(remat_grads)
+  assert len(remat_grad_leaves) == len(plain_grad_leaves)
+  assert any(np.any(np.asarray(grad) != 0) for grad in plain_grad_leaves)
+  for remat_grad, plain_grad in zip(remat_grad_leaves, plain_grad_leaves):
+    np.testing.assert_allclose(
+        remat_grad, plain_grad, rtol=1e-6, atol=1e-6
+    )
+
+
 def test_splash_full_model_logps_and_grad_compose_with_block_remat() -> None:
   if len(jax.devices()) < 2:
     pytest.skip('requires a nontrivial FSDP mesh')

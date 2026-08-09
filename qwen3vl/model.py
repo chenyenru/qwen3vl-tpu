@@ -1077,6 +1077,10 @@ class DecoderLayer(nnx.Module):
         param_dtype=config.param_dtype,
     )
 
+  def norm_mlp_block(self, x: jaxtyping.Array) -> jaxtyping.Array:
+    """Pure post-attention sub-block that is safe to rematerialize."""
+    return self.mlp.block(self.post_attention_layernorm(x))
+
   def __call__(
       self,
       x: jaxtyping.Array,
@@ -1093,8 +1097,15 @@ class DecoderLayer(nnx.Module):
     )
     attn_output += x
     residual = attn_output
-    attn_output = self.post_attention_layernorm(attn_output)
-    outputs = self.mlp(attn_output)
+    if self.mlp.config.remat_config == RematConfig.BLOCK:
+      # Keep the post-attention RMSNorm inside the MLP checkpoint. Starting
+      # rematerialization after the norm retains one more [B, T, D] activation
+      # per decoder layer, which is enough to prevent a second long-sequence
+      # gradient from loading beside the donated accumulator. This block is
+      # pure dense math and never nests decoder Splash shard_map under remat.
+      outputs = nnx.remat(self.norm_mlp_block.__func__)(self, attn_output)
+    else:
+      outputs = self.norm_mlp_block(attn_output)
     outputs = residual + outputs
     return cache, shard(outputs, self.mlp.shd_config.act_btd)
 
