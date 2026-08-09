@@ -89,7 +89,10 @@ def _run(mode: str) -> dict[str, object]:
         devices.reshape((devices.size, 1)), ('fsdp', 'tp')
     )
     batch = 1
-    batch_axis = None
+    # Match the canonical model activation spec. The decoder backend must
+    # recognize that B=1 cannot be split over four local FSDP devices and
+    # safely replicate this dimension.
+    batch_axis = 'fsdp'
     head_axis = 'tp'
     query_spec = jax.sharding.PartitionSpec()
     key_spec = jax.sharding.PartitionSpec()

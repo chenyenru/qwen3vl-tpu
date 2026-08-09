@@ -57,6 +57,15 @@ def test_materialized_mask_uses_positions_and_key_validity() -> None:
   assert not dense[:, :, 7:].any()
 
 
+def test_optional_mesh_axis_requires_divisible_dimensions() -> None:
+  mesh = jax.sharding.AbstractMesh((4, 2), ('fsdp', 'tp'))
+  assert decoder._axis_if_divisible(mesh, 'fsdp', 16) == 'fsdp'
+  assert decoder._axis_if_divisible(mesh, 'fsdp', 1) is None
+  assert decoder._axis_if_divisible(mesh, 'tp', 32, 8) == 'tp'
+  assert decoder._axis_if_divisible(mesh, 'tp', 32, 7) is None
+  assert decoder._axis_if_divisible(mesh, 'missing', 16) is None
+
+
 def test_splash_gqa_matches_dense_forward_and_gradients() -> None:
   query, key, value, mask = _inputs()
   scale = 128**-0.5

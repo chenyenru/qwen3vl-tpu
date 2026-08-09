@@ -351,6 +351,23 @@ def _axis_if_present(
   return axis if axis in axis_names else None
 
 
+def _axis_if_divisible(
+    mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh,
+    axis: str | None,
+    *dimension_sizes: int,
+) -> str | None:
+  """Use an optional mesh axis only when every mapped dimension can shard."""
+  axis = _axis_if_present(mesh, axis)
+  if axis is None:
+    return None
+  axis_size = int(mesh.shape[axis])
+  return (
+      axis
+      if all(int(size) % axis_size == 0 for size in dimension_sizes)
+      else None
+  )
+
+
 def _pad_length(length: int) -> int:
   return (
       (length + _SPLASH_BLOCK_SIZE - 1) // _SPLASH_BLOCK_SIZE
@@ -448,8 +465,14 @@ def splash_decoder_attention(
   value = value.transpose(0, 2, 1, 3)
 
   mesh = _execution_mesh(query)
-  batch_axis = _axis_if_present(mesh, batch_axis)
-  head_axis = _axis_if_present(mesh, head_axis)
+  # Rollout batches can be smaller than the local FSDP mesh (the memory probe
+  # intentionally uses B=1 on four local chips). In that case the surrounding
+  # model carries a replicated batch even though its canonical activation
+  # spec names ``fsdp``. Do not ask shard_map to split an indivisible axis.
+  batch_axis = _axis_if_divisible(mesh, batch_axis, batch)
+  head_axis = _axis_if_divisible(
+      mesh, head_axis, num_query_heads, num_kv_heads
+  )
   output = _decoder_splash_shard_map(
       mesh,
       batch_axis,
