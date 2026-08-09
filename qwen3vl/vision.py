@@ -26,6 +26,7 @@ from flax import struct
 import jax
 from jax.experimental.pallas.ops.tpu import splash_attention
 from jax import numpy as jnp
+from jax.interpreters import pxla
 import numpy as np
 
 
@@ -37,7 +38,7 @@ def rotate_half(x: jax.Array) -> jax.Array:
 
 _VISION_SPLASH_BLOCK_SIZE = 128
 VISION_ATTENTION_SEMANTICS = (
-    'tpu-splash-batched-fsdp-trace-isolated-shard-map-segmented-full-v5'
+    'tpu-splash-batched-fsdp-legacy-mesh-shard-map-segmented-full-v6'
 )
 
 
@@ -157,6 +158,17 @@ def _vision_splash_execution_mesh(
   mesh = jax.sharding.get_abstract_mesh()
   if not mesh.empty:
     return mesh
+
+  # GRPO still enters actor forward/gradient calls with ``with mesh:``. In
+  # JAX 0.9.2 that legacy context populates ``physical_mesh`` but deliberately
+  # leaves ``get_abstract_mesh()`` empty. Vision QKV tracers can meanwhile
+  # carry only a process-local ``SingleDeviceSharding`` even though the model
+  # state spans the global actor mesh. Prefer the active legacy mesh before
+  # inspecting the value, or the nested shard_map is built for one device and
+  # is incompatible with the 64-device state at the outer JIT boundary.
+  legacy_mesh = pxla.thread_resources.env.physical_mesh
+  if not legacy_mesh.empty:
+    return legacy_mesh
 
   sharding = getattr(value, 'sharding', None)
   array_mesh = getattr(sharding, 'mesh', None)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from qwen3vl import decoder_attention as decoder
 
@@ -121,6 +122,74 @@ def test_splash_gqa_matches_dense_forward_and_gradients() -> None:
         atol=5e-6,
         rtol=5e-2,
     )
+
+
+def test_splash_uses_legacy_actor_mesh_with_globally_sharded_state() -> None:
+  if len(jax.devices()) < 2:
+    pytest.skip('requires a nontrivial actor mesh')
+  decoder._decoder_splash_kernel.cache_clear()
+  decoder._decoder_splash_shard_map.cache_clear()
+  query, key, value, mask = _inputs()
+  rollout_mask = decoder.DecoderAttentionMask(
+      mask.query_positions[:1],
+      mask.key_positions[:1],
+      mask.key_valid[:1],
+  )
+  rollout_output = decoder.splash_decoder_attention(
+      query[:1],
+      key[:1],
+      value[:1],
+      rollout_mask,
+      scale=128**-0.5,
+      batch_axis=None,
+      head_axis=None,
+      interpret=True,
+  )
+  jax.block_until_ready(rollout_output)
+
+  devices = np.asarray(jax.devices()[:2], dtype=object).reshape((2, 1))
+  mesh = jax.sharding.Mesh(devices, ('fsdp', 'tp'))
+  state = jax.device_put(
+      jnp.ones((8, 8), dtype=jnp.float32),
+      jax.sharding.NamedSharding(
+          mesh, jax.sharding.PartitionSpec('fsdp', None)
+      ),
+  )
+
+  def attention(q):
+    return decoder.splash_decoder_attention(
+        q,
+        key,
+        value,
+        mask,
+        scale=128**-0.5,
+        batch_axis='fsdp',
+        head_axis='tp',
+        interpret=True,
+    )
+
+  @jax.jit
+  def actor_forward(actor_state, q):
+    return attention(q), actor_state.sum()
+
+  @jax.jit
+  def actor_gradient(actor_state, q):
+    return jax.grad(
+        lambda current: (
+            attention(current).astype(jnp.float32).sum()
+            + actor_state.sum() * 0.0
+        )
+    )(q)
+
+  with mesh:
+    output, state_sum = actor_forward(state, query)
+    gradient = actor_gradient(state, query)
+
+  assert output.shape == query.shape
+  assert gradient.shape == query.shape
+  assert float(state_sum) == 64.0
+  assert bool(jnp.all(jnp.isfinite(output)))
+  assert bool(jnp.all(jnp.isfinite(gradient)))
 
 
 def test_splash_cache_does_not_capture_position_tracers() -> None:

@@ -46,13 +46,14 @@ from jax.experimental.pallas.ops.tpu import splash_attention
 from jax.experimental.pallas.ops.tpu.splash_attention import (
     splash_attention_kernel as _splash_kernel,
 )
+from jax.interpreters import pxla
 import numpy as np
 
 
 DECODER_ATTENTION_BACKEND_XLA = 'xla'
 DECODER_ATTENTION_BACKEND_SPLASH = 'splash-position-gqa-v1'
 DECODER_ATTENTION_SEMANTICS = (
-    'tpu-splash-gqa-dynamic-position-mask-shard-map-v1'
+    'tpu-splash-gqa-dynamic-position-mask-legacy-mesh-shard-map-v2'
 )
 DECODER_ATTENTION_REMAT_POLICY = (
     'splash-custom-vjp-no-outer-attention-remat-jax-0.9.2-v1'
@@ -255,9 +256,17 @@ def _decoder_splash_kernel(
     query_length: int,
     key_length: int,
     *,
+    trace_scope: tuple[str, ...],
     interpret: bool,
 ) -> Any:
-  """Build a reusable local GQA kernel for one padded static shape."""
+  """Build a reusable local GQA kernel for one padded static shape.
+
+  ``trace_scope`` deliberately participates in the LRU key. A Splash callable
+  first traced under the local rollout shard-map cannot be reused safely under
+  the global actor shard-map in JAX 0.9.2; doing so leaks ``ShardMapTracer``
+  state into the actor's outer JIT. The scope does not alter mask semantics.
+  """
+  del trace_scope
   _install_position_mask_hook()
   with jax.ensure_compile_time_eval():
     full = splash_attention.FullMask((query_length, key_length))
@@ -280,6 +289,7 @@ def _local_decoder_splash_attention(
     query_ids: jax.Array,
     key_ids: jax.Array,
     *,
+    trace_scope: tuple[str, ...],
     interpret: bool,
 ) -> jax.Array:
   """Run one per-device batched GQA kernel inside ``shard_map``."""
@@ -287,6 +297,7 @@ def _local_decoder_splash_attention(
       int(query.shape[1]),
       int(query.shape[2]),
       int(key.shape[2]),
+      trace_scope=trace_scope,
       interpret=interpret,
   )
   segments = splash_attention.SegmentIds(q=query_ids, kv=key_ids)
@@ -302,6 +313,14 @@ def _decoder_splash_shard_map(
     interpret: bool,
 ) -> Any:
   """Build the explicit SPMD boundary required by Mosaic kernels."""
+  axis_names = tuple(getattr(mesh, 'axis_names', ()))
+  if not axis_names:
+    axis_names = tuple(getattr(mesh, 'shape', {}).keys())
+  trace_scope = (
+      f'batch={batch_axis}',
+      f'head={head_axis}',
+      *(f'{axis}={int(mesh.shape[axis])}' for axis in axis_names),
+  )
   query_spec = jax.sharding.PartitionSpec(
       batch_axis, head_axis, None, None
   )
@@ -309,7 +328,9 @@ def _decoder_splash_shard_map(
   ids_spec = jax.sharding.PartitionSpec(batch_axis, None)
   return jax.shard_map(
       functools.partial(
-          _local_decoder_splash_attention, interpret=interpret
+          _local_decoder_splash_attention,
+          trace_scope=trace_scope,
+          interpret=interpret,
       ),
       mesh=mesh,
       in_specs=(query_spec, key_spec, key_spec, ids_spec, ids_spec),
@@ -329,6 +350,14 @@ def _execution_mesh(
   mesh = jax.sharding.get_abstract_mesh()
   if not mesh.empty:
     return mesh
+  # GRPO actor calls still use ``with mesh:``, which only populates JAX's
+  # legacy physical mesh. A decoder activation tracer may advertise one local
+  # device even while the actor state is global, so recover the active actor
+  # mesh before inspecting value-carried sharding. Otherwise shard_map and the
+  # outer NNX JIT are compiled for incompatible device sets.
+  legacy_mesh = pxla.thread_resources.env.physical_mesh
+  if not legacy_mesh.empty:
+    return legacy_mesh
   sharding = getattr(value, 'sharding', None)
   array_mesh = getattr(sharding, 'mesh', None)
   if array_mesh is not None and not array_mesh.empty:

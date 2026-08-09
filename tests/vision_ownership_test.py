@@ -201,6 +201,60 @@ def test_splash_vision_attention_runs_inside_active_mesh() -> None:
   assert bool(jnp.all(jnp.isfinite(output)))
 
 
+def test_splash_uses_legacy_actor_mesh_with_globally_sharded_state() -> None:
+  if len(jax.devices()) < 2:
+    pytest.skip('requires a nontrivial actor mesh')
+  devices = np.asarray(jax.devices()[:2], dtype=object).reshape((2, 1))
+  mesh = jax.sharding.Mesh(devices, ('fsdp', 'tp'))
+  state = jax.device_put(
+      jnp.ones((8, 8), dtype=jnp.float32),
+      jax.sharding.NamedSharding(
+          mesh, jax.sharding.PartitionSpec('fsdp', None)
+      ),
+  )
+  q = jnp.ones((2, 1, 103, 8), dtype=jnp.bfloat16)
+  cu_seqlens = jnp.asarray(
+      [[0, 67, 103], [0, 67, 103]], dtype=jnp.int32
+  )
+
+  def attention(query: jax.Array) -> jax.Array:
+    return vision._splash_vision_attention(  # pylint: disable=protected-access
+        query,
+        query,
+        query,
+        cu_seqlens,
+        scale=8**-0.5,
+        data_axis='fsdp',
+        interpret=True,
+    )
+
+  @jax.jit
+  def actor_forward(actor_state, query):
+    return attention(query), actor_state.sum()
+
+  @jax.jit
+  def actor_gradient(actor_state, query):
+    return jax.grad(
+        lambda value: (
+            attention(value).astype(jnp.float32).sum()
+            + actor_state.sum() * 0.0
+        )
+    )(query)
+
+  # Production GRPO currently uses the legacy ``with mesh:`` context. It
+  # exposes only ``physical_mesh``; selecting a single-device fallback inside
+  # the actor JIT makes Splash incompatible with the globally sharded state.
+  with mesh:
+    output, state_sum = actor_forward(state, q)
+    gradient = actor_gradient(state, q)
+
+  assert output.shape == q.shape
+  assert gradient.shape == q.shape
+  assert float(state_sum) == 64.0
+  assert bool(jnp.all(jnp.isfinite(output)))
+  assert bool(jnp.all(jnp.isfinite(gradient)))
+
+
 def test_splash_recovers_named_sharding_mesh_without_active_mesh() -> None:
   devices = np.asarray(jax.devices()[:1], dtype=object).reshape((1, 1))
   mesh = jax.sharding.Mesh(devices, ('fsdp', 'tp'))
