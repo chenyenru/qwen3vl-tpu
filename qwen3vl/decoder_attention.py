@@ -56,7 +56,7 @@ DECODER_ATTENTION_SEMANTICS = (
     'tpu-splash-gqa-dynamic-position-mask-legacy-mesh-shard-map-v2'
 )
 DECODER_ATTENTION_REMAT_POLICY = (
-    'splash-custom-vjp-no-outer-attention-remat-jax-0.9.2-v1'
+    'splash-custom-vjp-projection-prefix-remat-jax-0.9.2-v2'
 )
 
 _SPLASH_BLOCK_SIZE = 128

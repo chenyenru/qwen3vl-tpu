@@ -696,8 +696,22 @@ class Attention(nnx.Module):
           | None
       ),
   ) -> tuple[LayerCache | None, jaxtyping.Array]:
-    seq_len = x.shape[1]
+    query_proj, key_proj, value_proj = self.project_qkv(x, positions)
+    return self.attend_projected(
+        query_proj,
+        key_proj,
+        value_proj,
+        cache,
+        attn_mask,
+        input_dtype=x.dtype,
+    )
 
+  def project_qkv(
+      self,
+      x: jaxtyping.Array,
+      positions: jaxtyping.Array,
+  ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Project, normalize, and rotate Q/K/V without invoking attention."""
     # As in the MLP, the contracted D axis must be replicated across TP.
     # Keeping x on act_btd while q/k/v weights shard D over FSDP makes XLA
     # reshard the same contraction over two unrelated mesh axes.  Besides
@@ -756,6 +770,26 @@ class Attention(nnx.Module):
         rope_theta=self.config.rope_theta,
         mrope_section=mrope_section,
     )
+
+    return query_proj, key_proj, value_proj
+
+  def attend_projected(
+      self,
+      query_proj: jax.Array,
+      key_proj: jax.Array,
+      value_proj: jax.Array,
+      cache: LayerCache | None,
+      attn_mask: (
+          jaxtyping.Array
+          | decoder_attention.DecoderAttentionMask
+          | None
+      ),
+      *,
+      input_dtype: jnp.dtype,
+  ) -> tuple[LayerCache | None, jaxtyping.Array]:
+    """Apply attention and the output projection to prepared Q/K/V."""
+    seq_len = query_proj.shape[1]
+    batch_axis = self.shd_config.act_btd[0]
 
     if cache is not None:
       end_index = cache['end_index']
@@ -864,7 +898,7 @@ class Attention(nnx.Module):
           ),
           precision=jax.lax.Precision.HIGHEST,
           preferred_element_type=jnp.float32,
-          output_dtype=x.dtype,
+          output_dtype=input_dtype,
       )
     else:
       outputs = self.o_proj(
@@ -1081,6 +1115,14 @@ class DecoderLayer(nnx.Module):
     """Pure post-attention sub-block that is safe to rematerialize."""
     return self.mlp.block(self.post_attention_layernorm(x))
 
+  def norm_attention_inputs_block(
+      self,
+      x: jaxtyping.Array,
+      segment_pos: jaxtyping.Array,
+  ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Pure pre-attention projection prefix, excluding Splash itself."""
+    return self.attn.project_qkv(self.input_layernorm(x), segment_pos)
+
   def __call__(
       self,
       x: jaxtyping.Array,
@@ -1088,13 +1130,34 @@ class DecoderLayer(nnx.Module):
       cache: LayerCache | None,
       attn_mask: jaxtyping.Array,
   ) -> tuple[LayerCache | None, jaxtyping.Array]:
-    inputs_normalized = self.input_layernorm(x)
-    cache, attn_output = self.attn(
-        inputs_normalized,
-        segment_pos,
-        cache,
-        attn_mask,
-    )
+    if (
+        self.mlp.config.remat_config == RematConfig.BLOCK
+        and self.attn.config.decoder_attention_backend
+        == decoder_attention.DECODER_ATTENTION_BACKEND_SPLASH
+    ):
+      # Checkpoint only the pure normalization/projection/RoPE prefix. Its
+      # Q/K/V outputs remain the inputs to Splash's custom VJP, while the
+      # normalized [B, T, D] input no longer stays resident for every decoder
+      # layer. Splash shard_map itself deliberately remains outside remat.
+      query, key, value = nnx.remat(
+          self.norm_attention_inputs_block.__func__
+      )(self, x, segment_pos)
+      cache, attn_output = self.attn.attend_projected(
+          query,
+          key,
+          value,
+          cache,
+          attn_mask,
+          input_dtype=x.dtype,
+      )
+    else:
+      inputs_normalized = self.input_layernorm(x)
+      cache, attn_output = self.attn(
+          inputs_normalized,
+          segment_pos,
+          cache,
+          attn_mask,
+      )
     attn_output += x
     residual = attn_output
     if self.mlp.config.remat_config == RematConfig.BLOCK:
