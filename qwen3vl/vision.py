@@ -36,24 +36,73 @@ def rotate_half(x: jax.Array) -> jax.Array:
 
 
 _VISION_SPLASH_BLOCK_SIZE = 128
-VISION_ATTENTION_SEMANTICS = 'tpu-splash-segmented-full-v1'
+VISION_ATTENTION_SEMANTICS = 'tpu-splash-shard-map-segmented-full-v2'
 
 
 @functools.lru_cache(maxsize=32)
 def _vision_splash_kernel(
     num_heads: int, sequence_length: int, *, interpret: bool = False
 ) -> Any:
-  """Build one reusable full-attention Splash kernel for a static shape."""
-  full = splash_attention.FullMask((sequence_length, sequence_length))
-  mask = splash_attention.MultiHeadMask(
-      tuple(full for _ in range(num_heads))
+  """Build one reusable full-attention Splash kernel for a static shape.
+
+  ``make_splash_mha`` converts its processed mask metadata to JAX arrays.  A
+  model call reaches this helper while JAX is tracing, so without the explicit
+  compile-time boundary those arrays become tracers and the LRU cache leaks
+  them into the next forward/backward trace.  The metadata depends only on the
+  static shape and is safe to materialize once as concrete constants.
+  """
+  with jax.ensure_compile_time_eval():
+    full = splash_attention.FullMask((sequence_length, sequence_length))
+    mask = splash_attention.MultiHeadMask(
+        tuple(full for _ in range(num_heads))
+    )
+    return splash_attention.make_splash_mha(
+        mask,
+        block_sizes=splash_attention.BlockSizes.get_default(),
+        head_shards=1,
+        q_seq_shards=1,
+        interpret=interpret,
+    )
+
+
+def _local_splash_vision_attention(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    segment_ids: jax.Array,
+    *,
+    interpret: bool,
+) -> jax.Array:
+  """Execute one per-device Splash kernel inside a shard-map boundary."""
+  segments = splash_attention.SegmentIds(q=segment_ids, kv=segment_ids)
+  kernel = _vision_splash_kernel(
+      int(q.shape[0]), int(q.shape[1]), interpret=interpret
   )
-  return splash_attention.make_splash_mha(
-      mask,
-      block_sizes=splash_attention.BlockSizes.get_default(),
-      head_shards=1,
-      q_seq_shards=1,
-      interpret=interpret,
+  return kernel(q, k, v, segments)
+
+
+@functools.lru_cache(maxsize=16)
+def _vision_splash_shard_map(
+    mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh,
+    *,
+    interpret: bool,
+) -> Any:
+  """Build a replicated per-device boundary for a Mosaic Splash call.
+
+  Mosaic kernels cannot be passed through JAX's automatic SPMD partitioner.
+  The vision tower is intentionally replicated across tensor-parallel devices,
+  so each shard-map instance consumes and returns a replicated head tensor.
+  The outer actor vmap assigns its owner row to ``fsdp`` separately.
+  """
+  replicated = jax.sharding.PartitionSpec()
+  return jax.shard_map(
+      functools.partial(
+          _local_splash_vision_attention, interpret=interpret
+      ),
+      mesh=mesh,
+      in_specs=(replicated, replicated, replicated, replicated),
+      out_specs=replicated,
+      check_vma=False,
   )
 
 
@@ -99,14 +148,16 @@ def _splash_vision_attention(
   segment_ids = _segment_ids_from_cu_seqlens(
       cu_seqlens, padded_length
   )
-  segments = splash_attention.SegmentIds(
-      q=segment_ids, kv=segment_ids
-  )
-  kernel = _vision_splash_kernel(
-      int(q.shape[0]), padded_length, interpret=interpret
-  )
   q = q * jnp.asarray(scale, dtype=q.dtype)
-  out = kernel(q, k, v, segments)
+  mesh = jax.sharding.get_abstract_mesh()
+  if mesh.empty:
+    out = _local_splash_vision_attention(
+        q, k, v, segment_ids, interpret=interpret
+    )
+  else:
+    out = _vision_splash_shard_map(
+        mesh, interpret=interpret
+    )(q, k, v, segment_ids)
   return out[:, :sequence_length, :]
 
 

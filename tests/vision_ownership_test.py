@@ -152,6 +152,78 @@ def test_splash_vision_attention_has_finite_backward() -> None:
   assert bool(jnp.all(jnp.isfinite(gradient)))
 
 
+def test_splash_kernel_cache_does_not_leak_across_jit_traces() -> None:
+  vision._vision_splash_kernel.cache_clear()  # pylint: disable=protected-access
+  length = 103
+  q = jnp.ones((1, length, 8), dtype=jnp.bfloat16)
+  cu_seqlens = jnp.asarray([0, 67, length], dtype=jnp.int32)
+
+  def attention(query: jax.Array) -> jax.Array:
+    return vision._splash_vision_attention(  # pylint: disable=protected-access
+        query,
+        query,
+        query,
+        cu_seqlens,
+        scale=8**-0.5,
+        interpret=True,
+    )
+
+  # The second, independent trace reuses the cached kernel.  Splash mask
+  # metadata must be concrete constants rather than tracers from the first.
+  output = jax.jit(attention)(q)
+  gradient = jax.jit(jax.grad(lambda query: attention(query).sum()))(q)
+
+  assert output.shape == q.shape
+  assert gradient.shape == q.shape
+  assert bool(jnp.all(jnp.isfinite(output)))
+  assert bool(jnp.all(jnp.isfinite(gradient)))
+
+
+def test_splash_vision_attention_runs_inside_active_mesh() -> None:
+  devices = np.asarray(jax.devices()[:1], dtype=object).reshape((1, 1))
+  mesh = jax.sharding.Mesh(devices, ('fsdp', 'tp'))
+  length = 103
+  q = jnp.ones((1, length, 8), dtype=jnp.bfloat16)
+  cu_seqlens = jnp.asarray([0, 67, length], dtype=jnp.int32)
+
+  with jax.set_mesh(mesh):
+    output = vision._splash_vision_attention(  # pylint: disable=protected-access
+        q,
+        q,
+        q,
+        cu_seqlens,
+        scale=8**-0.5,
+        interpret=True,
+    )
+
+  assert output.shape == q.shape
+  assert bool(jnp.all(jnp.isfinite(output)))
+
+
+def test_splash_vmap_preserves_fsdp_owner_axis() -> None:
+  devices = np.asarray(jax.devices()[:1], dtype=object).reshape((1, 1))
+  mesh = jax.sharding.Mesh(devices, ('fsdp', 'tp'))
+  length = 103
+  q = jnp.ones((1, 1, length, 8), dtype=jnp.bfloat16)
+  cu_seqlens = jnp.asarray([[0, 67, length]], dtype=jnp.int32)
+
+  def attention(query: jax.Array, segments: jax.Array) -> jax.Array:
+    return vision._splash_vision_attention(  # pylint: disable=protected-access
+        query,
+        query,
+        query,
+        segments,
+        scale=8**-0.5,
+        interpret=True,
+    )
+
+  with jax.set_mesh(mesh):
+    output = jax.vmap(attention, spmd_axis_name='fsdp')(q, cu_seqlens)
+
+  assert output.shape == q.shape
+  assert bool(jnp.all(jnp.isfinite(output)))
+
+
 def test_actor_vision_targets_bucket_host_divergent_images() -> None:
   # Micro-batch 0 is small on host 0 and large on host 1; micro-batch 1 is
   # the reverse. Every host must resolve the same non-FSDP width per call.
