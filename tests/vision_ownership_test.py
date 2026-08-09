@@ -263,6 +263,63 @@ def test_batched_splash_preserves_fsdp_owner_axis_and_gradient() -> None:
   assert bool(jnp.all(jnp.isfinite(gradient)))
 
 
+def test_splash_cache_isolates_local_then_batched_actor_trace() -> None:
+  if len(jax.devices()) < 2:
+    pytest.skip('requires a nontrivial FSDP mesh')
+  vision._vision_splash_kernel.cache_clear()  # pylint: disable=protected-access
+  vision._vision_splash_shard_map.cache_clear()  # pylint: disable=protected-access
+  devices = np.asarray(jax.devices()[:2], dtype=object).reshape((2, 1))
+  mesh = jax.sharding.Mesh(devices, ('fsdp', 'tp'))
+  replicated = jax.sharding.NamedSharding(
+      mesh, jax.sharding.PartitionSpec()
+  )
+  length = 103
+  local_q = jax.device_put(
+      jnp.ones((1, length, 8), dtype=jnp.bfloat16), replicated
+  )
+  local_segments = jax.device_put(
+      jnp.asarray([0, 67, length], dtype=jnp.int32), replicated
+  )
+  local_output = vision._splash_vision_attention(  # pylint: disable=protected-access
+      local_q,
+      local_q,
+      local_q,
+      local_segments,
+      scale=8**-0.5,
+      interpret=True,
+  )
+  jax.block_until_ready(local_output)
+
+  actor_q = jnp.ones((2, 1, length, 8), dtype=jnp.bfloat16)
+  actor_segments = jnp.asarray(
+      [[0, 67, length], [0, 67, length]], dtype=jnp.int32
+  )
+
+  def actor_attention(query):
+    return vision._splash_vision_attention(  # pylint: disable=protected-access
+        query,
+        query,
+        query,
+        actor_segments,
+        scale=8**-0.5,
+        data_axis='fsdp',
+        interpret=True,
+    )
+
+  with jax.set_mesh(mesh):
+    actor_output = jax.jit(actor_attention)(actor_q)
+    actor_gradient = jax.jit(
+        jax.grad(
+            lambda query: actor_attention(query).astype(jnp.float32).sum()
+        )
+    )(actor_q)
+
+  assert actor_output.shape == actor_q.shape
+  assert actor_gradient.shape == actor_q.shape
+  assert bool(jnp.all(jnp.isfinite(actor_output)))
+  assert bool(jnp.all(jnp.isfinite(actor_gradient)))
+
+
 def test_actor_vision_targets_bucket_host_divergent_images() -> None:
   # Micro-batch 0 is small on host 0 and large on host 1; micro-batch 1 is
   # the reverse. Every host must resolve the same non-FSDP width per call.

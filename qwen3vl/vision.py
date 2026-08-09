@@ -37,21 +37,28 @@ def rotate_half(x: jax.Array) -> jax.Array:
 
 _VISION_SPLASH_BLOCK_SIZE = 128
 VISION_ATTENTION_SEMANTICS = (
-    'tpu-splash-batched-fsdp-shard-map-segmented-full-v4'
+    'tpu-splash-batched-fsdp-trace-isolated-shard-map-segmented-full-v5'
 )
 
 
 @functools.lru_cache(maxsize=32)
 def _vision_splash_kernel(
-    num_heads: int, sequence_length: int, *, interpret: bool = False
+    num_heads: int,
+    sequence_length: int,
+    *,
+    batched: bool,
+    interpret: bool = False,
 ) -> Any:
   """Build one reusable full-attention Splash kernel for a static shape.
 
   ``make_splash_mha`` converts its processed mask metadata to JAX arrays.  A
   model call reaches this helper while JAX is tracing, so without the explicit
   compile-time boundary those arrays become tracers and the LRU cache leaks
-  them into the next forward/backward trace.  The metadata depends only on the
-  static shape and is safe to materialize once as concrete constants.
+  them into the next forward/backward trace. The kernel callable also acquires
+  transformation state: reusing one object first unbatched by the local
+  rollout and then under the actor's batch vmap leaks a ``ShardMapTracer`` at
+  the outer NNX JIT boundary. ``batched`` is therefore an intentional cache
+  discriminator even though it does not alter the static mask.
   """
   with jax.ensure_compile_time_eval():
     full = splash_attention.FullMask((sequence_length, sequence_length))
@@ -77,7 +84,10 @@ def _local_splash_vision_attention(
 ) -> jax.Array:
   """Execute one per-device Splash kernel inside a shard-map boundary."""
   kernel = _vision_splash_kernel(
-      int(q.shape[-3]), int(q.shape[-2]), interpret=interpret
+      int(q.shape[-3]),
+      int(q.shape[-2]),
+      batched=q.ndim == 4,
+      interpret=interpret,
   )
   segments = splash_attention.SegmentIds(q=segment_ids, kv=segment_ids)
   if q.ndim == 3:
