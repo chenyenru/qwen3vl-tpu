@@ -183,6 +183,44 @@ def test_decoder_norm_qkv_remat_preserves_output_and_parameter_gradients() -> No
     )
 
 
+def test_final_norm_remat_preserves_output_and_parameter_gradients() -> None:
+  plain_config = dataclasses.replace(_tiny_config(), param_dtype=jnp.float32)
+  remat_config = dataclasses.replace(
+      plain_config, remat_config=model.RematConfig.BLOCK
+  )
+  plain = model.Qwen3VL(plain_config, rngs=nnx.Rngs(31))
+  rematerialized = model.Qwen3VL(remat_config, rngs=nnx.Rngs(31))
+  norm_weight = jnp.asarray([0.5, 1.0, 1.5, 2.0], dtype=jnp.float32)
+  plain.final_norm.w[...] = norm_weight
+  rematerialized.final_norm.w[...] = norm_weight
+  hidden = jnp.arange(24, dtype=jnp.float32).reshape(2, 3, 4) / 19
+
+  def loss_fn(policy, *, remat):
+    if remat:
+      output = nnx.remat(policy.final_norm_block.__func__)(policy, hidden)
+    else:
+      output = policy.final_norm_block(hidden)
+    return jnp.sum(jnp.square(output)), output
+
+  (plain_loss, plain_output), plain_grads = nnx.value_and_grad(
+      lambda policy: loss_fn(policy, remat=False), has_aux=True
+  )(plain)
+  (remat_loss, remat_output), remat_grads = nnx.value_and_grad(
+      lambda policy: loss_fn(policy, remat=True), has_aux=True
+  )(rematerialized)
+
+  np.testing.assert_allclose(remat_output, plain_output, rtol=1e-6, atol=1e-6)
+  np.testing.assert_allclose(remat_loss, plain_loss, rtol=1e-6, atol=1e-6)
+  plain_grad_leaves = jax.tree.leaves(plain_grads)
+  remat_grad_leaves = jax.tree.leaves(remat_grads)
+  assert len(remat_grad_leaves) == len(plain_grad_leaves)
+  assert any(np.any(np.asarray(grad) != 0) for grad in plain_grad_leaves)
+  for remat_grad, plain_grad in zip(remat_grad_leaves, plain_grad_leaves):
+    np.testing.assert_allclose(
+        remat_grad, plain_grad, rtol=1e-6, atol=1e-6
+    )
+
+
 def test_splash_full_model_logps_and_grad_compose_with_block_remat() -> None:
   if len(jax.devices()) < 2:
     pytest.skip('requires a nontrivial FSDP mesh')

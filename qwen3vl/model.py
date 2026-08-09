@@ -1276,6 +1276,10 @@ class Qwen3VL(BackendMappingMixin, nnx.Module):
         logits = jnp.einsum('BTD,DV->BTV', x, lm_head_weight)
     return shard(logits, (batch_axis, None, vocab_axis))
 
+  def final_norm_block(self, x: jax.Array) -> jax.Array:
+    """Pure decoder-output normalization that is safe to rematerialize."""
+    return self.final_norm(x)
+
   def __call__(
       self,
       input_tokens: jaxtyping.Array,  # [B, L]
@@ -1435,7 +1439,15 @@ class Qwen3VL(BackendMappingMixin, nnx.Module):
         x = self._apply_deepstack(x, visual_mask, deepstack_map[i])
         x = shard(x, self.config.shd_config.act_btd)
 
-    x = self.final_norm(x)
+    if self.config.remat_config == RematConfig.BLOCK:
+      # RMSNorm canonicalizes D by materializing an FP32 [B, T, D] value.
+      # Retaining that value through the LM-head backward is enough to keep a
+      # larger completion-gradient executable from loading beside a donated
+      # gradient accumulator. Recompute this pure final norm in backward so
+      # only its BF16 input crosses the checkpoint boundary.
+      x = nnx.remat(self.final_norm_block.__func__)(self, x)
+    else:
+      x = self.final_norm_block(x)
     if output_hidden_states:
       self.sow(nnx.Intermediate, 'all_hidden_states', x)
     logits = self.decode_logits(x)
