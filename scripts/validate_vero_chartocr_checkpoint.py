@@ -186,6 +186,10 @@ def _validate_manifest(
           'vision_attention_semantics': (
               'tpu-splash-shard-map-segmented-full-v3'
           ),
+          'decoder_attention_backend': 'splash-position-gqa-v1',
+          'decoder_attention_semantics': (
+              'tpu-splash-gqa-dynamic-position-mask-shard-map-v1'
+          ),
           'actor_vision_padding_semantics': (
               'per-rollout-global-max-power-of-two-buckets-v1'
           ),

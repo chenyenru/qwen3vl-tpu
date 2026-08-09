@@ -27,6 +27,7 @@ import jax.sharding as shd
 import jaxtyping
 import numpy as np
 from tunix.generate.mappings import BackendMappingMixin
+from qwen3vl import decoder_attention
 from qwen3vl.vision import VisionEmbeddings
 from qwen3vl.vision import VisionGridData
 from qwen3vl.vision import VisionModel
@@ -105,6 +106,9 @@ class ModelConfig:
   remat_config: RematConfig = RematConfig.NONE
   param_dtype: jnp.dtype = jnp.bfloat16
   stable_parity_math: bool = False
+  decoder_attention_backend: str = (
+      decoder_attention.DECODER_ATTENTION_BACKEND_XLA
+  )
   vision_config: VisionModelConfig | None = None
 
   @classmethod
@@ -686,7 +690,11 @@ class Attention(nnx.Module):
       x: jaxtyping.Array,
       positions: jaxtyping.Array,
       cache: LayerCache | None,
-      attn_mask: jaxtyping.Array | None,
+      attn_mask: (
+          jaxtyping.Array
+          | decoder_attention.DecoderAttentionMask
+          | None
+      ),
   ) -> tuple[LayerCache | None, jaxtyping.Array]:
     seq_len = x.shape[1]
 
@@ -774,9 +782,56 @@ class Attention(nnx.Module):
           cache['k'], key_proj, end_index
       )
 
-    # GQA flash attention: query [B,T,N,H], key/value [B,S,K,H], mask [B,1,T,S]
-    mask = jnp.expand_dims(attn_mask, -3) if attn_mask is not None else None
-    if self.config.stable_parity_math:
+    # GQA attention: query [B,T,N,H], key/value [B,S,K,H]. The Splash backend
+    # consumes compact temporal positions and key validity so its mask remains
+    # O(B * sequence); XLA retains the materialized dense oracle.
+    if (
+        self.config.decoder_attention_backend
+        == decoder_attention.DECODER_ATTENTION_BACKEND_SPLASH
+        and seq_len > 1
+    ):
+      if self.config.stable_parity_math:
+        raise RuntimeError(
+            'Decoder Splash attention is incompatible with '
+            'stable_parity_math.'
+        )
+      if not isinstance(attn_mask, decoder_attention.DecoderAttentionMask):
+        raise TypeError(
+            'Decoder Splash attention requires DecoderAttentionMask; got '
+            f'{type(attn_mask).__name__}.'
+        )
+      qkv = decoder_attention.splash_decoder_attention(
+          query_proj,
+          key_proj,
+          value_proj,
+          attn_mask,
+          scale=self.scale,
+          batch_axis=self.shd_config.act_btnh[0],
+          head_axis=self.shd_config.act_btnh[2],
+          interpret=jax.default_backend() != 'tpu',
+      )
+    elif self.config.decoder_attention_backend not in (
+        decoder_attention.DECODER_ATTENTION_BACKEND_XLA,
+        decoder_attention.DECODER_ATTENTION_BACKEND_SPLASH,
+    ):
+      raise ValueError(
+          'Unsupported decoder attention backend: '
+          f'{self.config.decoder_attention_backend!r}.'
+      )
+    elif isinstance(attn_mask, decoder_attention.DecoderAttentionMask):
+      qkv = decoder_attention.dense_decoder_attention(
+          query_proj,
+          key_proj,
+          value_proj,
+          attn_mask,
+          scale=self.scale,
+      )
+    elif self.config.stable_parity_math:
+      mask = (
+          jnp.expand_dims(attn_mask, -3)
+          if attn_mask is not None
+          else None
+      )
       # The TPU XLA attention path returns BF16 after its probability/value
       # contraction.  Its rounding depends on the global FSDP batch shape
       # even when every q/k/v row is bit-exact.  Keep only the attention
@@ -790,6 +845,11 @@ class Attention(nnx.Module):
           scale=self.scale,
       )
     else:
+      mask = (
+          jnp.expand_dims(attn_mask, -3)
+          if attn_mask is not None
+          else None
+      )
       qkv = jax.nn.dot_product_attention(
           query_proj, key_proj, value_proj, mask=mask, scale=self.scale
       )
@@ -1168,49 +1228,88 @@ class Qwen3VL(BackendMappingMixin, nnx.Module):
     x = self.embedder.encode(input_tokens)
     bsz = x.shape[0]
 
-    # Build the causal attention mask from the text/temporal axis of M-RoPE
-    # positions (positions[0]).  Vision tokens all share the same position id,
-    # so they obtain full bidirectional attention among themselves while still
-    # following causal order with respect to text tokens — matching HF
-    # create_causal_mask(position_ids=text_position_ids).
+    # Build the decoder mask from the text/temporal axis of M-RoPE positions.
+    # Splash keeps this representation compact; the legacy XLA path
+    # materializes the identical boolean matrix.
     text_positions = positions[0]  # [B, L]
-    causal_mask = make_causal_mask_from_positions(text_positions, padding_mask)
+    seq_len_q = text_positions.shape[1]
+    use_compact_splash_mask = (
+        self.config.decoder_attention_backend
+        == decoder_attention.DECODER_ATTENTION_BACKEND_SPLASH
+        and seq_len_q > 1
+    )
+    if use_compact_splash_mask:
+      key_positions = text_positions
+      key_valid = (
+          padding_mask.astype(jnp.bool_)
+          if padding_mask is not None
+          else jnp.ones_like(text_positions, dtype=jnp.bool_)
+      )
+      if cache is not None:
+        first_layer_cache = next(iter(cache.values()))
+        cache_size = first_layer_cache['k'].shape[1]
+        pad_len = cache_size - key_positions.shape[-1]
+        if pad_len < 0:
+          raise ValueError(
+              f'Prefill length {key_positions.shape[-1]} exceeds cache '
+              f'length {cache_size}.'
+          )
+        if pad_len:
+          key_positions = jnp.pad(
+              key_positions, [(0, 0), (0, pad_len)]
+          )
+          key_valid = jnp.pad(
+              key_valid,
+              [(0, 0), (0, pad_len)],
+              constant_values=False,
+          )
+      causal_mask = decoder_attention.DecoderAttentionMask(
+          query_positions=text_positions,
+          key_positions=key_positions,
+          key_valid=key_valid,
+      )
+    else:
+      causal_mask = make_causal_mask_from_positions(
+          text_positions, padding_mask
+      )
 
-    # When a KV cache is provided the stored keys/values span the full cache
-    # size, so the key axis of the attention score matrix is [B, heads, L,
-    # cache_size] rather than [B, heads, L, L].  Extend the causal mask to
-    # cover the cache key dimension.
-    if cache is not None:
-      first_layer_cache = next(iter(cache.values()))
-      cache_size = first_layer_cache['k'].shape[1]
-      seq_len_q = causal_mask.shape[1]
-      if seq_len_q == 1:
-        # Decode step: attend to all filled cache slots (0..end_index inclusive,
-        # since Attention.block writes the new token before computing attention).
-        end_index = first_layer_cache['end_index']  # [B]
-        cache_pos = jnp.arange(cache_size)  # [cache_size]
-        causal_mask = (
-            cache_pos[None, None, :] <= end_index[:, None, None]
-        ).astype(jnp.bool_)
-        # Gate out KV slots holding pad / not-yet-generated tokens. Without
-        # this, left-padded prompts leave hundreds of pad-token K/V entries
-        # in the cache that the decode token would attend to, producing
-        # incoherent output. padding_mask is [B, buffer_len]; align it to
-        # the cache key axis (pad with False, truncate if longer).
-        if padding_mask is not None:
-          key_mask = padding_mask.astype(jnp.bool_)
-          pad_len = cache_size - key_mask.shape[-1]
+      # When a KV cache is provided the stored keys/values span the full cache
+      # size, so the key axis of the attention score matrix is [B, heads, L,
+      # cache_size] rather than [B, heads, L, L].  Extend the causal mask to
+      # cover the cache key dimension.
+      if cache is not None:
+        first_layer_cache = next(iter(cache.values()))
+        cache_size = first_layer_cache['k'].shape[1]
+        if seq_len_q == 1:
+          # Decode step: attend to all filled cache slots (0..end_index
+          # inclusive, since Attention.block writes the new token before
+          # computing attention).
+          end_index = first_layer_cache['end_index']  # [B]
+          cache_pos = jnp.arange(cache_size)  # [cache_size]
+          causal_mask = (
+              cache_pos[None, None, :] <= end_index[:, None, None]
+          ).astype(jnp.bool_)
+          # Gate out KV slots holding pad / not-yet-generated tokens. Without
+          # this, left-padded prompts leave hundreds of pad-token K/V entries
+          # in the cache that the decode token would attend to, producing
+          # incoherent output. padding_mask is [B, buffer_len]; align it to
+          # the cache key axis (pad with False, truncate if longer).
+          if padding_mask is not None:
+            key_mask = padding_mask.astype(jnp.bool_)
+            pad_len = cache_size - key_mask.shape[-1]
+            if pad_len > 0:
+              key_mask = jnp.pad(key_mask, [(0, 0), (0, pad_len)])
+            elif pad_len < 0:
+              key_mask = key_mask[:, :cache_size]
+            causal_mask = causal_mask & key_mask[:, None, :]
+        else:
+          # Prefill: standard causal mask padded to cache_size with False so
+          # that empty slots beyond the prompt length are blocked.
+          pad_len = cache_size - causal_mask.shape[-1]
           if pad_len > 0:
-            key_mask = jnp.pad(key_mask, [(0, 0), (0, pad_len)])
-          elif pad_len < 0:
-            key_mask = key_mask[:, :cache_size]
-          causal_mask = causal_mask & key_mask[:, None, :]
-      else:
-        # Prefill: standard causal mask padded to cache_size with False so that
-        # empty slots beyond the prompt length are blocked.
-        pad_len = cache_size - causal_mask.shape[-1]
-        if pad_len > 0:
-          causal_mask = jnp.pad(causal_mask, [(0, 0), (0, 0), (0, pad_len)])
+            causal_mask = jnp.pad(
+                causal_mask, [(0, 0), (0, 0), (0, pad_len)]
+            )
 
     vision_embeds = None
     visual_mask = None

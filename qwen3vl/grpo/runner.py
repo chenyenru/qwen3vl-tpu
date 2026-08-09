@@ -37,6 +37,7 @@ from jax.experimental import multihost_utils
 import numpy as np
 from PIL import Image
 from qwen3vl import model as model_lib
+from qwen3vl import decoder_attention
 from qwen3vl import vision as vision_lib
 from qwen3vl.grpo import config as config_lib
 from qwen3vl.grpo import data as data_lib
@@ -557,9 +558,37 @@ def main():
   config.stable_parity_math = os.environ.get(
       'QWEN3VL_STABLE_PARITY_MATH', '0'
   ).strip().lower() not in ('0', 'false', 'no', 'off')
+  config.decoder_attention_backend = os.environ.get(
+      'QWEN3VL_DECODER_ATTENTION_BACKEND',
+      decoder_attention.DECODER_ATTENTION_BACKEND_XLA,
+  ).strip().lower()
+  if config.decoder_attention_backend not in (
+      decoder_attention.DECODER_ATTENTION_BACKEND_XLA,
+      decoder_attention.DECODER_ATTENTION_BACKEND_SPLASH,
+  ):
+    raise ValueError(
+        'QWEN3VL_DECODER_ATTENTION_BACKEND must be one of '
+        f'{decoder_attention.DECODER_ATTENTION_BACKEND_XLA!r} or '
+        f'{decoder_attention.DECODER_ATTENTION_BACKEND_SPLASH!r}; got '
+        f'{config.decoder_attention_backend!r}.'
+    )
+  if (
+      config.decoder_attention_backend
+      == decoder_attention.DECODER_ATTENTION_BACKEND_SPLASH
+      and config.stable_parity_math
+  ):
+    raise ValueError(
+        'Decoder Splash attention cannot be combined with '
+        'QWEN3VL_STABLE_PARITY_MATH=1.'
+    )
   logger.info('[model] size=%s (from QWEN3VL_MODEL_SIZE)', MODEL_SIZE)
   logger.info(
       '[model] stable_parity_math=%s', config.stable_parity_math
+  )
+  logger.info(
+      '[model] decoder_attention_backend=%s semantics=%s',
+      config.decoder_attention_backend,
+      decoder_attention.DECODER_ATTENTION_SEMANTICS,
   )
   # Training and vanilla rollout use separate model/config instances. Keep
   # block rematerialization enabled for the actor backward pass; the rollout
@@ -693,6 +722,12 @@ def main():
           'forced_vision_hw': CONFIG.forced_vision_hw,
           'vision_attention_semantics': (
               vision_lib.VISION_ATTENTION_SEMANTICS
+          ),
+          'decoder_attention_backend': (
+              config.decoder_attention_backend
+          ),
+          'decoder_attention_semantics': (
+              decoder_attention.DECODER_ATTENTION_SEMANTICS
           ),
           'actor_vision_padding_semantics': (
               runtime_lib.ACTOR_VISION_PADDING_SEMANTICS
