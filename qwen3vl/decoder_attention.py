@@ -54,6 +54,9 @@ DECODER_ATTENTION_BACKEND_SPLASH = 'splash-position-gqa-v1'
 DECODER_ATTENTION_SEMANTICS = (
     'tpu-splash-gqa-dynamic-position-mask-shard-map-v1'
 )
+DECODER_ATTENTION_REMAT_POLICY = (
+    'splash-custom-vjp-no-outer-attention-remat-jax-0.9.2-v1'
+)
 
 _SPLASH_BLOCK_SIZE = 128
 _EXPECTED_JAX_VERSION = '0.9.2'

@@ -6,8 +6,11 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
+from qwen3vl import decoder_attention
 from qwen3vl import model
+from qwen3vl.grpo import training
 
 
 def _tiny_config() -> model.ModelConfig:
@@ -87,6 +90,87 @@ def test_mlp_block_remat_preserves_output_and_parameter_gradients() -> None:
     np.testing.assert_allclose(
         remat_grad, plain_grad, rtol=1e-6, atol=1e-6
     )
+
+
+def test_splash_full_model_logps_and_grad_compose_with_block_remat() -> None:
+  if len(jax.devices()) < 2:
+    pytest.skip('requires a nontrivial FSDP mesh')
+  decoder_attention._decoder_splash_kernel.cache_clear()
+  decoder_attention._decoder_splash_shard_map.cache_clear()
+  devices = np.asarray(jax.devices()[:2], dtype=object).reshape((2, 1))
+  mesh = jax.sharding.Mesh(devices, ('fsdp', 'tp'))
+  config = model.ModelConfig(
+      num_layers=2,
+      vocab_size=32,
+      embed_dim=16,
+      hidden_dim=32,
+      num_heads=2,
+      head_dim=8,
+      num_kv_heads=2,
+      rope_theta=10_000,
+      norm_eps=1e-6,
+      remat_config=model.RematConfig.BLOCK,
+      decoder_attention_backend=(
+          decoder_attention.DECODER_ATTENTION_BACKEND_SPLASH
+      ),
+  )
+  policy = model.Qwen3VL(config, rngs=nnx.Rngs(23))
+  batch, length = 2, 17
+  row_sharding = jax.sharding.NamedSharding(
+      mesh, jax.sharding.PartitionSpec('fsdp', None)
+  )
+  position_sharding = jax.sharding.NamedSharding(
+      mesh, jax.sharding.PartitionSpec(None, 'fsdp', None)
+  )
+  input_tokens = jax.device_put(
+      jnp.arange(batch * length, dtype=jnp.int32).reshape(batch, length)
+      % config.vocab_size,
+      row_sharding,
+  )
+  positions = jax.device_put(
+      jnp.broadcast_to(
+          jnp.arange(length, dtype=jnp.int32), (3, batch, length)
+      ),
+      position_sharding,
+  )
+  padding_mask = jax.device_put(
+      jnp.ones((batch, length), dtype=jnp.bool_), row_sharding
+  )
+
+  @nnx.jit
+  def gradient_step(policy, tokens, token_positions, token_mask):
+    def loss_fn(current_policy):
+      logits, _ = current_policy(
+          tokens,
+          token_positions,
+          None,
+          None,
+          cache=None,
+          padding_mask=token_mask,
+      )
+      return jnp.mean(logits.astype(jnp.float32))
+
+    return nnx.value_and_grad(loss_fn)(policy)
+
+  with jax.set_mesh(mesh):
+    logps = training.logps_step(
+        policy,
+        input_tokens,
+        positions,
+        None,
+        None,
+        padding_mask,
+    )
+    loss, grads = gradient_step(
+        policy, input_tokens, positions, padding_mask
+    )
+
+  assert logps.shape == (batch, length - 1)
+  assert bool(jnp.all(jnp.isfinite(logps)))
+  assert bool(jnp.isfinite(loss))
+  assert all(
+      bool(jnp.all(jnp.isfinite(leaf))) for leaf in jax.tree.leaves(grads)
+  )
 
 
 def test_rms_norm_canonicalizes_reduction_axis(monkeypatch) -> None:

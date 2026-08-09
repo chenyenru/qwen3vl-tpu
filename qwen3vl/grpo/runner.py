@@ -593,11 +593,22 @@ def main():
   # Training and vanilla rollout use separate model/config instances. Keep
   # block rematerialization enabled for the actor backward pass; the rollout
   # factory gives its sampler copy a remat-disabled config because nnx.remat
-  # cannot be nested inside the sampler's jax.lax.while_loop. The old
-  # smoke-era behavior disabled remat for both copies and made a 6,144-token
-  # 8B completion-gradient executable request 73.37 GiB per v5p chip.
+  # cannot be nested inside the sampler's jax.lax.while_loop. Splash's
+  # shard-map also cannot be nested inside remat on JAX 0.9.2, so Attention
+  # uses Splash's memory-bounded custom VJP without the outer block wrapper;
+  # every actor MLP remains rematerialized. The old smoke-era behavior
+  # disabled remat for both copies and made a 6,144-token 8B
+  # completion-gradient executable request 73.37 GiB per v5p chip.
   config.remat_config = model_lib.RematConfig.BLOCK
   logger.info('[model] actor_remat=%s', config.remat_config.name)
+  if (
+      config.decoder_attention_backend
+      == decoder_attention.DECODER_ATTENTION_BACKEND_SPLASH
+  ):
+    logger.info(
+        '[model] decoder_attention_remat_policy=%s',
+        decoder_attention.DECODER_ATTENTION_REMAT_POLICY,
+    )
 
   # Keep every process in the same initialization phase. In particular,
   # create_model_from_safe_tensors() internally enters multihost assertions;
@@ -728,6 +739,12 @@ def main():
           ),
           'decoder_attention_semantics': (
               decoder_attention.DECODER_ATTENTION_SEMANTICS
+          ),
+          'decoder_attention_remat_policy': (
+              decoder_attention.DECODER_ATTENTION_REMAT_POLICY
+              if config.decoder_attention_backend
+              == decoder_attention.DECODER_ATTENTION_BACKEND_SPLASH
+              else config.remat_config.name
           ),
           'actor_vision_padding_semantics': (
               runtime_lib.ACTOR_VISION_PADDING_SEMANTICS

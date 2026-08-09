@@ -897,14 +897,23 @@ class Attention(nnx.Module):
       cache: LayerCache | None,
       attn_mask: jaxtyping.Array | None,
   ) -> tuple[LayerCache | None, jaxtyping.Array]:
-    if self.config.remat_config == RematConfig.BLOCK:
+    if (
+        self.config.remat_config == RematConfig.BLOCK
+        and self.config.decoder_attention_backend
+        != decoder_attention.DECODER_ATTENTION_BACKEND_SPLASH
+    ):
       # nnx.remat needs to be applied to the unbound function and take self
       # as the first argument.
       return nnx.remat(self.block.__func__)(
           self, x, segment_pos, cache, attn_mask
       )
-    else:
-      return self.block(x, segment_pos, cache, attn_mask)
+    # When Splash is selected, JAX 0.9.2 cannot lower shard_map nested inside
+    # remat: eager execution asserts on a manual HLO sharding and outer
+    # nnx.jit leaks a ShardMapTracer. Splash already supplies its own
+    # memory-bounded custom VJP, so keep the surrounding attention projections
+    # outside remat while retaining BLOCK remat for every MLP. The production
+    # completion-gradient memory probe validates the resulting footprint.
+    return self.block(x, segment_pos, cache, attn_mask)
 
   @property
   def head_dim(self):

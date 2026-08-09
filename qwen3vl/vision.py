@@ -36,7 +36,9 @@ def rotate_half(x: jax.Array) -> jax.Array:
 
 
 _VISION_SPLASH_BLOCK_SIZE = 128
-VISION_ATTENTION_SEMANTICS = 'tpu-splash-shard-map-segmented-full-v3'
+VISION_ATTENTION_SEMANTICS = (
+    'tpu-splash-batched-fsdp-shard-map-segmented-full-v4'
+)
 
 
 @functools.lru_cache(maxsize=32)

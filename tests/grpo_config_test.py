@@ -722,6 +722,7 @@ def test_manifest_captures_all_behavior_changing_vanilla_settings() -> None:
       "'replicate_prompts': CONFIG.replicate_prompts",
       "'overfit': OVERFIT",
       "'stable_parity_math': config.stable_parity_math",
+      "'decoder_attention_remat_policy': (",
       "'optimizer_updates_per_rollout':",
       "'rollout_num_splits': rollout_num_splits",
       "'logical_train_splits': num_splits",
