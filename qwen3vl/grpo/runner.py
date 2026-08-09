@@ -369,31 +369,25 @@ def _run_completion_grad_memory_probe(
             ),
         }
         started = time.perf_counter()
-        loss, _, grads = training.completion_grad_step(
-            model,
-            **common_kwargs,
-            old_per_token_logps=old_logps,
-            ref_per_token_logps=None,
-            clip_eps_low=CLIP_EPS_LOW,
-            clip_eps_high=CLIP_EPS_HIGH,
-            clip_ratio_c=CLIP_RATIO_C,
-            kl_coeff=KL_COEFF,
-            loss_agg_mode=LOSS_AGG_MODE,
-            log_metrics=True,
-        )
-        accumulated_grads = (
-            grads
-            if accumulated_grads is None
-            else jax.tree.map(
-                lambda accumulated, current: accumulated + current,
+        loss, _, accumulated_grads = (
+            training.completion_grad_accumulate_step(
+                model,
                 accumulated_grads,
-                grads,
+                loss_scale=1.0,
+                **common_kwargs,
+                old_per_token_logps=old_logps,
+                ref_per_token_logps=None,
+                clip_eps_low=CLIP_EPS_LOW,
+                clip_eps_high=CLIP_EPS_HIGH,
+                clip_ratio_c=CLIP_RATIO_C,
+                kl_coeff=KL_COEFF,
+                loss_agg_mode=LOSS_AGG_MODE,
+                log_metrics=True,
             )
         )
         grad_norm = training.gradient_norm(accumulated_grads)
         runtime_lib.block_until_ready({
             'loss': loss,
-            'grads': grads,
             'accumulated_grads': accumulated_grads,
             'grad_norm': grad_norm,
         })
@@ -415,7 +409,6 @@ def _run_completion_grad_memory_probe(
             jax.process_index(),
             jax.process_count(),
         )
-        del grads
     return accumulated_grads
 
   accumulated_grads = None
@@ -1565,25 +1558,27 @@ def main():
             local_entropy_stats['completion_count'] += int(
                 np.asarray(e.completion_mask).shape[0]
             )
-          micro_loss, micro_aux, micro_grads = training.completion_grad_step(
-              model,
-              **common_kwargs,
-              old_per_token_logps=micro.get('old_logps'),
-              ref_per_token_logps=micro.get('ref_logps'),
-              clip_eps_low=CLIP_EPS_LOW,
-              clip_eps_high=CLIP_EPS_HIGH,
-              clip_ratio_c=CLIP_RATIO_C,
-              kl_coeff=KL_COEFF,
-              loss_agg_mode=LOSS_AGG_MODE,
-              # The vanilla finite-update gate consumes ratio extrema even
-              # when W&B is disabled.
-              log_metrics=(WANDB_ENABLED or ROLLOUT_ENGINE == 'vanilla'),
-          )
           loss_scale = micro['loss_scale']
-          scaled_grads = jax.tree.map(
-              lambda gradient: gradient * loss_scale, micro_grads
-          )
           if GRADIENT_DIAGNOSTICS_ENABLED:
+            micro_loss, micro_aux, micro_grads = (
+                training.completion_grad_step(
+                    model,
+                    **common_kwargs,
+                    old_per_token_logps=micro.get('old_logps'),
+                    ref_per_token_logps=micro.get('ref_logps'),
+                    clip_eps_low=CLIP_EPS_LOW,
+                    clip_eps_high=CLIP_EPS_HIGH,
+                    clip_ratio_c=CLIP_RATIO_C,
+                    kl_coeff=KL_COEFF,
+                    loss_agg_mode=LOSS_AGG_MODE,
+                    log_metrics=(
+                        WANDB_ENABLED or ROLLOUT_ENGINE == 'vanilla'
+                    ),
+                )
+            )
+            scaled_grads = jax.tree.map(
+                lambda gradient: gradient * loss_scale, micro_grads
+            )
             prompt_index = int(micro['prompt_index'])
             prompt_scaled_grads = jax.tree.map(
                 lambda gradient: gradient * micro['prompt_loss_scale'],
@@ -1630,15 +1625,36 @@ def main():
               prompt_grad_accumulator = None
               prompt_global_loss_scale = 0.0
               prompt_completion_token_count = 0
-          logical_grads = (
-              scaled_grads
-              if logical_grads is None
-              else jax.tree.map(
-                  lambda accumulated, current: accumulated + current,
-                  logical_grads,
-                  scaled_grads,
-              )
-          )
+            logical_grads = (
+                scaled_grads
+                if logical_grads is None
+                else jax.tree.map(
+                    lambda accumulated, current: accumulated + current,
+                    logical_grads,
+                    scaled_grads,
+                )
+            )
+          else:
+            micro_loss, micro_aux, logical_grads = (
+                training.completion_grad_accumulate_step(
+                    model,
+                    logical_grads,
+                    loss_scale=loss_scale,
+                    **common_kwargs,
+                    old_per_token_logps=micro.get('old_logps'),
+                    ref_per_token_logps=micro.get('ref_logps'),
+                    clip_eps_low=CLIP_EPS_LOW,
+                    clip_eps_high=CLIP_EPS_HIGH,
+                    clip_ratio_c=CLIP_RATIO_C,
+                    kl_coeff=KL_COEFF,
+                    loss_agg_mode=LOSS_AGG_MODE,
+                    # The vanilla finite-update gate consumes ratio extrema
+                    # even when W&B is disabled.
+                    log_metrics=(
+                        WANDB_ENABLED or ROLLOUT_ENGINE == 'vanilla'
+                    ),
+                )
+            )
           logical_loss = logical_loss + micro_loss * loss_scale
           logical_aux = tracking.merge_objective_aux(
               logical_aux, micro_aux, loss_scale

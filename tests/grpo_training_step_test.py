@@ -76,23 +76,15 @@ def test_weighted_completion_microbatches_match_unsplit_optimizer_update() -> No
 
   accumulated_grads = None
   for row in range(2):
-    _, _, grads = training.completion_grad_step(
+    _, _, accumulated_grads = training.completion_grad_accumulate_step(
         split_model,
+        accumulated_grads,
+        loss_scale=0.5,
         **_inputs(slice(row, row + 1)),
         clip_eps_low=0.2,
         clip_eps_high=0.2,
         kl_coeff=0.0,
         loss_agg_mode='sequence-mean-token-mean',
-    )
-    grads = jax.tree.map(lambda value: value * 0.5, grads)
-    accumulated_grads = (
-        grads
-        if accumulated_grads is None
-        else jax.tree.map(
-            lambda accumulated, current: accumulated + current,
-            accumulated_grads,
-            grads,
-        )
     )
   training.apply_completion_grads(
       split_model, split_optimizer, accumulated_grads

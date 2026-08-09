@@ -399,6 +399,74 @@ completion_grad_step = nnx.jit(
 )
 
 
+def _completion_grad_accumulate_step_impl(
+    model,
+    gradient_accumulator,
+    loss_scale,
+    input_tokens,
+    positions,
+    pixel_values,
+    vision_grid,
+    padding_mask,
+    completion_mask,
+    advantages,
+    old_per_token_logps=None,
+    ref_per_token_logps=None,
+    clip_eps_low=0.2,
+    clip_eps_high=0.2,
+    clip_ratio_c=None,
+    kl_coeff=0.0,
+    loss_agg_mode='sequence-mean-token-mean',
+    log_metrics=False,
+):
+  """Compute and accumulate one scaled microbatch gradient in one program.
+
+  Donating a non-empty accumulator lets XLA alias the returned gradient tree
+  to its input buffers. Long-sequence GRPO therefore does not need a second
+  full gradient tree resident beside the prior microbatch accumulator while
+  loading and executing the next backward program.
+  """
+  loss, aux, grads = _completion_grad_step_impl(
+      model,
+      input_tokens,
+      positions,
+      pixel_values,
+      vision_grid,
+      padding_mask,
+      completion_mask,
+      advantages,
+      old_per_token_logps,
+      ref_per_token_logps,
+      clip_eps_low,
+      clip_eps_high,
+      clip_ratio_c,
+      kl_coeff,
+      loss_agg_mode,
+      log_metrics,
+  )
+  scaled_grads = jax.tree.map(
+      lambda gradient: gradient * loss_scale, grads
+  )
+  if gradient_accumulator is None:
+    return loss, aux, scaled_grads
+  return loss, aux, jax.tree.map(
+      lambda accumulated, current: accumulated + current,
+      gradient_accumulator,
+      scaled_grads,
+  )
+
+
+completion_grad_accumulate_step = nnx.jit(
+    _completion_grad_accumulate_step_impl,
+    donate_argnames=('gradient_accumulator',),
+    static_argnames=(
+        'clip_eps_low', 'clip_eps_high', 'clip_ratio_c', 'kl_coeff',
+        'loss_agg_mode',
+        'log_metrics',
+    ),
+)
+
+
 def _apply_completion_grads_impl(model, optimizer, grads):
   grad_norm = optax.global_norm(grads)
   optimizer.update(model, grads)
