@@ -36,7 +36,7 @@ def rotate_half(x: jax.Array) -> jax.Array:
 
 
 _VISION_SPLASH_BLOCK_SIZE = 128
-VISION_ATTENTION_SEMANTICS = 'tpu-splash-shard-map-segmented-full-v2'
+VISION_ATTENTION_SEMANTICS = 'tpu-splash-shard-map-segmented-full-v3'
 
 
 @functools.lru_cache(maxsize=32)
@@ -106,6 +106,42 @@ def _vision_splash_shard_map(
   )
 
 
+@functools.lru_cache(maxsize=16)
+def _vision_splash_single_device_mesh(device: jax.Device) -> jax.sharding.Mesh:
+  """Create a shard-map boundary even for an otherwise unmeshed call."""
+  return jax.sharding.Mesh(
+      np.asarray([device], dtype=object), ('splash',)
+  )
+
+
+def _vision_splash_execution_mesh(
+    value: jax.Array,
+) -> jax.sharding.Mesh | jax.sharding.AbstractMesh:
+  """Resolve the mesh that would otherwise auto-partition Splash.
+
+  Actor calls use ``jax.set_mesh`` and expose an abstract mesh directly.
+  Vanilla rollout is eager, but its arrays retain the four-device local FSDP
+  ``NamedSharding`` even though ``get_abstract_mesh()`` is empty.  Recovering
+  that array mesh is essential: calling Mosaic directly in that situation
+  asks GSPMD to partition the kernel and fails during lowering.
+  """
+  mesh = jax.sharding.get_abstract_mesh()
+  if not mesh.empty:
+    return mesh
+
+  sharding = getattr(value, 'sharding', None)
+  array_mesh = getattr(sharding, 'mesh', None)
+  if array_mesh is not None and not array_mesh.empty:
+    return array_mesh
+
+  device_set = getattr(sharding, 'device_set', ())
+  if len(device_set) == 1:
+    device = next(iter(device_set))
+  else:
+    device = jax.local_devices()[0]
+  return _vision_splash_single_device_mesh(device)
+
+
 def _segment_ids_from_cu_seqlens(
     cu_seqlens: jax.Array, sequence_length: int
 ) -> jax.Array:
@@ -149,15 +185,10 @@ def _splash_vision_attention(
       cu_seqlens, padded_length
   )
   q = q * jnp.asarray(scale, dtype=q.dtype)
-  mesh = jax.sharding.get_abstract_mesh()
-  if mesh.empty:
-    out = _local_splash_vision_attention(
-        q, k, v, segment_ids, interpret=interpret
-    )
-  else:
-    out = _vision_splash_shard_map(
-        mesh, interpret=interpret
-    )(q, k, v, segment_ids)
+  mesh = _vision_splash_execution_mesh(q)
+  out = _vision_splash_shard_map(
+      mesh, interpret=interpret
+  )(q, k, v, segment_ids)
   return out[:, :sequence_length, :]
 
 

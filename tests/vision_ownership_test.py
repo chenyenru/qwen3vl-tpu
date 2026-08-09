@@ -200,6 +200,34 @@ def test_splash_vision_attention_runs_inside_active_mesh() -> None:
   assert bool(jnp.all(jnp.isfinite(output)))
 
 
+def test_splash_recovers_named_sharding_mesh_without_active_mesh() -> None:
+  devices = np.asarray(jax.devices()[:1], dtype=object).reshape((1, 1))
+  mesh = jax.sharding.Mesh(devices, ('fsdp', 'tp'))
+  sharding = jax.sharding.NamedSharding(
+      mesh, jax.sharding.PartitionSpec()
+  )
+  q = jax.device_put(
+      jnp.ones((1, 103, 8), dtype=jnp.bfloat16), sharding
+  )
+
+  assert jax.sharding.get_abstract_mesh().empty
+  assert (
+      vision._vision_splash_execution_mesh(q)  # pylint: disable=protected-access
+      == mesh
+  )
+  output = vision._splash_vision_attention(  # pylint: disable=protected-access
+      q,
+      q,
+      q,
+      jnp.asarray([0, 67, 103], dtype=jnp.int32),
+      scale=8**-0.5,
+      interpret=True,
+  )
+
+  assert output.shape == q.shape
+  assert bool(jnp.all(jnp.isfinite(output)))
+
+
 def test_splash_vmap_preserves_fsdp_owner_axis() -> None:
   devices = np.asarray(jax.devices()[:1], dtype=object).reshape((1, 1))
   mesh = jax.sharding.Mesh(devices, ('fsdp', 'tp'))
