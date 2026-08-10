@@ -166,7 +166,6 @@ def _run_completion_grad_memory_probe(
     model: Any,
     optimizer: nnx.Optimizer,
     rollout: Any,
-    rollout_model: Any,
     rollout_config: Any,
     processor: Any,
     mesh: jax.sharding.Mesh,
@@ -181,7 +180,7 @@ def _run_completion_grad_memory_probe(
   caches. One warm optimizer call loads the production apply executable; the
   process exits after the diagnostic and saves no model or optimizer state.
   """
-  if ROLLOUT_ENGINE != 'vanilla' or rollout_model is None:
+  if ROLLOUT_ENGINE != 'vanilla':
     raise ValueError(
         'QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE currently requires the '
         'vanilla rollout engine and its resident rollout-model copy.'
@@ -194,7 +193,7 @@ def _run_completion_grad_memory_probe(
     raise RuntimeError(
         'Completion-gradient memory probe requires actor BLOCK remat.'
     )
-  if rollout_model.config.remat_config != model_lib.RematConfig.NONE:
+  if rollout.model_config.remat_config != model_lib.RematConfig.NONE:
     raise RuntimeError(
         'Completion-gradient memory probe requires rollout remat NONE.'
     )
@@ -276,7 +275,7 @@ def _run_completion_grad_memory_probe(
       warm_buckets,
       probe_buckets,
       model.config.remat_config.name,
-      rollout_model.config.remat_config.name,
+      rollout.model_config.remat_config.name,
   )
   runtime_lib.block_until_ready(nnx.state(optimizer))
   show_hbm_usage()
@@ -438,7 +437,7 @@ def _run_completion_grad_memory_probe(
     actor_params = nnx.state(model, nnx.Param)
     runtime_lib.block_until_ready(actor_params)
     rollout.sync_from_actor(actor_params)
-    runtime_lib.block_until_ready(nnx.state(rollout_model, nnx.Param))
+    runtime_lib.block_until_ready(rollout.parameter_state())
     logger.info(
         '[grad-memory-probe] actor-to-rollout synchronization warmed '
         'proc=%d/%d',
@@ -850,6 +849,16 @@ def main():
       )
     return
 
+  # The vanilla sampler owns the live rollout Variables. A merged NNX model
+  # held across sync_from_actor() would retain the replaced Variables and keep
+  # a complete stale rollout copy resident beside the actor. Diagnostics above
+  # may need a concrete model, but normal training and the HBM probe must drop
+  # that external owner before the first synchronization.
+  if ROLLOUT_ENGINE == 'vanilla':
+    if rollout_model is None:
+      raise RuntimeError('Vanilla rollout engine did not provide its model.')
+    rollout_model = None
+
   # --- Optimizer and full-state resume.
   optimizer, lr_fn = training.create_optimizer(model, mesh, CONFIG)
   total_updates = 0
@@ -880,7 +889,7 @@ def main():
     runtime_lib.block_until_ready(actor_params)
     rollout.sync_from_actor(actor_params)
     if ROLLOUT_ENGINE != 'vllm':
-      runtime_lib.block_until_ready(nnx.state(rollout_model, nnx.Param))
+      runtime_lib.block_until_ready(rollout.parameter_state())
 
   # --- Dataset ---
   data_iter = iter(data_lib.create_dataset(CONFIG))
@@ -889,7 +898,6 @@ def main():
         model=model,
         optimizer=optimizer,
         rollout=rollout,
-        rollout_model=rollout_model,
         rollout_config=rollout_config,
         processor=processor,
         mesh=mesh,
@@ -1853,7 +1861,7 @@ def main():
     # Ensure rollout weights are ready before the next generation step.
     logger.info('[step %d] draining train work', step)
     if ROLLOUT_ENGINE != 'vllm':
-      runtime_lib.block_until_ready(nnx.state(rollout_model, nnx.Param))
+      runtime_lib.block_until_ready(rollout.parameter_state())
     local_sync_sec = time.perf_counter() - sync_start
     local_total_step_sec = time.perf_counter() - outer_step_start
     host_timings = runtime_lib.gather_post_sync_timings(CONFIG, step, {

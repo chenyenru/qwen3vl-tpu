@@ -53,6 +53,8 @@ class _FakeSampler:
     del model, cache_size
     self._processor = processor
     self.last_kwargs = None
+    self._config = types.SimpleNamespace(remat_config='NONE')
+    self._model_state = {'owned': object()}
     self._flattened_model_state = ()
     self._model_graphdef = None
     self._model = object()  # opaque; only identity checked
@@ -125,6 +127,11 @@ class RolloutTest(unittest.TestCase):
     np.testing.assert_array_equal(
         out.left_padded_prompt_tokens[0], [0, 0, 0, 0, 0, 1, 2, 3]
     )
+
+  def test_readiness_accessors_do_not_materialize_a_model(self):
+    rollout = self._make()
+    self.assertIs(rollout.model_config, rollout._sampler._config)
+    self.assertIs(rollout.parameter_state(), rollout._sampler._model_state)
 
   def test_generate_rejects_prompts_longer_than_max(self):
     r = self._make()

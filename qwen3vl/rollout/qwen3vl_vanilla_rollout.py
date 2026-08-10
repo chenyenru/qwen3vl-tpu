@@ -380,6 +380,21 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
   def sync_from_actor(self, actor_params: jaxtyping.PyTree) -> None:
     self.update_params(actor_params, filter_types=nnx.Param)
 
+  @property
+  def model_config(self) -> model_lib.ModelConfig:
+    """Return rollout configuration without materializing a model owner."""
+    return self._sampler._config  # pylint: disable=protected-access
+
+  def parameter_state(self) -> jaxtyping.PyTree:
+    """Return the sampler-owned parameter state for readiness checks.
+
+    Holding ``model()`` across ``sync_from_actor`` retains its old Variables
+    after the sampler replaces its state, leaving a complete stale rollout
+    copy resident on TPU. Callers that only need to drain the current weights
+    must use this accessor instead of keeping a merged model alive.
+    """
+    return self._sampler._model_state  # pylint: disable=protected-access
+
   def pad_id(self) -> int:
     tok = self._processor.tokenizer
     return tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id

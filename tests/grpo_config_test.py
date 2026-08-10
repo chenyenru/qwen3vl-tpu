@@ -690,6 +690,15 @@ def test_multi_update_rollout_caches_behavior_policy_logps() -> None:
   assert sampled < first_update
 
 
+def test_vanilla_sync_does_not_retain_a_stale_rollout_model() -> None:
+  source = (_REPO_ROOT / 'qwen3vl' / 'grpo' / 'runner.py').read_text()
+  diagnostic_end = source.index("  # --- Optimizer and full-state resume.")
+  normal_setup = source[:diagnostic_end]
+  assert 'rollout_model = None' in normal_setup
+  assert 'runtime_lib.block_until_ready(rollout.parameter_state())' in source
+  assert 'nnx.state(rollout_model, nnx.Param)' not in source
+
+
 def test_vanilla_behavior_logps_are_requested_and_never_recomputed() -> None:
   runtime_source = (
       _REPO_ROOT / 'qwen3vl' / 'grpo' / 'runtime.py'
