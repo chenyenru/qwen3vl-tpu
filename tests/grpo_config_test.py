@@ -699,6 +699,31 @@ def test_vanilla_sync_does_not_retain_a_stale_rollout_model() -> None:
   assert 'nnx.state(rollout_model, nnx.Param)' not in source
 
 
+def test_vanilla_rollout_buffers_are_released_before_actor_collectives() -> None:
+  source = (_REPO_ROOT / 'qwen3vl' / 'grpo' / 'runner.py').read_text()
+  post_rollout = source.index(
+      'local_barrier_sec = runtime_lib.post_rollout_barrier(CONFIG, step)'
+  )
+  release = source.index(
+      'rollout.release_parameter_buffers()', post_rollout
+  )
+  first_actor_collective = source.index(
+      'multihost_utils.process_allgather(local_len)', release
+  )
+  assert post_rollout < release < first_actor_collective
+
+  probe_sync = source.index(
+      "'[grad-memory-probe] actor-to-rollout synchronization warmed '"
+  )
+  probe_release = source.index(
+      'rollout.release_parameter_buffers()', probe_sync
+  )
+  strict_phase = source.index(
+      'step_two_prepared = prepare_old_logps(step_two_buckets)', probe_release
+  )
+  assert probe_sync < probe_release < strict_phase
+
+
 def test_vanilla_behavior_logps_are_requested_and_never_recomputed() -> None:
   runtime_source = (
       _REPO_ROOT / 'qwen3vl' / 'grpo' / 'runtime.py'

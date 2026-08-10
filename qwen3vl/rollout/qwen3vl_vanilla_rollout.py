@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import functools
 import dataclasses
+import gc
 import hashlib
 import logging
 import operator
@@ -81,6 +82,7 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
     self._sampler = qwen3vl_sampler_lib.Qwen3VLSampler(
         model, processor, cache_size=cache_size
     )
+    self._parameters_released = False
     self._processor = processor
     self._pending_images: Sequence[Any] | None = None
     self.seed_is_process_local = False
@@ -181,6 +183,11 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
       **kwargs,
   ) -> base_rollout.RolloutOutput:
     """Generate completions for ``prompts``, optionally with images."""
+    if self._parameters_released:
+      raise RuntimeError(
+          'Vanilla rollout parameters were released for actor training. '
+          'Call sync_from_actor() before the next generation.'
+      )
     rollout_start = time.perf_counter()
     logger.info(
         '[rollout] proc=%d stage=generate_start prompts=%d max_tokens=%d',
@@ -345,8 +352,14 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
   ) -> None:
     if filter_types is not None:
       dst_params = nnx.state(self.model(), filter_types)
+      dst_shardings = jax.tree.map(
+          lambda value: value.sharding,
+          dst_params,
+      )
       gathered_params = _gather_non_addressable_params(params)
-      resharded_params = reshard.reshard_pytree(gathered_params, dst_params)
+      resharded_params = reshard.reshard_pytree(
+          gathered_params, dst_shardings
+      )
     else:
       resharded_params = params
     flat_new_params, _ = utils.to_flat_dict(resharded_params)
@@ -379,6 +392,58 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
 
   def sync_from_actor(self, actor_params: jaxtyping.PyTree) -> None:
     self.update_params(actor_params, filter_types=nnx.Param)
+    self._parameters_released = False
+
+  @property
+  def parameters_released(self) -> bool:
+    return self._parameters_released
+
+  def release_parameter_buffers(self) -> int:
+    """Replace rollout device buffers with sharding-preserving abstracts.
+
+    Vanilla generation and actor training are sequential. Once generation is
+    fully drained, the old rollout weights are not used again: the next
+    rollout must receive the newly updated actor weights. Keeping those old
+    BF16 buffers resident during the long-sequence backward wastes several
+    GiB per TPU. ShapeDtypeStruct retains the exact destination sharding that
+    ``sync_from_actor`` needs without retaining any device allocation.
+
+    Returns:
+      The total bytes released across addressable parameter shards.
+    """
+    if self._parameters_released:
+      raise RuntimeError('Vanilla rollout parameters are already released.')
+    parameter_state = self._sampler._model_state  # pylint: disable=protected-access
+    parameter_arrays = [
+        value for value in jax.tree.leaves(parameter_state)
+        if isinstance(value, jax.Array)
+    ]
+    addressable_bytes = sum(
+        shard.data.nbytes
+        for value in parameter_arrays
+        for shard in value.addressable_shards
+    )
+
+    def _abstract(value: Any) -> Any:
+      if not isinstance(value, jax.Array):
+        return value
+      return jax.ShapeDtypeStruct(
+          value.shape,
+          value.dtype,
+          sharding=value.sharding,
+      )
+
+    abstract_state = jax.tree.map(_abstract, parameter_state)
+    self._sampler._model_state = abstract_state  # pylint: disable=protected-access
+    self._sampler._flattened_model_state = jax.tree.leaves(  # pylint: disable=protected-access
+        abstract_state,
+        is_leaf=lambda x: isinstance(x, nnx.Variable),
+    )
+    self._parameters_released = True
+    del parameter_arrays
+    del parameter_state
+    gc.collect()
+    return addressable_bytes
 
   @property
   def model_config(self) -> model_lib.ModelConfig:

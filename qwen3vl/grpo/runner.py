@@ -444,6 +444,14 @@ def _run_completion_grad_memory_probe(
         jax.process_index(),
         jax.process_count(),
     )
+    released_rollout_bytes = rollout.release_parameter_buffers()
+    logger.info(
+        '[grad-memory-probe] rollout parameter buffers released bytes=%d '
+        'proc=%d/%d',
+        released_rollout_bytes,
+        jax.process_index(),
+        jax.process_count(),
+    )
 
   runtime_lib.host_barrier(CONFIG, 'grad_memory_probe_before_targets')
   # Recreate the step-2 live state: behavior log-probabilities for every
@@ -1042,6 +1050,21 @@ def main():
         jax.process_count(),
     )
     local_barrier_sec = runtime_lib.post_rollout_barrier(CONFIG, step)
+
+    # Generation and actor training are sequential. The behavior logps and
+    # generated tokens have been drained to host above, and every host has
+    # exited rollout at this barrier. Release the old local rollout weights
+    # before the first actor collective; sync_from_actor() rehydrates the
+    # sampler with updated weights after all optimizer updates below.
+    if ROLLOUT_ENGINE == 'vanilla':
+      released_rollout_bytes = rollout.release_parameter_buffers()
+      logger.info(
+          '[step %d] released rollout parameter buffers bytes=%d proc=%d/%d',
+          step,
+          released_rollout_bytes,
+          jax.process_index(),
+          jax.process_count(),
+      )
 
     logger.info(
         '[step %d] all hosts completed rollout; local_rollout_sec=%.2f',

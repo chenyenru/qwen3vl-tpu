@@ -22,6 +22,9 @@ import types
 import unittest
 from unittest import mock
 
+from flax import nnx
+import jax
+import jax.numpy as jnp
 import numpy as np
 
 # We import the module under test after defining the stubs so that
@@ -81,6 +84,30 @@ class _FakeSampler:
     }
 
 
+class _TinyModel(nnx.Module):
+
+  def __init__(self, value):
+    self.config = types.SimpleNamespace(remat_config='NONE')
+    self.w = nnx.Param(jnp.asarray(value, dtype=jnp.bfloat16))
+
+
+class _LifecycleSampler:
+
+  def __init__(self, model, processor, cache_size):
+    del cache_size
+    self._processor = processor
+    self._config = model.config
+    self._model_graphdef = nnx.graphdef(model)
+    self._model_state = nnx.variables(model)
+    self._flattened_model_state = jax.tree.leaves(
+        self._model_state, is_leaf=lambda x: isinstance(x, nnx.Variable)
+    )
+
+  @property
+  def _model(self):
+    return nnx.merge(self._model_graphdef, self._flattened_model_state)
+
+
 class RolloutTest(unittest.TestCase):
 
   def _make(self):
@@ -132,6 +159,41 @@ class RolloutTest(unittest.TestCase):
     rollout = self._make()
     self.assertIs(rollout.model_config, rollout._sampler._config)
     self.assertIs(rollout.parameter_state(), rollout._sampler._model_state)
+
+  def test_release_and_sync_rehydrate_exact_rollout_parameters(self):
+    with mock.patch.object(
+        rollout_lib.qwen3vl_sampler_lib,
+        'Qwen3VLSampler',
+        _LifecycleSampler,
+    ):
+      rollout = rollout_lib.Qwen3VLVanillaRollout(
+          model=_TinyModel([1, 2, 3]),
+          processor=_FakeProcessor(),
+          cache_config_or_size=8,
+      )
+    released_bytes = rollout.release_parameter_buffers()
+    self.assertGreater(released_bytes, 0)
+    self.assertTrue(rollout.parameters_released)
+    self.assertTrue(all(
+        isinstance(value, jax.ShapeDtypeStruct)
+        for value in jax.tree.leaves(rollout.parameter_state())
+    ))
+    with self.assertRaisesRegex(RuntimeError, 'released for actor training'):
+      rollout.generate(
+          prompts=['p'],
+          rollout_config=base_rollout.RolloutConfig(
+              max_tokens_to_generate=1,
+              max_prompt_length=1,
+              temperature=0.0,
+          ),
+      )
+
+    actor = _TinyModel([4, 5, 6])
+    rollout.sync_from_actor(nnx.state(actor, nnx.Param))
+    self.assertFalse(rollout.parameters_released)
+    np.testing.assert_array_equal(
+        np.asarray(rollout.model().w), np.asarray([4, 5, 6])
+    )
 
   def test_generate_rejects_prompts_longer_than_max(self):
     r = self._make()
