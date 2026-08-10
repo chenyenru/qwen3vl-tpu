@@ -195,19 +195,19 @@ def test_final_norm_remat_preserves_output_and_parameter_gradients() -> None:
   rematerialized.final_norm.w[...] = norm_weight
   hidden = jnp.arange(24, dtype=jnp.float32).reshape(2, 3, 4) / 19
 
-  def loss_fn(policy, *, remat):
+  def loss_fn(norm, *, remat):
     if remat:
-      output = nnx.remat(policy.final_norm_block.__func__)(policy, hidden)
+      output = nnx.remat(norm.__call__.__func__)(norm, hidden)
     else:
-      output = policy.final_norm_block(hidden)
+      output = norm(hidden)
     return jnp.sum(jnp.square(output)), output
 
   (plain_loss, plain_output), plain_grads = nnx.value_and_grad(
-      lambda policy: loss_fn(policy, remat=False), has_aux=True
-  )(plain)
+      lambda norm: loss_fn(norm, remat=False), has_aux=True
+  )(plain.final_norm)
   (remat_loss, remat_output), remat_grads = nnx.value_and_grad(
-      lambda policy: loss_fn(policy, remat=True), has_aux=True
-  )(rematerialized)
+      lambda norm: loss_fn(norm, remat=True), has_aux=True
+  )(rematerialized.final_norm)
 
   np.testing.assert_allclose(remat_output, plain_output, rtol=1e-6, atol=1e-6)
   np.testing.assert_allclose(remat_loss, plain_loss, rtol=1e-6, atol=1e-6)
