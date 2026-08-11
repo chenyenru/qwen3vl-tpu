@@ -7,6 +7,7 @@ import json
 import sys
 import types
 
+import numpy as np
 import pytest
 
 from qwen3vl.grpo import config as config_lib
@@ -572,6 +573,49 @@ class _FakeCoordinationClient:
 
   def blocking_key_value_get(self, key, timeout_ms):
     return self.values[key]
+
+
+def test_multihost_wandb_metrics_use_coordination_service(monkeypatch) -> None:
+  config = config_lib.TrainerConfig.from_env({'QWEN3VL_RUN_ID': 'run'})
+  client = _FakeCoordinationClient()
+  peer = {
+      'train': {'shape': [1, 2], 'values': [[3.0, 4.0]]},
+      'reward': {'shape': [2], 'values': [0.3, 0.4]},
+  }
+  client.values['run_wandb_metrics_7_1'] = json.dumps(peer)
+  monkeypatch.setattr(runtime.jax, 'process_count', lambda: 2)
+  monkeypatch.setattr(runtime.jax, 'process_index', lambda: 0)
+  monkeypatch.setattr(runtime.jax_distributed.global_state, 'client', client)
+
+  gathered = runtime.gather_wandb_metrics(
+      config,
+      7,
+      {
+          'train': np.asarray([[1.0, 2.0]], dtype=np.float32),
+          'reward': np.asarray([0.1, 0.2], dtype=np.float32),
+      },
+  )
+
+  assert gathered is not None
+  np.testing.assert_allclose(
+      gathered['train'], [[[1.0, 2.0]], [[3.0, 4.0]]]
+  )
+  np.testing.assert_allclose(gathered['reward'], [[0.1, 0.2], [0.3, 0.4]])
+  assert client.barriers == [('run_wandb_metrics_7_ready', 1_800_000)]
+
+
+def test_nonprimary_wandb_metrics_return_after_barrier(monkeypatch) -> None:
+  config = config_lib.TrainerConfig.from_env({'QWEN3VL_RUN_ID': 'run'})
+  client = _FakeCoordinationClient()
+  monkeypatch.setattr(runtime.jax, 'process_count', lambda: 2)
+  monkeypatch.setattr(runtime.jax, 'process_index', lambda: 1)
+  monkeypatch.setattr(runtime.jax_distributed.global_state, 'client', client)
+
+  assert runtime.gather_wandb_metrics(
+      config, 3, {'value': np.asarray([1.0])}
+  ) is None
+  assert 'run_wandb_metrics_3_1' in client.values
+  assert client.barriers == [('run_wandb_metrics_3_ready', 1_800_000)]
 
 
 def test_primary_wandb_failure_is_published_to_all_hosts(monkeypatch) -> None:

@@ -1831,8 +1831,9 @@ def main():
     global_train_records = None
     gathered_metrics = None
     if WANDB_ENABLED:
-      # One aligned TPU collective after every host has finished all updates,
-      # before any host starts local rollout-model synchronization.
+      # Logging data stays off the TPU collective stream.  A device all-gather
+      # here can wedge behind asynchronous optimizer collectives before model
+      # synchronization; the coordination service is sufficient for metrics.
       local_payload = {
           'train': jnp.asarray(
               tracking.pack_train_records(local_train_records)
@@ -1865,8 +1866,11 @@ def main():
               local_entropy_stats['completion_count'],
           ], dtype=jnp.float32),
       }
-      gathered_metrics = multihost_utils.process_allgather(local_payload)
+      gathered_metrics = runtime_lib.gather_wandb_metrics(
+          CONFIG, step, local_payload
+      )
       if is_primary:
+        assert gathered_metrics is not None
         global_train_records = (
             tracking.aggregate_gathered_train_records(
                 gathered_metrics['train'], beta=KL_COEFF

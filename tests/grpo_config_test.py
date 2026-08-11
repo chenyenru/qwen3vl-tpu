@@ -826,6 +826,15 @@ def test_finite_gate_precedes_optimizer_mutation() -> None:
   assert gate < apply
 
 
+def test_wandb_metric_gather_stays_off_tpu_collective_stream() -> None:
+  source = (_REPO_ROOT / 'qwen3vl' / 'grpo' / 'runner.py').read_text()
+  payload = source.index("local_payload = {")
+  actor_state = source.index('actor_params = nnx.state', payload)
+  gather_region = source[payload:actor_state]
+  assert 'runtime_lib.gather_wandb_metrics(' in gather_region
+  assert 'process_allgather' not in gather_region
+
+
 def test_actor_training_keeps_block_rematerialization_enabled() -> None:
   source = (_REPO_ROOT / 'qwen3vl' / 'grpo' / 'runner.py').read_text()
   assert (

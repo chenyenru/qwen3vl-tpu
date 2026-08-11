@@ -1301,6 +1301,73 @@ def gather_post_sync_timings(
   ]
 
 
+def gather_wandb_metrics(
+    config: TrainerConfig, step: int, payload: dict[str, Any]
+) -> dict[str, np.ndarray] | None:
+  """Gather process-local logging data without a TPU collective.
+
+  The payload is used only for W&B aggregation.  Sending it through a device
+  ``process_allgather`` can wedge behind asynchronous model collectives after
+  an optimizer update.  Materialize it locally, then use the coordination
+  service so logging never enters the TPU program's collective stream.
+  """
+  block_until_ready(payload)
+  local = {name: np.asarray(value) for name, value in payload.items()}
+  if jax.process_count() == 1:
+    return {
+        name: np.expand_dims(value, axis=0) for name, value in local.items()
+    }
+
+  client = jax_distributed.global_state.client
+  if client is None:
+    raise RuntimeError('Multi-host W&B gather has no distributed client.')
+  timeout_ms = int(os.environ.get(
+      'QWEN3VL_POST_ROLLOUT_BARRIER_TIMEOUT_MS', '1800000'
+  ))
+  prefix = f'{config.run_id}_wandb_metrics_{step}'
+  encoded = {
+      name: {'shape': list(value.shape), 'values': value.tolist()}
+      for name, value in local.items()
+  }
+  client.key_value_set(
+      f'{prefix}_{jax.process_index()}',
+      json.dumps(encoded, separators=(',', ':'), allow_nan=True),
+  )
+  logger.info(
+      '[step %d] W&B host gather arrival proc=%d/%d',
+      step, jax.process_index(), jax.process_count(),
+  )
+  client.wait_at_barrier(f'{prefix}_ready', timeout_ms)
+  if jax.process_index() != 0:
+    return None
+
+  records = [
+      json.loads(client.blocking_key_value_get(f'{prefix}_{proc}', timeout_ms))
+      for proc in range(jax.process_count())
+  ]
+  expected_names = set(local)
+  gathered: dict[str, np.ndarray] = {}
+  for proc, record in enumerate(records):
+    if set(record) != expected_names:
+      raise RuntimeError(
+          f'W&B metric keys differ on process {proc}: '
+          f'{sorted(record)} != {sorted(expected_names)}.'
+      )
+  for name, expected in local.items():
+    values = []
+    for proc, record in enumerate(records):
+      shape = tuple(record[name]['shape'])
+      if shape != expected.shape:
+        raise RuntimeError(
+            f'W&B metric {name!r} shape differs on process {proc}: '
+            f'{shape} != {expected.shape}.'
+        )
+      values.append(np.asarray(record[name]['values']))
+    gathered[name] = np.stack(values, axis=0)
+  logger.info('[step %d] W&B host gather complete', step)
+  return gathered
+
+
 def start_rollout_heartbeat(step: int):
   """Periodically log while a rollout call remains active."""
   interval = int(os.environ.get('QWEN3VL_ROLLOUT_HEARTBEAT_SEC', '0'))
