@@ -564,6 +564,7 @@ class _FakeCoordinationClient:
     if status is not None:
       self.values['run_wandb_init_primary_status'] = json.dumps(status)
     self.barriers = []
+    self.deleted = []
 
   def key_value_set(self, key, value):
     self.values[key] = value
@@ -573,6 +574,10 @@ class _FakeCoordinationClient:
 
   def blocking_key_value_get(self, key, timeout_ms):
     return self.values[key]
+
+  def key_value_delete(self, key):
+    self.deleted.append(key)
+    self.values.pop(key, None)
 
 
 def test_multihost_wandb_metrics_use_coordination_service(monkeypatch) -> None:
@@ -602,6 +607,10 @@ def test_multihost_wandb_metrics_use_coordination_service(monkeypatch) -> None:
   )
   np.testing.assert_allclose(gathered['reward'], [[0.1, 0.2], [0.3, 0.4]])
   assert client.barriers == [('run_wandb_metrics_7_ready', 1_800_000)]
+  assert client.deleted == [
+      'run_wandb_metrics_7_0',
+      'run_wandb_metrics_7_1',
+  ]
 
 
 def test_nonprimary_wandb_metrics_return_after_barrier(monkeypatch) -> None:

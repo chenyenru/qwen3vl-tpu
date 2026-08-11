@@ -1341,31 +1341,39 @@ def gather_wandb_metrics(
   if jax.process_index() != 0:
     return None
 
-  records = [
-      json.loads(client.blocking_key_value_get(f'{prefix}_{proc}', timeout_ms))
-      for proc in range(jax.process_count())
-  ]
-  expected_names = set(local)
-  gathered: dict[str, np.ndarray] = {}
-  for proc, record in enumerate(records):
-    if set(record) != expected_names:
-      raise RuntimeError(
-          f'W&B metric keys differ on process {proc}: '
-          f'{sorted(record)} != {sorted(expected_names)}.'
-      )
-  for name, expected in local.items():
-    values = []
+  keys = [f'{prefix}_{proc}' for proc in range(jax.process_count())]
+  try:
+    records = [
+        json.loads(client.blocking_key_value_get(key, timeout_ms))
+        for key in keys
+    ]
+    expected_names = set(local)
+    gathered: dict[str, np.ndarray] = {}
     for proc, record in enumerate(records):
-      shape = tuple(record[name]['shape'])
-      if shape != expected.shape:
+      if set(record) != expected_names:
         raise RuntimeError(
-            f'W&B metric {name!r} shape differs on process {proc}: '
-            f'{shape} != {expected.shape}.'
+            f'W&B metric keys differ on process {proc}: '
+            f'{sorted(record)} != {sorted(expected_names)}.'
         )
-      values.append(np.asarray(record[name]['values']))
-    gathered[name] = np.stack(values, axis=0)
-  logger.info('[step %d] W&B host gather complete', step)
-  return gathered
+    for name, expected in local.items():
+      values = []
+      for proc, record in enumerate(records):
+        shape = tuple(record[name]['shape'])
+        if shape != expected.shape:
+          raise RuntimeError(
+              f'W&B metric {name!r} shape differs on process {proc}: '
+              f'{shape} != {expected.shape}.'
+          )
+        values.append(np.asarray(record[name]['values']))
+      gathered[name] = np.stack(values, axis=0)
+    logger.info('[step %d] W&B host gather complete', step)
+    return gathered
+  finally:
+    # The coordination service retains KV entries until explicitly deleted.
+    # Remove this rollout's payloads after process 0 has fetched them so a
+    # long run does not accumulate hundreds of megabytes of logging data.
+    for key in keys:
+      client.key_value_delete(key)
 
 
 def start_rollout_heartbeat(step: int):
