@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+import contextlib
 import hashlib
 import io
 import logging
@@ -167,6 +168,15 @@ def _local_device_ids() -> list[str]:
       str(getattr(device, 'id', getattr(device, 'device_kind', device)))
       for device in jax.local_devices()
   ]
+
+
+def _named_mesh_from_tree(tree) -> jax.sharding.Mesh | None:
+  """Return the first concrete NamedSharding mesh carried by ``tree``."""
+  for leaf in jax.tree.leaves(tree):
+    mesh = getattr(getattr(leaf, 'sharding', None), 'mesh', None)
+    if mesh is not None and not mesh.empty:
+      return mesh
+  return None
 
 
 def _categorical_per_row(
@@ -396,6 +406,7 @@ class Qwen3VLSampler:
     self._flattened_model_state = jax.tree.leaves(
         self._model_state, is_leaf=lambda x: isinstance(x, nnx.Variable)
     )
+    self._prefill_mesh = _named_mesh_from_tree(self._flattened_model_state)
     self._cache_size = cache_size
     self._config: model_lib.ModelConfig = model.config
     self._processor = processor
@@ -442,6 +453,16 @@ class Qwen3VLSampler:
         cache,
         attention_mask,
     )
+
+  def _run_compiled_prefill_model(self, *args):
+    """Execute compiled prefill with the host-local rollout mesh active."""
+    mesh_context = (
+        jax.set_mesh(self._prefill_mesh)
+        if self._prefill_mesh is not None
+        else contextlib.nullcontext()
+    )
+    with mesh_context:
+      return self._compiled_prefill_model_fn(*args)
 
   def _prefill(
       self,
@@ -690,7 +711,7 @@ class Qwen3VLSampler:
         pixels=_array_shape(pixel_values_jax),
     )
     try:
-      logits, cache = self._compiled_prefill_model_fn(
+      logits, cache = self._run_compiled_prefill_model(
           self._flattened_model_state,
           input_ids_jax,
           positions_3d,

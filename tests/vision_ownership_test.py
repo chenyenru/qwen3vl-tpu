@@ -504,6 +504,47 @@ def test_splash_cache_isolates_local_then_batched_actor_trace() -> None:
   assert bool(jnp.all(jnp.isfinite(actor_gradient)))
 
 
+def test_splash_prefill_jit_recovers_local_rollout_array_mesh() -> None:
+  if len(jax.devices()) < 2:
+    pytest.skip('requires a nontrivial local rollout mesh')
+  vision._vision_splash_kernel.cache_clear()  # pylint: disable=protected-access
+  vision._vision_splash_shard_map.cache_clear()  # pylint: disable=protected-access
+  mesh = jax.sharding.Mesh(
+      np.asarray(jax.devices()[:2], dtype=object).reshape((2, 1)),
+      ('fsdp', 'tp'),
+  )
+  replicated = jax.sharding.NamedSharding(
+      mesh, jax.sharding.PartitionSpec()
+  )
+  length = 103
+  q = jax.device_put(
+      jnp.ones((1, length, 8), dtype=jnp.bfloat16), replicated
+  )
+  cu_seqlens = jax.device_put(
+      jnp.asarray([0, 67, length], dtype=jnp.int32), replicated
+  )
+
+  @jax.jit
+  def prefill(query, segments):
+    return vision._splash_vision_attention(  # pylint: disable=protected-access
+        query,
+        query,
+        query,
+        segments,
+        scale=8**-0.5,
+        interpret=True,
+    )
+
+  with jax.set_mesh(mesh):
+    first = prefill(q, cu_seqlens)
+    second = prefill(q + jnp.asarray(1, q.dtype), cu_seqlens)
+
+  assert first.shape == q.shape
+  assert second.shape == q.shape
+  assert bool(jnp.all(jnp.isfinite(first)))
+  assert bool(jnp.all(jnp.isfinite(second)))
+
+
 def test_actor_vision_targets_bucket_host_divergent_images() -> None:
   # Micro-batch 0 is small on host 0 and large on host 1; micro-batch 1 is
   # the reverse. Every host must resolve the same non-FSDP width per call.

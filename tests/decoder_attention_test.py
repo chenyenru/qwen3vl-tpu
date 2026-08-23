@@ -192,6 +192,53 @@ def test_splash_uses_legacy_actor_mesh_with_globally_sharded_state() -> None:
   assert bool(jnp.all(jnp.isfinite(gradient)))
 
 
+def test_splash_prefill_jit_recovers_local_rollout_array_mesh() -> None:
+  if len(jax.devices()) < 2:
+    pytest.skip('requires a nontrivial local rollout mesh')
+  decoder._decoder_splash_kernel.cache_clear()
+  decoder._decoder_splash_shard_map.cache_clear()
+  query, key, value, mask = _inputs()
+  mesh = jax.sharding.Mesh(
+      np.asarray(jax.devices()[:2], dtype=object).reshape((2, 1)),
+      ('fsdp', 'tp'),
+  )
+  replicated = jax.sharding.NamedSharding(
+      mesh, jax.sharding.PartitionSpec()
+  )
+  query = jax.device_put(query[:1], replicated)
+  key = jax.device_put(key[:1], replicated)
+  value = jax.device_put(value[:1], replicated)
+  query_positions = jax.device_put(mask.query_positions[:1], replicated)
+  key_positions = jax.device_put(mask.key_positions[:1], replicated)
+  key_valid = jax.device_put(mask.key_valid[:1], replicated)
+
+  @jax.jit
+  def prefill(q, k, v, q_pos, k_pos, valid):
+    return decoder.splash_decoder_attention(
+        q,
+        k,
+        v,
+        decoder.DecoderAttentionMask(q_pos, k_pos, valid),
+        scale=128**-0.5,
+        batch_axis=None,
+        head_axis=None,
+        interpret=True,
+    )
+
+  with jax.set_mesh(mesh):
+    first = prefill(
+        query, key, value, query_positions, key_positions, key_valid
+    )
+    second = prefill(
+        query, key, value, query_positions + 1, key_positions, key_valid
+    )
+
+  assert first.shape == query.shape
+  assert second.shape == query.shape
+  assert bool(jnp.all(jnp.isfinite(first)))
+  assert bool(jnp.all(jnp.isfinite(second)))
+
+
 def test_splash_cache_does_not_capture_position_tracers() -> None:
   # CPU interpret mode reuses the same one-device mesh for eager custom-VJP
   # and outer-jit traces, unlike production where rollout and actor meshes are

@@ -67,7 +67,7 @@ def test_prefill_model_jit_is_reused_for_fixed_shapes() -> None:
 
   def run(token: int):
     tokens = jnp.full((1, 4), token, dtype=jnp.int32)
-    output = instance._compiled_prefill_model_fn(
+    output = instance._run_compiled_prefill_model(
         instance._flattened_model_state,
         tokens,
         positions,
@@ -84,6 +84,37 @@ def test_prefill_model_jit_is_reused_for_fixed_shapes() -> None:
   assert len(_PREFILL_MODEL_TRACES) == 1
   np.testing.assert_array_equal(first_logits, 6.0)
   np.testing.assert_array_equal(second_logits, 10.0)
+
+
+def test_prefill_model_activates_named_parameter_mesh() -> None:
+  if len(jax.devices()) < 2:
+    pytest.skip('requires a nontrivial local rollout mesh')
+  mesh = jax.sharding.Mesh(
+      np.asarray(jax.devices()[:2], dtype=object).reshape((2, 1)),
+      ('fsdp', 'tp'),
+  )
+  replicated = jax.sharding.NamedSharding(
+      mesh, jax.sharding.PartitionSpec()
+  )
+  model = _TinyPrefillModel()
+  model.scale[...] = jax.device_put(model.scale[...], replicated)
+  processor = types.SimpleNamespace(
+      tokenizer=types.SimpleNamespace(pad_token_id=0, eos_token_id=2)
+  )
+  instance = sampler.Qwen3VLSampler(model, processor, cache_size=8)
+
+  assert instance._prefill_mesh == mesh
+  logits, _ = instance._run_compiled_prefill_model(
+      instance._flattened_model_state,
+      jax.device_put(jnp.ones((1, 4), dtype=jnp.int32), replicated),
+      jax.device_put(jnp.zeros((3, 1, 4), dtype=jnp.int32), replicated),
+      None,
+      None,
+      {'value': jax.device_put(jnp.zeros((1,)), replicated)},
+      jax.device_put(jnp.ones((1, 4), dtype=jnp.bool_), replicated),
+  )
+
+  np.testing.assert_array_equal(jax.block_until_ready(logits), 2.0)
 
 
 def test_trim_uses_structural_validity_when_no_stop_is_present() -> None:
