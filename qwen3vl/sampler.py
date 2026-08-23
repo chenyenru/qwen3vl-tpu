@@ -445,7 +445,7 @@ class Qwen3VLSampler:
   ):
     """Run one model prefill behind a stable, reusable JIT boundary."""
     model = nnx.merge(self._model_graphdef, params)
-    return model(
+    logits, new_cache = model(
         input_ids,
         positions_3d,
         pixel_values,
@@ -453,6 +453,11 @@ class Qwen3VLSampler:
         cache,
         attention_mask,
     )
+    # Rollout needs only the distribution following the final prompt token.
+    # Keep the slice inside the compiled graph so the full [B, L, V] logits
+    # tensor never crosses the JIT boundary and XLA can sink it toward the LM
+    # head when profitable.
+    return logits[:, -1:, :], new_cache
 
   def _run_compiled_prefill_model(self, *args):
     """Execute compiled prefill with the host-local rollout mesh active."""
