@@ -401,6 +401,13 @@ class Qwen3VLSampler:
     self._processor = processor
     self._tokenizer = processor.tokenizer
 
+    # Prefill used to execute the merged NNX model eagerly once per rollout
+    # chunk.  That recreates thousands of JAX/Pallas trace scopes around the
+    # vision and decoder Splash shard-maps, so a fixed-shape B=1 rollout paid
+    # roughly a minute of tracing/lowering on every image.  Keep one stable
+    # top-level JIT, just like decode, and pass parameters dynamically so
+    # sync_from_actor() can update weights without rebuilding the callable.
+    self._compiled_prefill_model_fn = jax.jit(self._prefill_model_fn)
     self._compiled_decode_fn = jax.jit(self._decode_fn)
 
   @property
@@ -414,6 +421,27 @@ class Qwen3VLSampler:
   # ------------------------------------------------------------------
   # Prefill
   # ------------------------------------------------------------------
+
+  def _prefill_model_fn(
+      self,
+      params: statelib.State,
+      input_ids: jax.Array,
+      positions_3d: jax.Array,
+      pixel_values: jax.Array | None,
+      vision_grid: VisionGridData | None,
+      cache,
+      attention_mask: jax.Array,
+  ):
+    """Run one model prefill behind a stable, reusable JIT boundary."""
+    model = nnx.merge(self._model_graphdef, params)
+    return model(
+        input_ids,
+        positions_3d,
+        pixel_values,
+        vision_grid,
+        cache,
+        attention_mask,
+    )
 
   def _prefill(
       self,
@@ -532,7 +560,6 @@ class Qwen3VLSampler:
         cache=_tree_shape_summary(cache),
         devices=_local_device_ids(),
     )
-    model = nnx.merge(self._model_graphdef, self._flattened_model_state)
     grid_cu_seqlens = (
         np.asarray(vision_grid.cu_seqlens).tolist()
         if vision_grid is not None
@@ -663,7 +690,8 @@ class Qwen3VLSampler:
         pixels=_array_shape(pixel_values_jax),
     )
     try:
-      logits, cache = model(
+      logits, cache = self._compiled_prefill_model_fn(
+          self._flattened_model_state,
           input_ids_jax,
           positions_3d,
           pixel_values_jax,

@@ -2,6 +2,7 @@
 
 import types
 
+from flax import nnx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -9,6 +10,34 @@ import pytest
 
 from qwen3vl import sampler
 from qwen3vl.utils import EncodedBatch
+
+
+_PREFILL_MODEL_TRACES: list[None] = []
+
+
+class _TinyPrefillModel(nnx.Module):
+  """Minimal NNX model used to observe top-level prefill tracing."""
+
+  def __init__(self):
+    self.scale = nnx.Param(jnp.asarray(2.0, dtype=jnp.float32))
+    self.config = types.SimpleNamespace(vision_config=None, vocab_size=1)
+
+  def __call__(
+      self,
+      input_tokens,
+      positions,
+      pixel_values,
+      vision_precomputed,
+      cache,
+      padding_mask,
+  ):
+    del pixel_values, vision_precomputed, padding_mask
+    _PREFILL_MODEL_TRACES.append(None)
+    logits = (
+        input_tokens.astype(jnp.float32)[..., None] * self.scale[...]
+        + positions[0, ..., None].astype(jnp.float32)
+    )
+    return logits, cache
 
 
 def test_trim_preserves_generated_pad_id_before_stop() -> None:
@@ -22,6 +51,39 @@ def test_trim_preserves_generated_pad_id_before_stop() -> None:
   np.testing.assert_array_equal(completion, [7, 0, 8])
   assert terminated
   assert cut == 3
+
+
+def test_prefill_model_jit_is_reused_for_fixed_shapes() -> None:
+  _PREFILL_MODEL_TRACES.clear()
+  processor = types.SimpleNamespace(
+      tokenizer=types.SimpleNamespace(pad_token_id=0, eos_token_id=2)
+  )
+  instance = sampler.Qwen3VLSampler(
+      _TinyPrefillModel(), processor, cache_size=8
+  )
+  positions = jnp.zeros((3, 1, 4), dtype=jnp.int32)
+  mask = jnp.ones((1, 4), dtype=jnp.bool_)
+  cache = {'value': jnp.zeros((1,), dtype=jnp.float32)}
+
+  def run(token: int):
+    tokens = jnp.full((1, 4), token, dtype=jnp.int32)
+    output = instance._compiled_prefill_model_fn(
+        instance._flattened_model_state,
+        tokens,
+        positions,
+        None,
+        None,
+        cache,
+        mask,
+    )
+    return jax.block_until_ready(output)
+
+  first_logits, _ = run(3)
+  second_logits, _ = run(5)
+
+  assert len(_PREFILL_MODEL_TRACES) == 1
+  np.testing.assert_array_equal(first_logits, 6.0)
+  np.testing.assert_array_equal(second_logits, 10.0)
 
 
 def test_trim_uses_structural_validity_when_no_stop_is_present() -> None:
