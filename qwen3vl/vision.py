@@ -98,6 +98,30 @@ def _local_splash_vision_attention(
   raise ValueError(f'Vision Splash expects rank-3/4 QKV, got {q.shape}.')
 
 
+def _local_splash_vision_attention_compiled(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    segment_ids: jax.Array,
+) -> jax.Array:
+  """Stable compiled-mode callable used by every vision shard-map trace."""
+  return _local_splash_vision_attention(
+      q, k, v, segment_ids, interpret=False
+  )
+
+
+def _local_splash_vision_attention_interpret(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    segment_ids: jax.Array,
+) -> jax.Array:
+  """Stable interpret-mode callable used by CPU regression tests."""
+  return _local_splash_vision_attention(
+      q, k, v, segment_ids, interpret=True
+  )
+
+
 @functools.lru_cache(maxsize=16)
 def _vision_splash_shard_map(
     mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh,
@@ -125,10 +149,13 @@ def _vision_splash_shard_map(
       if batch_axis is not None
       else jax.sharding.PartitionSpec()
   )
+  local_attention = (
+      _local_splash_vision_attention_interpret
+      if interpret
+      else _local_splash_vision_attention_compiled
+  )
   return jax.shard_map(
-      functools.partial(
-          _local_splash_vision_attention, interpret=interpret
-      ),
+      local_attention,
       mesh=mesh,
       in_specs=(qkv_spec, qkv_spec, qkv_spec, segment_spec),
       out_specs=qkv_spec,

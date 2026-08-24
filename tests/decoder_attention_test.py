@@ -67,6 +67,37 @@ def test_optional_mesh_axis_requires_divisible_dimensions() -> None:
   assert decoder._axis_if_divisible(mesh, 'missing', 16) is None
 
 
+def test_splash_local_callable_is_stable_across_shard_map_cache_misses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  captured = []
+
+  def fake_shard_map(local_callable, **unused_kwargs):
+    captured.append(local_callable)
+    return local_callable
+
+  monkeypatch.setattr(jax, 'shard_map', fake_shard_map)
+  decoder._decoder_splash_local_callable.cache_clear()
+  decoder._decoder_splash_shard_map.cache_clear()
+  first_mesh = jax.sharding.AbstractMesh((1, 1), ('fsdp', 'tp'))
+  equivalent_mesh = jax.sharding.AbstractMesh((1, 1), ('fsdp', 'tp'))
+  other_mesh = jax.sharding.AbstractMesh((1, 1), ('data', 'model'))
+
+  decoder._decoder_splash_shard_map(
+      first_mesh, 'fsdp', 'tp', interpret=False
+  )
+  decoder._decoder_splash_shard_map.cache_clear()
+  decoder._decoder_splash_shard_map(
+      equivalent_mesh, 'fsdp', 'tp', interpret=False
+  )
+  decoder._decoder_splash_shard_map(
+      other_mesh, 'data', 'model', interpret=False
+  )
+
+  assert captured[0] is captured[1]
+  assert captured[0] is not captured[2]
+
+
 def test_splash_gqa_matches_dense_forward_and_gradients() -> None:
   query, key, value, mask = _inputs()
   scale = 128**-0.5

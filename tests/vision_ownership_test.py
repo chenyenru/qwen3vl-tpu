@@ -310,6 +310,35 @@ def test_splash_kernel_cache_does_not_leak_across_jit_traces() -> None:
   assert bool(jnp.all(jnp.isfinite(gradient)))
 
 
+def test_splash_shard_map_uses_stable_top_level_local_callable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  captured = []
+
+  def fake_shard_map(local_callable, **unused_kwargs):
+    captured.append(local_callable)
+    return local_callable
+
+  monkeypatch.setattr(jax, 'shard_map', fake_shard_map)
+  vision._vision_splash_shard_map.cache_clear()  # pylint: disable=protected-access
+  first_mesh = jax.sharding.AbstractMesh((1,), ('fsdp',))
+  second_mesh = jax.sharding.AbstractMesh((1,), ('other',))
+
+  vision._vision_splash_shard_map(  # pylint: disable=protected-access
+      first_mesh, None, interpret=False
+  )
+  vision._vision_splash_shard_map(  # pylint: disable=protected-access
+      second_mesh, None, interpret=False
+  )
+  vision._vision_splash_shard_map(  # pylint: disable=protected-access
+      first_mesh, None, interpret=True
+  )
+
+  assert captured[0] is captured[1]
+  assert captured[0] is vision._local_splash_vision_attention_compiled
+  assert captured[2] is vision._local_splash_vision_attention_interpret
+
+
 def test_splash_vision_attention_runs_inside_active_mesh() -> None:
   devices = np.asarray(jax.devices()[:1], dtype=object).reshape((1, 1))
   mesh = jax.sharding.Mesh(devices, ('fsdp', 'tp'))
