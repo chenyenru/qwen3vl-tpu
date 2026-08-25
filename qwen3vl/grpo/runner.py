@@ -473,10 +473,10 @@ def _run_completion_grad_memory_probe(
 
 
 def main():
-  # A persistent cache is useful for global-mesh vLLM, but it must remain
-  # disabled for multi-host vanilla rollout. Vanilla creates non-zero-base
-  # host-local TPU subsets, which can crash when they load process 0's warm
-  # executable (JAX issue #38004). initialize_jax enforces this fail closed.
+  # Multi-host vanilla may use a persistent cache only when every process has
+  # a verified process-specific directory. Sharing process 0's executable with
+  # a non-zero-base host-local TPU subset can crash (JAX issue #38004).
+  # initialize_jax validates the directory/process mapping fail closed.
   runtime_lib.initialize_jax(rollout_engine=ROLLOUT_ENGINE)
   if ROLLOUT_ENGINE == 'vanilla':
     runtime_lib.validate_multihost_preflight_identity(

@@ -140,6 +140,9 @@ def validate_compilation_cache_safety(
     rollout_engine: str,
     process_count: int,
     compilation_cache_enabled: bool,
+    process_index: int = 0,
+    cache_dir: str = '',
+    process_isolated: bool = False,
 ) -> None:
   """Reject unsafe persistent-cache reads on host-local TPU rollout meshes.
 
@@ -153,18 +156,26 @@ def validate_compilation_cache_safety(
     raise ValueError(f'Unknown rollout engine: {rollout_engine!r}.')
   if process_count < 1:
     raise ValueError(f'process_count must be positive; got {process_count}.')
+  if not 0 <= process_index < process_count:
+    raise ValueError(
+        f'process_index must be in [0, {process_count}); got {process_index}.'
+    )
   if (
       rollout_engine == 'vanilla'
       and process_count > 1
       and compilation_cache_enabled
   ):
+    expected_component = f'process-{process_index:02d}'
+    if process_isolated and Path(cache_dir).name == expected_component:
+      return
     raise RuntimeError(
         'Multi-host vanilla rollout cannot safely use the JAX persistent '
         'compilation cache: warm executables may contain incompatible TPU '
         'device coordinates on non-zero-base host-local meshes, causing '
         '"Invalid logical z: enhanced-barrier-parent-phase-1" (JAX issue '
-        '#38004). Set JAX_ENABLE_COMPILATION_CACHE=false before starting '
-        'Python.'
+        '#38004). Use a verified process-isolated cache whose path ends in '
+        f'{expected_component!r}, or set JAX_ENABLE_COMPILATION_CACHE=false '
+        'before starting Python.'
     )
 
 
@@ -184,6 +195,14 @@ def initialize_jax(*, rollout_engine: str) -> None:
   validate_compilation_cache_safety(
       rollout_engine=rollout_engine,
       process_count=jax.process_count(),
+      process_index=jax.process_index(),
+      cache_dir=jax.config.jax_compilation_cache_dir,
+      process_isolated=(
+          os.environ.get(
+              'QWEN3VL_COMPILATION_CACHE_PROCESS_ISOLATED', '0'
+          ).strip().lower()
+          in ('1', 'true', 'yes', 'on')
+      ),
       compilation_cache_enabled=(
           jax.config.jax_enable_compilation_cache
       ),

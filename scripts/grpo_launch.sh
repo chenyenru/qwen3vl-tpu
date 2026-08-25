@@ -32,7 +32,7 @@
 #   QWEN3VL_FORCED_VISION_HW=<positional entries>  (vanilla; set all three)
 #   QWEN3VL_TEMPERATURE=1.0           QWEN3VL_TOP_P=0.95          QWEN3VL_TOP_K=-1
 #   QWEN3VL_MESH_SHAPE=<NUM_WORKERS,CHIPS_PER_HOST>
-#   JAX_ENABLE_COMPILATION_CACHE=false (required for multi-host vanilla)
+#   QWEN3VL_PERSISTENT_COMPILATION_CACHE=1 (process-isolated bucket cache)
 #   RUN_NAME=qwen3vl_<size>_chartqa_grpo
 #   QWEN3VL_RESUME_FROM=<ckpt mgr dir>  QWEN3VL_RESUME_FROM_STEP=<int>
 #   QWEN3VL_WANDB_REWIND=1  (explicitly truncate same-run history to resume step)
@@ -109,6 +109,19 @@ QWEN3VL_SSH_BATCH_SIZE="${QWEN3VL_SSH_BATCH_SIZE:-$NUM_WORKERS}"
 RUN_NAME="${RUN_NAME:-qwen3vl_${QWEN3VL_MODEL_SIZE}_chartqa_grpo}"
 QWEN3VL_RUN_ID="${QWEN3VL_RUN_ID:-$RUN_NAME}"
 JAX_ENABLE_COMPILATION_CACHE="${JAX_ENABLE_COMPILATION_CACHE:-false}"
+QWEN3VL_PERSISTENT_COMPILATION_CACHE="${QWEN3VL_PERSISTENT_COMPILATION_CACHE:-0}"
+QWEN3VL_JAX_CACHE_BUCKET_ROOT="${QWEN3VL_JAX_CACHE_BUCKET_ROOT:-$JAX_COMPILATION_CACHE_DIR}"
+QWEN3VL_CACHE_TPU_TYPE="${QWEN3VL_CACHE_TPU_TYPE:-unknown}"
+QWEN3VL_CACHE_SYNC_INTERVAL_SECONDS="${QWEN3VL_CACHE_SYNC_INTERVAL_SECONDS:-120}"
+if [ "$QWEN3VL_PERSISTENT_COMPILATION_CACHE" = 1 ]; then
+  case "$QWEN3VL_JAX_CACHE_BUCKET_ROOT" in
+    gs://*) ;;
+    *)
+      echo "[grpo] persistent cache root must be a gs:// URI" >&2
+      exit 2
+      ;;
+  esac
+fi
 
 # Resolve fixed vision caps from the configured maximum image area for the
 # vanilla rollout unless the caller supplied explicit values. ChartQA uses a
@@ -167,6 +180,7 @@ echo "[grpo] checkpointing_disabled=$QWEN3VL_DISABLE_CHECKPOINTS"
 echo "[grpo] ssh_batch_size=$QWEN3VL_SSH_BATCH_SIZE"
 echo "[grpo] wandb=${QWEN3VL_WANDB:-0} entropy_every_n_rollouts=${QWEN3VL_WANDB_ENTROPY_EVERY_N_ROLLOUTS:-10}"
 echo "[grpo] jax_cache_enabled=$JAX_ENABLE_COMPILATION_CACHE  jax_cache=$JAX_COMPILATION_CACHE_DIR  local_log=$LOCAL_LOG_DIR/launcher.log"
+echo "[grpo] persistent_process_cache=$QWEN3VL_PERSISTENT_COMPILATION_CACHE root=$QWEN3VL_JAX_CACHE_BUCKET_ROOT tpu_type=$QWEN3VL_CACHE_TPU_TYPE sync_seconds=$QWEN3VL_CACHE_SYNC_INTERVAL_SECONDS"
 
 # Fail closed before starting monitors or the trainer. Worker homes are not
 # shared, so a local git check is insufficient: compare the complete runtime
@@ -483,6 +497,10 @@ REMOTE_CMD="set -uo pipefail; \
   export HF_DATASETS_CACHE='${HF_DATASETS_CACHE}'; \
   export JAX_ENABLE_COMPILATION_CACHE='${JAX_ENABLE_COMPILATION_CACHE}'; \
   export JAX_COMPILATION_CACHE_DIR='${JAX_COMPILATION_CACHE_DIR}'; \
+  export QWEN3VL_PERSISTENT_COMPILATION_CACHE='${QWEN3VL_PERSISTENT_COMPILATION_CACHE}'; \
+  export QWEN3VL_JAX_CACHE_BUCKET_ROOT='${QWEN3VL_JAX_CACHE_BUCKET_ROOT}'; \
+  export QWEN3VL_CACHE_TPU_TYPE='${QWEN3VL_CACHE_TPU_TYPE}'; \
+  export QWEN3VL_CACHE_SYNC_INTERVAL_SECONDS='${QWEN3VL_CACHE_SYNC_INTERVAL_SECONDS}'; \
   export QWEN3VL_OVERFIT='${QWEN3VL_OVERFIT:-0}'; \
   export QWEN3VL_TEMPERATURE='${QWEN3VL_TEMPERATURE:-1.0}'; \
   export QWEN3VL_TOP_P='${QWEN3VL_TOP_P:-0.95}'; \
@@ -514,9 +532,22 @@ REMOTE_CMD="set -uo pipefail; \
   rm -f '${REMOTE_LOG}'; \
   ln -s \"\${remote_unique_log}\" '${REMOTE_LOG}'; \
   echo \"[grpo] launch_utc=\$(date -u +%Y-%m-%dT%H:%M:%SZ) host=\${remote_host} pid=\${launch_pid} run=${RUN_NAME} run_safe=${RUN_SAFE} source_manifest_hash=${SOURCE_MANIFEST_HASH} log=\${remote_unique_log}\" > \"\${remote_unique_log}\"; \
+  cache_env=\"/tmp/qwen3vl_jax_cache_${RUN_SAFE}.env\"; \
+  cache_sync_pid=; \
+  if [ \"\$QWEN3VL_PERSISTENT_COMPILATION_CACHE\" = 1 ]; then \
+    bash scripts/jax_compilation_cache_worker.sh prepare \"\$cache_env\" >> \"\${remote_unique_log}\" 2>&1 || exit 12; \
+    source \"\$cache_env\"; \
+    bash scripts/jax_compilation_cache_worker.sh sync-loop \"\$cache_env\" >> \"\${remote_unique_log}\" 2>&1 & \
+    cache_sync_pid=\$!; \
+  fi; \
   set +e; \
   '${VENV_PYTHON}' -m qwen3vl.grpo >> \"\${remote_unique_log}\" 2>&1; \
   exit_code=\$?; \
+  if [ -n \"\$cache_sync_pid\" ]; then \
+    kill \"\$cache_sync_pid\" >/dev/null 2>&1 || true; \
+    wait \"\$cache_sync_pid\" 2>/dev/null || true; \
+    bash scripts/jax_compilation_cache_worker.sh sync-once \"\$cache_env\" >> \"\${remote_unique_log}\" 2>&1 || true; \
+  fi; \
   echo \"[\$(hostname)] exit=\${exit_code}; log=\${remote_unique_log} compat=${REMOTE_LOG}\"; \
   tail -40 \"\${remote_unique_log}\" || true; \
   exit \${exit_code}"
