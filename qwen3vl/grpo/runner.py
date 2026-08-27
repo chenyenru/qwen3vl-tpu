@@ -69,6 +69,9 @@ MAX_NEW_TOKENS = CONFIG.max_new_tokens
 MAX_SEQ_LEN = CONFIG.max_seq_len
 TRAIN_SEQ_LEN_BUCKETS = CONFIG.train_seq_len_buckets
 COMPLETION_GRAD_MEMORY_PROBE = CONFIG.completion_grad_memory_probe
+MEMORY_PROBE_EXAMPLE_ID = os.environ.get(
+    'QWEN3VL_MEMORY_PROBE_EXAMPLE_ID', ''
+).strip()
 ROLLOUT_PROMPT_LEN = CONFIG.rollout_prompt_len
 GRAD_CLIP = CONFIG.grad_clip
 CLIP_EPS_LOW = CONFIG.clip_eps_low
@@ -902,6 +905,21 @@ def main():
   # --- Dataset ---
   data_iter = iter(data_lib.create_dataset(CONFIG))
   if COMPLETION_GRAD_MEMORY_PROBE:
+    if MEMORY_PROBE_EXAMPLE_ID:
+      if CONFIG.dataset_task != 'vero_chart_ocr':
+        raise ValueError(
+            'QWEN3VL_MEMORY_PROBE_EXAMPLE_ID requires '
+            'QWEN3VL_DATASET_TASK=vero_chart_ocr.'
+        )
+      probe_example = data_lib.load_vero_chart_ocr_example_by_id(
+          CONFIG.dataset_id, CONFIG.dataset_split, MEMORY_PROBE_EXAMPLE_ID
+      )
+      logger.info(
+          '[memory-probe] selected audited VERO example id=%s',
+          MEMORY_PROBE_EXAMPLE_ID,
+      )
+    else:
+      probe_example = next(data_iter)
     _run_completion_grad_memory_probe(
         model=model,
         optimizer=optimizer,
@@ -909,7 +927,7 @@ def main():
         rollout_config=rollout_config,
         processor=processor,
         mesh=mesh,
-        example=next(data_iter),
+        example=probe_example,
         model_config=config,
     )
     return
