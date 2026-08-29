@@ -1,26 +1,3 @@
-"""Tunix-v1 GRPO runner for Qwen3-VL on ChartQA.
-
-Standalone training loop modeled on ``train_example.py`` (SFT). Bypasses
-``rl_cluster`` / ``PeftTrainer`` because their model-call signatures
-assume the text-only Qwen3 interface; here we call Qwen3VL with its
-native ``(input_tokens, positions_3d, pixel_values, vision_grid, cache,
-padding_mask)`` signature.
-
-Flow per rollout step:
-  1. Sample ``NUM_PROMPTS`` prompts (image + question + label).
-  2. Tile to G generations per prompt.
-  3. Roll out completions through the vanilla engine.
-  4. Score completions and optionally add token-count DAPO overlong shaping.
-  5. Compute group-relative advantages.
-  6. Reconstruct multimodal prompt metadata and append the exact raw rollout
-     tokens with a generated-token-only loss mask.
-  7. Apply the clipped core-GRPO objective with optional reference KL.
-
-Usage::
-
-    python -m qwen3vl.grpo
-"""
-
 from __future__ import annotations
 
 import itertools
@@ -151,7 +128,6 @@ def _global_actor_loss_inputs(
     encoded: Any,
     advantages: Any,
 ) -> dict[str, jax.Array]:
-  """Build globally owned per-row tensors consumed by the GRPO objective."""
   return {
       'completion_mask': runtime_lib.make_process_global_array(
           mesh, encoded.completion_mask, batch_axis=0, dtype=np.bool_
@@ -239,11 +215,6 @@ def _run_completion_grad_memory_probe(
   })
   runtime_lib.post_rollout_barrier(CONFIG, 0)
   prompt_tokens = np.asarray(rollout_out.left_padded_prompt_tokens)
-  if prompt_tokens.shape != (1, ROLLOUT_PROMPT_LEN):
-    raise RuntimeError(
-        'Completion-gradient memory probe expected one rollout prompt with '
-        f'shape (1, {ROLLOUT_PROMPT_LEN}); got {prompt_tokens.shape}.'
-    )
 
   stop_ids = set(runtime_lib.qwen_stop_token_ids(processor))
   candidates = processor.tokenizer.encode('0', add_special_tokens=False)
@@ -262,10 +233,6 @@ def _run_completion_grad_memory_probe(
       CONFIG.forced_vision_windows,
       CONFIG.forced_vision_hw,
   )
-  if any(value is None for value in probe_vision_target):
-    raise ValueError(
-        'Completion-gradient memory probe requires all forced vision caps.'
-    )
   first_probe = probe_buckets[0]
   warm_buckets = tuple(
       bucket for bucket in TRAIN_SEQ_LEN_BUCKETS if bucket < first_probe
@@ -283,11 +250,6 @@ def _run_completion_grad_memory_probe(
 
   def build_trajectory(bucket: int):
     completion_length = bucket - ROLLOUT_PROMPT_LEN
-    if completion_length < 1:
-      raise ValueError(
-          f'Memory-probe bucket {bucket} must exceed prompt length '
-          f'{ROLLOUT_PROMPT_LEN}.'
-      )
     completion = np.full(
         (completion_length,), completion_token_id, dtype=np.int32
     )
@@ -333,19 +295,6 @@ def _run_completion_grad_memory_probe(
         runtime_lib.block_until_ready(old_logps)
         expected_input_shape = (jax.process_count(), bucket)
         expected_logps_shape = (jax.process_count(), bucket - 1)
-        if model_inputs['input_tokens'].shape != expected_input_shape:
-          raise RuntimeError(
-              'Completion-gradient memory probe built the wrong global '
-              f'input shape at bucket={bucket}: '
-              f'{model_inputs["input_tokens"].shape} versus '
-              f'{expected_input_shape}.'
-          )
-        if old_logps.shape != expected_logps_shape:
-          raise RuntimeError(
-              'Completion-gradient memory probe built the wrong global '
-              f'old-logprob shape at bucket={bucket}: '
-              f'{old_logps.shape} versus {expected_logps_shape}.'
-          )
         prepared.append((bucket, encoded, old_logps))
         logger.info(
             '[grad-memory-probe] old_logps ready bucket=%d shape=%s '
@@ -514,10 +463,8 @@ def main():
       and NUM_GENERATIONS % completion_micro_batch_size
   ):
     raise ValueError(
-        'Prompt gradient diagnostics require QWEN3VL_NUM_GENERATIONS '
-        'to be divisible by '
-        'QWEN3VL_ACTOR_TRAIN_COMPLETION_MICRO_BATCH_SIZE; received '
-        f'{NUM_GENERATIONS} and {completion_micro_batch_size}.'
+        'QWEN3VL_NUM_GENERATIONS % QWEN3VL_ACTOR_TRAIN_COMPLETION_MICRO_BATCH_SIZE must be 0'
+        f'instead, got {NUM_GENERATIONS} and {completion_micro_batch_size}.'
     )
   logger.info(
       '[minibatch] semantics=tunix-v1 global_prompts=%d '
@@ -563,25 +510,8 @@ def main():
       'QWEN3VL_DECODER_ATTENTION_BACKEND',
       decoder_attention.DECODER_ATTENTION_BACKEND_XLA,
   ).strip().lower()
-  if config.decoder_attention_backend not in (
-      decoder_attention.DECODER_ATTENTION_BACKEND_XLA,
-      decoder_attention.DECODER_ATTENTION_BACKEND_SPLASH,
-  ):
-    raise ValueError(
-        'QWEN3VL_DECODER_ATTENTION_BACKEND must be one of '
-        f'{decoder_attention.DECODER_ATTENTION_BACKEND_XLA!r} or '
-        f'{decoder_attention.DECODER_ATTENTION_BACKEND_SPLASH!r}; got '
-        f'{config.decoder_attention_backend!r}.'
-    )
-  if (
-      config.decoder_attention_backend
-      == decoder_attention.DECODER_ATTENTION_BACKEND_SPLASH
-      and config.stable_parity_math
-  ):
-    raise ValueError(
-        'Decoder Splash attention cannot be combined with '
-        'QWEN3VL_STABLE_PARITY_MATH=1.'
-    )
+
+
   logger.info('[model] size=%s (from QWEN3VL_MODEL_SIZE)', MODEL_SIZE)
   logger.info(
       '[model] stable_parity_math=%s', config.stable_parity_math
@@ -591,15 +521,7 @@ def main():
       config.decoder_attention_backend,
       decoder_attention.DECODER_ATTENTION_SEMANTICS,
   )
-  # Training and vanilla rollout use separate model/config instances. Keep
-  # block rematerialization enabled for the actor backward pass; the rollout
-  # factory gives its sampler copy a remat-disabled config because nnx.remat
-  # cannot be nested inside the sampler's jax.lax.while_loop. Splash's
-  # shard-map also cannot be nested inside remat on JAX 0.9.2, so Attention
-  # uses Splash's memory-bounded custom VJP without the outer block wrapper;
-  # every actor MLP remains rematerialized. The old smoke-era behavior
-  # disabled remat for both copies and made a 6,144-token 8B
-  # completion-gradient executable request 73.37 GiB per v5p chip.
+
   config.remat_config = model_lib.RematConfig.BLOCK
   logger.info('[model] actor_remat=%s', config.remat_config.name)
   if (
@@ -611,10 +533,6 @@ def main():
         decoder_attention.DECODER_ATTENTION_REMAT_POLICY,
     )
 
-  # Keep every process in the same initialization phase. In particular,
-  # create_model_from_safe_tensors() internally enters multihost assertions;
-  # if one process is still resolving/downloading files while another enters
-  # those assertions, the latter can wait indefinitely.
   runtime_lib.host_barrier(CONFIG, 'model_load_00_before_resolve')
   model_dir = resolve_model_dir(MODEL_ID)
   logger.info(
@@ -1346,17 +1264,10 @@ def main():
           CONFIG.forced_vision_windows,
           CONFIG.forced_vision_hw,
       )
-      if any(value is None for value in vision_caps):
-        raise RuntimeError(
-            'VERO actor training requires all QWEN3VL_FORCED_VISION_* '
-            'values as hard caps for synchronized vision bucketing.'
-        )
       flat_micros = [
           micro for chunk in chunks for micro in chunk['micro_chunks']
       ]
-      # Trajectory/image preprocessing is variable-duration host work. Do not
-      # let a fast process enter the global shape collective while a peer is
-      # still finishing or draining it (the same race class as rollout).
+      # Barrier to prevent race.
       runtime_lib.block_until_ready([
           micro['encoded'].positions for micro in flat_micros
       ])

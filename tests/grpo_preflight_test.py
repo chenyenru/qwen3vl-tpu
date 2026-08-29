@@ -23,10 +23,9 @@ preflight = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(preflight)
 
 
-def test_preflight_pins_wandb_resume_semantics_and_imports_entrypoint() -> None:
+def test_preflight_pins_runtime_and_imports_entrypoint() -> None:
   assert preflight.REQUIRED_DISTRIBUTION_VERSIONS == {
       'math-verify': '0.9.0',
-      'wandb': '0.28.0',
   }
   assert preflight.RUNTIME_SUBMODULES == {
       'vendor/tunix': ('tunix/',),
@@ -39,81 +38,6 @@ def test_preflight_pins_wandb_resume_semantics_and_imports_entrypoint() -> None:
   assert "'vero_chart_ocr': ('qwen3vl.reward_fn.vero',)" in source
   assert "_import_identity(repo, args.dataset_task)" in source
   assert "'--ignore-submodules=all'" in source
-
-
-def test_wandb_auth_identity_reads_netrc_without_serializing_key(
-    tmp_path: Path, monkeypatch
-) -> None:
-  secret = 'a' * 40
-  netrc = tmp_path / 'wandb.netrc'
-  netrc.write_text(
-      'machine api.wandb.ai login test-user password ' + secret + '\n'
-  )
-  netrc.chmod(0o600)
-  monkeypatch.setenv('NETRC', str(netrc))
-  monkeypatch.delenv('WANDB_API_KEY', raising=False)
-
-  identity = preflight._wandb_auth_identity(required=True)
-
-  assert identity == {'required': True, 'configured': True}
-  assert secret not in json.dumps(identity)
-  assert preflight._wandb_auth_identity(required=False) == {
-      'required': False,
-      'configured': False,
-  }
-
-
-def test_wandb_auth_identity_rejects_unsafe_or_invalid_netrc(
-    tmp_path: Path, monkeypatch, capsys
-) -> None:
-  netrc = tmp_path / 'wandb.netrc'
-  netrc.write_text(
-      'machine api.wandb.ai login test-user password invalid-secret\n'
-  )
-  netrc.chmod(0o600)
-  monkeypatch.setenv('NETRC', str(netrc))
-
-  with pytest.raises(RuntimeError, match='valid W&B authentication') as error:
-    preflight._wandb_auth_identity(required=True)
-  assert 'invalid-secret' not in str(error.value)
-
-  parse_secret = 'never-log-malformed-netrc-secret'
-  netrc.write_text(
-      'machine api.wandb.ai login test-user password '
-      + parse_secret
-      + ' unexpected-token\n'
-  )
-  with pytest.raises(RuntimeError, match='valid W&B authentication') as error:
-    preflight._wandb_auth_identity(required=True)
-  captured = capsys.readouterr()
-  assert parse_secret not in str(error.value)
-  assert parse_secret not in captured.out
-  assert parse_secret not in captured.err
-
-  netrc.write_text(
-      'machine api.wandb.ai login test-user password ' + ('b' * 40) + '\n'
-  )
-  netrc.chmod(0o644)
-  with pytest.raises(RuntimeError, match='inaccessible'):
-    preflight._wandb_auth_identity(required=True)
-
-  netrc.unlink()
-  with pytest.raises(RuntimeError, match='every worker'):
-    preflight._wandb_auth_identity(required=True)
-
-
-def test_wandb_auth_check_is_not_part_of_runtime_fingerprint() -> None:
-  source = _SCRIPT.read_text()
-  checks = source.index("'checks': checks")
-  comparable = source.index("'comparable': comparable")
-  assert checks < comparable
-  build_report = source[source.index('def build_report'):source.index(
-      'def compare_reports'
-  )]
-  comparable_block = build_report[
-      build_report.index('comparable:'):build_report.index('canonical =')
-  ]
-  assert "'wandb_auth'" not in comparable_block
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -189,7 +113,6 @@ def test_transport_report_compacts_large_file_inventories() -> None:
       'host': 'worker-0',
       'fingerprint': 'f' * 64,
       'runtime_fingerprint': 'r' * 64,
-      'checks': {'wandb_auth': {'configured': True, 'required': True}},
       'comparable': {
           'source': {'git_head': 'a' * 40},
           'checkpoint': {
@@ -236,15 +159,6 @@ def test_compare_reports_rejects_truncated_json_cleanly(tmp_path: Path) -> None:
 def _fake_checkpoint(root: Path, *, process_count: int = 2) -> Path:
   checkpoint = root / 'checkpoints'
   checkpoint.mkdir()
-  (checkpoint / 'grpo_run_config.json').write_text(json.dumps({
-      'manifest_version': 2,
-      'grpo_semantics': 'tunix-v1',
-      'immutable': {
-          'process_count': process_count,
-          'optimizer_updates_per_rollout': 4,
-      },
-      'mutable': {},
-  }))
   step = checkpoint / '12'
   item = step / 'default'
   (item / 'array_metadatas').mkdir(parents=True)
@@ -306,18 +220,17 @@ def test_checkpoint_identity_hashes_complete_finalized_payload(
       '_read_ocdbt_scalar',
       lambda item, leaf, use_zarr3: counters[leaf],
   )
-  before = preflight._checkpoint_identity(checkpoint, 12)
+  before = preflight._checkpoint_identity(checkpoint, 12, 2)
   assert before is not None
   assert before['counters'] == {
       'total_updates': 12,
       'rollout_step': 3,
       'optimizer_step': 12,
-      'optimizer_updates_per_rollout': 4,
   }
 
   payload = checkpoint / '12' / 'default' / 'd' / 'payload'
   payload.write_bytes(b'changed payload')
-  after = preflight._checkpoint_identity(checkpoint, 12)
+  after = preflight._checkpoint_identity(checkpoint, 12, 2)
   assert after is not None
   assert before['payload']['sha256'] != after['payload']['sha256']
 
@@ -369,18 +282,15 @@ def test_checkpoint_identity_rejects_incomplete_or_bad_counters(
       '_read_ocdbt_scalar',
       lambda item, leaf, use_zarr3: values[leaf],
   )
-  with pytest.raises(RuntimeError, match='optimizer step'):
-    preflight._checkpoint_identity(checkpoint, 12)
+  with pytest.raises(RuntimeError, match='counters disagree'):
+    preflight._checkpoint_identity(checkpoint, 12, 2)
 
   values[('optimizer', 'step', 'value')] = 12
-  with pytest.raises(RuntimeError, match='rollout counter'):
-    preflight._checkpoint_identity(checkpoint, 12)
-
   values[('rollout_step',)] = 3
   metadata = checkpoint / '12/default/array_metadatas/process_1'
   metadata.unlink()
   with pytest.raises(RuntimeError, match='array metadata is incomplete'):
-    preflight._checkpoint_identity(checkpoint, 12)
+    preflight._checkpoint_identity(checkpoint, 12, 2)
 
 
 def _mountinfo(mount: Path, *, source: str, options: str = 'rw') -> str:

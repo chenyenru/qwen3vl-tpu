@@ -1,4 +1,4 @@
-"""Deterministic helpers for resumable DocVQA ANLS/pass@k evaluation."""
+"""Helpers for DocVQA ANLS/pass@k evaluation."""
 
 from __future__ import annotations
 

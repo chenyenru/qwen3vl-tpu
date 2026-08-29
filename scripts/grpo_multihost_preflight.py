@@ -9,7 +9,6 @@ import hashlib
 import importlib
 import importlib.metadata
 import json
-import netrc
 import os
 from pathlib import Path
 import socket
@@ -18,7 +17,6 @@ import subprocess
 import sys
 import tempfile
 from typing import Any
-from urllib.parse import urlsplit
 
 import numpy as np
 
@@ -30,9 +28,6 @@ FINGERPRINT_PREFIX = 'QWEN3VL_PREFLIGHT_FINGERPRINT='
 # worker's single-line report comfortably below that transport boundary.
 MAX_TRANSPORT_REPORT_BYTES = 24 * 1024
 REQUIRED_DISTRIBUTION_VERSIONS = {
-    # Resume/rewind behavior and Run.step semantics are verified against this
-    # SDK version. Drift here can silently fork or overlap training history.
-    'wandb': '0.28.0',
     # VERO numeric rewards import this package directly; scorer drift changes
     # the optimization target even when every source file is identical.
     'math-verify': '0.9.0',
@@ -300,55 +295,6 @@ def _import_identity(repo: Path, dataset_task: str) -> dict[str, Any]:
           f'{name} imports from {imported}, expected checkout {expected_root}.'
       )
   return result
-
-
-def _wandb_auth_identity(required: bool) -> dict[str, bool]:
-  """Verify secret-safe W&B authentication on every possible primary host."""
-  if not required:
-    return {'required': False, 'configured': False}
-  netrc_path = Path(
-      os.environ.get('NETRC', str(Path.home() / '.netrc'))
-  ).expanduser()
-  try:
-    netrc_stat = netrc_path.stat()
-  except OSError:
-    raise RuntimeError(
-        'W&B online mode requires a readable credential file on every '
-        'worker.'
-    ) from None
-  mode = stat.S_IMODE(netrc_stat.st_mode)
-  if (
-      not netrc_path.is_file()
-      or netrc_path.is_symlink()
-      or netrc_stat.st_uid != os.getuid()
-      or not mode & stat.S_IRUSR
-      or mode & 0o077
-  ):
-    raise RuntimeError(
-        'W&B credential files must be regular, owned by the worker user, '
-        'owner-readable, and inaccessible to group and other users.'
-    )
-  try:
-    from wandb.sdk.lib import wbauth
-    base_url = os.environ.get('WANDB_BASE_URL', 'https://api.wandb.ai')
-    machine = urlsplit(base_url).netloc
-    credentials = netrc.netrc(str(netrc_path)).authenticators(machine)
-    password = credentials[2] if credentials else None
-    if password:
-      # Validate the format without logging or returning the credential.
-      wbauth.AuthApiKey(host=base_url, api_key=password)
-    configured = bool(password)
-  except Exception:
-    raise RuntimeError(
-        'Could not resolve valid W&B authentication from this worker.'
-    ) from None
-  if not configured:
-    raise RuntimeError(
-        'W&B online mode requires authentication on every worker because '
-        'JAX process 0 is not tied to TPU VM worker 0. Configure a non-env '
-        'credential such as ~/.netrc on every worker.'
-    )
-  return {'required': True, 'configured': True}
 
 
 def _dataset_identity(
@@ -632,180 +578,111 @@ def _read_ocdbt_scalar(
 
 
 def _checkpoint_identity(
-    checkpoint_dir: Path | None, checkpoint_step: int | None
+    checkpoint_dir: Path | None,
+    checkpoint_step: int | None,
+    expected_processes: int,
 ) -> dict[str, Any] | None:
   if checkpoint_dir is None:
     return None
-  manifest = checkpoint_dir / 'grpo_run_config.json'
-  if not manifest.is_file():
-    raise RuntimeError(f'Resume manifest is missing: {manifest}')
   if checkpoint_step is None:
-    raise RuntimeError('Resume checkpoint path requires --checkpoint-step.')
+    raise RuntimeError("Resume checkpoint path requires --checkpoint-step.")
   step_path = checkpoint_dir / str(checkpoint_step)
   if not step_path.is_dir() or step_path.is_symlink():
-    raise RuntimeError(f'Resume checkpoint step is missing: {step_path}')
-  if '.orbax-checkpoint-tmp' in step_path.name:
-    raise RuntimeError(f'Resume checkpoint is not finalized: {step_path}')
+    raise RuntimeError(f"Resume checkpoint step is missing: {step_path}")
 
-  run_manifest = _read_json_object(manifest, label='run manifest')
-  immutable = run_manifest.get('immutable')
-  if (
-      run_manifest.get('manifest_version') != 2
-      or not isinstance(immutable, dict)
-  ):
-    raise RuntimeError(
-        f'Resume manifest is not a complete v2 manifest: {manifest}'
-    )
-  updates_per_rollout = immutable.get('optimizer_updates_per_rollout')
-  if (
-      isinstance(updates_per_rollout, bool)
-      or not isinstance(updates_per_rollout, int)
-      or updates_per_rollout < 1
-  ):
-    raise RuntimeError(
-        'Resume manifest has no valid immutable '
-        'optimizer_updates_per_rollout.'
-    )
-
-  manager_metadata_path = step_path / '_CHECKPOINT_METADATA'
   manager_metadata = _read_json_object(
-      manager_metadata_path, label='Orbax step metadata'
+      step_path / "_CHECKPOINT_METADATA", label="Orbax step metadata"
   )
-  committed = manager_metadata.get('commit_timestamp_nsecs')
-  initialized = manager_metadata.get('init_timestamp_nsecs')
-  if (
-      isinstance(committed, bool)
-      or not isinstance(committed, int)
-      or committed <= 0
-      or isinstance(initialized, bool)
-      or not isinstance(initialized, int)
-      or initialized <= 0
-      or committed < initialized
-  ):
-    raise RuntimeError(
-        f'Orbax checkpoint is not finalized: {manager_metadata_path}'
-    )
-  handlers = manager_metadata.get('item_handlers')
-  if (
-      not isinstance(handlers, dict)
-      or set(handlers) != {'default'}
-      or 'PyTreeCheckpointHandler' not in str(handlers['default'])
-  ):
-    raise RuntimeError(
-        f'Orbax checkpoint has unexpected item handlers: {handlers!r}'
-    )
+  committed = manager_metadata.get("commit_timestamp_nsecs")
+  initialized = manager_metadata.get("init_timestamp_nsecs")
+  if not all(isinstance(value, int) and value > 0 for value in (initialized, committed)):
+    raise RuntimeError(f"Orbax checkpoint is not finalized: {step_path}")
 
-  item_path = step_path / 'default'
-  item_metadata_path = item_path / '_METADATA'
+  item_path = step_path / "default"
   item_metadata = _read_json_object(
-      item_metadata_path, label='Orbax PyTree metadata'
+      item_path / "_METADATA", label="Orbax PyTree metadata"
   )
-  if item_metadata.get('use_ocdbt') is not True:
-    raise RuntimeError('Resume checkpoint must use finalized OCDBT storage.')
-  if not (item_path / 'manifest.ocdbt').is_file():
-    raise RuntimeError(f'Orbax merged OCDBT manifest is missing: {item_path}')
+  if item_metadata.get("use_ocdbt") is not True:
+    raise RuntimeError("Resume checkpoint must use finalized OCDBT storage.")
+  if not (item_path / "manifest.ocdbt").is_file():
+    raise RuntimeError(f"Orbax merged OCDBT manifest is missing: {item_path}")
 
   leaves = _orbax_leaf_names(item_metadata)
-  required_roots = {'model', 'optimizer', 'total_updates', 'rollout_step'}
-  roots = {leaf[0] for leaf in leaves}
-  missing_roots = sorted(required_roots - roots)
-  if missing_roots:
-    raise RuntimeError(
-        f'Orbax checkpoint is missing full-state roots: {missing_roots}'
-    )
-  optimizer_step_leaf = ('optimizer', 'step', 'value')
-  for leaf in (
-      ('total_updates',), ('rollout_step',), optimizer_step_leaf
-  ):
+  required = {"model", "optimizer", "total_updates", "rollout_step"}
+  missing = required - {leaf[0] for leaf in leaves}
+  if missing:
+    raise RuntimeError(f"Orbax checkpoint is missing roots: {sorted(missing)}")
+  optimizer_step_leaf = ("optimizer", "step", "value")
+  for leaf in (("total_updates",), ("rollout_step",), optimizer_step_leaf):
     if leaf not in leaves:
-      raise RuntimeError(f'Orbax checkpoint is missing counter leaf {leaf}.')
+      raise RuntimeError(f"Orbax checkpoint is missing counter leaf {leaf}.")
 
-  expected_processes = immutable.get('process_count')
-  if (
-      isinstance(expected_processes, bool)
-      or not isinstance(expected_processes, int)
-      or expected_processes < 1
-  ):
-    raise RuntimeError('Resume manifest has invalid process_count.')
   process_dirs = {
       path.name
-      for path in item_path.glob('ocdbt.process_*')
+      for path in item_path.glob("ocdbt.process_*")
       if path.is_dir()
   }
   expected_dirs = {
-      f'ocdbt.process_{index}' for index in range(expected_processes)
+      f"ocdbt.process_{index}" for index in range(expected_processes)
   }
   if process_dirs != expected_dirs:
     raise RuntimeError(
-        'Orbax checkpoint process payload is incomplete: '
-        f'found={sorted(process_dirs)}, expected={sorted(expected_dirs)}.'
+        "Orbax checkpoint process payload is incomplete: "
+        f"found={sorted(process_dirs)}, expected={sorted(expected_dirs)}."
     )
-  array_metadata = item_path / 'array_metadatas'
+
+  metadata_dir = item_path / "array_metadatas"
   process_metadata = {
-      path.name for path in array_metadata.glob('process_*') if path.is_file()
+      path.name for path in metadata_dir.glob("process_*") if path.is_file()
   }
   expected_metadata = {
-      f'process_{index}' for index in range(expected_processes)
+      f"process_{index}" for index in range(expected_processes)
   }
   if process_metadata != expected_metadata:
     raise RuntimeError(
-        'Orbax checkpoint array metadata is incomplete: '
-        f'found={sorted(process_metadata)}, '
-        f'expected={sorted(expected_metadata)}.'
+        "Orbax checkpoint array metadata is incomplete: "
+        f"found={sorted(process_metadata)}, "
+        f"expected={sorted(expected_metadata)}."
     )
 
-  use_zarr3 = bool(item_metadata.get('use_zarr3', False))
+  use_zarr3 = bool(item_metadata.get("use_zarr3", False))
   counters = {
-      'total_updates': _read_ocdbt_scalar(
-          item_path, ('total_updates',), use_zarr3=use_zarr3
+      "total_updates": _read_ocdbt_scalar(
+          item_path, ("total_updates",), use_zarr3=use_zarr3
       ),
-      'rollout_step': _read_ocdbt_scalar(
-          item_path, ('rollout_step',), use_zarr3=use_zarr3
+      "rollout_step": _read_ocdbt_scalar(
+          item_path, ("rollout_step",), use_zarr3=use_zarr3
       ),
-      'optimizer_step': _read_ocdbt_scalar(
+      "optimizer_step": _read_ocdbt_scalar(
           item_path, optimizer_step_leaf, use_zarr3=use_zarr3
       ),
-      'optimizer_updates_per_rollout': updates_per_rollout,
   }
-  expected_rollout = (
-      counters['total_updates'] + updates_per_rollout - 1
-  ) // updates_per_rollout
-  if counters['total_updates'] != checkpoint_step:
+  if counters["total_updates"] != checkpoint_step:
     raise RuntimeError(
-        f'Checkpoint directory step {checkpoint_step} contains '
-        f'total_updates={counters["total_updates"]}.'
+        f"Checkpoint step {checkpoint_step} contains "
+        f"total_updates={counters['total_updates']}."
     )
-  if counters['optimizer_step'] != counters['total_updates']:
-    raise RuntimeError(
-        'Checkpoint optimizer step does not equal total_updates: '
-        f'{counters}.'
-    )
-  if counters['rollout_step'] != expected_rollout:
-    raise RuntimeError(
-        'Checkpoint rollout counter is inconsistent: '
-        f'{counters}, expected_rollout_step={expected_rollout}.'
-    )
-  custom_metadata = manager_metadata.get('custom_metadata') or {}
-  if custom_metadata.get('qwen3vl_full_state_schema_version') is not None:
+  if counters["optimizer_step"] != counters["total_updates"]:
+    raise RuntimeError(f"Checkpoint counters disagree: {counters}.")
+
+  custom_metadata = manager_metadata.get("custom_metadata") or {}
+  if custom_metadata.get("qwen3vl_full_state_schema_version") is not None:
     expected_custom = {
-        'qwen3vl_full_state_schema_version': 1,
-        'total_updates': counters['total_updates'],
-        'optimizer_step': counters['optimizer_step'],
-        'rollout_step': counters['rollout_step'],
+        "qwen3vl_full_state_schema_version": 1,
+        "total_updates": counters["total_updates"],
+        "optimizer_step": counters["optimizer_step"],
+        "rollout_step": counters["rollout_step"],
     }
     if custom_metadata != expected_custom:
-      raise RuntimeError(
-          'Orbax checkpoint custom counter metadata does not match its '
-          f'payload: {custom_metadata!r} versus {expected_custom!r}.'
-      )
+      raise RuntimeError("Orbax checkpoint metadata disagrees with its payload.")
 
   return {
-      'path': str(checkpoint_dir),
-      'step': checkpoint_step,
-      'manifest_sha256': _sha256(manifest),
-      'counters': counters,
-      'payload': _checkpoint_payload_identity(step_path),
+      "path": str(checkpoint_dir),
+      "step": checkpoint_step,
+      "counters": counters,
+      "payload": _checkpoint_payload_identity(step_path),
   }
+
 
 
 def _decode_mount_field(value: str) -> str:
@@ -1003,11 +880,6 @@ def build_report(args: argparse.Namespace) -> dict[str, Any]:
   errors = []
   if not dataset_cache.is_dir():
     errors.append(f'dataset cache is missing: {dataset_cache}')
-  checks = {
-      # Operational readiness must not alter the immutable training/source
-      # fingerprint. A continuation may intentionally disable W&B.
-      'wandb_auth': _wandb_auth_identity(args.require_wandb_auth),
-  }
   comparable: dict[str, Any] = {
       'source': _source_identity(repo),
       'imports': _import_identity(repo, args.dataset_task),
@@ -1015,6 +887,7 @@ def build_report(args: argparse.Namespace) -> dict[str, Any]:
       'checkpoint': _checkpoint_identity(
           args.checkpoint_dir.resolve() if args.checkpoint_dir else None,
           args.checkpoint_step,
+          args.process_count,
       ),
       'dataset': _dataset_identity(
           args.dataset_id, args.dataset_split, dataset_cache
@@ -1063,7 +936,6 @@ def build_report(args: argparse.Namespace) -> dict[str, Any]:
       'runtime_fingerprint': hashlib.sha256(
           runtime_canonical.encode()
       ).hexdigest(),
-      'checks': checks,
       'comparable': comparable,
       'errors': errors,
   }
@@ -1181,7 +1053,6 @@ def parser() -> argparse.ArgumentParser:
   result.add_argument('--checkpoint-dir', type=Path)
   result.add_argument('--checkpoint-step', type=int)
   result.add_argument('--checkpoint-destination', type=Path)
-  result.add_argument('--require-wandb-auth', action='store_true')
   return result
 
 

@@ -694,10 +694,6 @@ def build_rollout_engine(
       jax.process_index(),
   )
   host_barrier(config, 'model_load_06_before_vanilla_rollout')
-  # The actor keeps block rematerialization for memory-safe backward passes.
-  # Vanilla decoding uses a separate config because nnx.remat inside the
-  # sampler's lax.while_loop raises TraceContextError. ModelConfig is mutable
-  # and every layer retains it, so never mutate the actor's shared instance.
   rollout_model_config = dataclasses.replace(
       model_config, remat_config=model_lib.RematConfig.NONE
   )
@@ -869,7 +865,7 @@ def generate_in_chunks(
     rollout_config.seed = base_seed * 1000 + index
     started = time.perf_counter()
     logger.info(
-        '[step %d] rollout chunk %d/%d start proc=%d range=[%d,%d) '
+        '[step %d] rollout chunk %d/%d start proc=%d range=[%d,%d\) '
         'prompts=%d seed=%s',
         step, index + 1, num_splits, jax.process_index(), lo, hi, hi - lo,
         rollout_config.seed,
@@ -893,7 +889,7 @@ def generate_in_chunks(
         images=images[lo:hi],
     )
     logger.info(
-        '[step %d] rollout chunk %d/%d done proc=%d range=[%d,%d) '
+        '[step %d] rollout chunk %d/%d done proc=%d range=[%d,%d\) '
         'elapsed_sec=%.2f prompt_seq_len=%s completions=%d',
         step, index + 1, num_splits, jax.process_index(), lo, hi,
         time.perf_counter() - started,
@@ -1287,7 +1283,6 @@ def gather_wandb_metrics(
 
 
 def start_rollout_heartbeat(step: int):
-  """Periodically log while a rollout call remains active."""
   interval = int(os.environ.get('QWEN3VL_ROLLOUT_HEARTBEAT_SEC', '0'))
   if interval <= 0:
     return lambda: None

@@ -34,9 +34,6 @@
 #   QWEN3VL_PERSISTENT_COMPILATION_CACHE=1 (process-isolated bucket cache)
 #   RUN_NAME=qwen3vl_<size>_chartqa_grpo
 #   QWEN3VL_RESUME_FROM=<ckpt mgr dir>  QWEN3VL_RESUME_FROM_STEP=<int>
-#   QWEN3VL_WANDB_REWIND=1  (explicitly truncate same-run history to resume step)
-# W&B identity is stored in the checkpoint directory. RUN_NAME is never used
-# as a resume id; leave WANDB_RUN_ID and WANDB_RESUME unset for normal use.
 # ============================================================================
 set -euo pipefail
 DEFAULT_CONFIG="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/config.sh"
@@ -170,7 +167,7 @@ echo "[grpo] semantics=tunix-v1  iterations=$QWEN3VL_NUM_ITERATIONS  loss_agg=$Q
 echo "[grpo] N_prompts=$QWEN3VL_NUM_PROMPTS  G=$QWEN3VL_NUM_GENERATIONS  steps=$QWEN3VL_MAX_STEPS  lr=$QWEN3VL_LR  weight_decay=$QWEN3VL_WEIGHT_DECAY  clip=$QWEN3VL_GRAD_CLIP  overfit=${QWEN3VL_OVERFIT:-0}"
 echo "[grpo] forced_vision_padding length=${QWEN3VL_FORCED_VISION_LENGTH:-off} windows=${QWEN3VL_FORCED_VISION_WINDOWS:-off} hw=${QWEN3VL_FORCED_VISION_HW:-off}"
 echo "[grpo] lr_warmup_steps=${QWEN3VL_LR_WARMUP_STEPS:-0} lr_schedule_updates_per_step=${QWEN3VL_LR_SCHEDULE_UPDATES_PER_STEP:-1}  kl_coeff=$QWEN3VL_KL_COEFF  clip_eps=[$QWEN3VL_CLIP_EPS_LOW,$QWEN3VL_CLIP_EPS_HIGH]  clip_ratio_c=${QWEN3VL_CLIP_RATIO_C:-off} advantage_epsilon=$QWEN3VL_ADVANTAGE_EPSILON  train_micro_batch_global=${QWEN3VL_TRAIN_MICRO_BATCH_SIZE:-all-prompts}"
-echo "[grpo] reward_alpha=$QWEN3VL_REWARD_ALPHA  answer_weight=1-alpha  format_weight=alpha  run_id=$QWEN3VL_RUN_ID  wandb_id=${WANDB_RUN_ID:-auto}  wandb_resume=${WANDB_RESUME:-auto-safe}"
+echo "[grpo] reward_alpha=$QWEN3VL_REWARD_ALPHA  answer_weight=1-alpha  format_weight=alpha  run_id=$QWEN3VL_RUN_ID  wandb_id=${WANDB_RUN_ID:-auto}  wandb_resume=${WANDB_RESUME:-new-run}"
 echo "[grpo] dapo_overlong buffer_tokens=$QWEN3VL_DAPO_OVERLONG_BUFFER_LENGTH  reward_max_tokens=$QWEN3VL_DAPO_OVERLONG_MAX_RESPONSE_LENGTH  rollout_max_tokens=$QWEN3VL_MAX_NEW_TOKENS  penalty=$QWEN3VL_DAPO_OVERLONG_BUFFER_PENALTY"
 echo "[grpo] ckpt=$QWEN3VL_CKPT_DIR"
 echo "[grpo] checkpointing_disabled=$QWEN3VL_DISABLE_CHECKPOINTS"
@@ -198,12 +195,6 @@ PREFLIGHT_RESUME_ARGS=""
 if [ -n "${QWEN3VL_RESUME_FROM:-}" ]; then
   PREFLIGHT_RESUME_ARGS="--checkpoint-dir '${QWEN3VL_RESUME_FROM}' --checkpoint-step '${QWEN3VL_RESUME_FROM_STEP:-}'"
 fi
-PREFLIGHT_WANDB_ARGS=""
-case "${QWEN3VL_WANDB:-0}:${WANDB_MODE:-online}" in
-  1:online|true:online|True:online|1:shared|true:shared|True:shared)
-    PREFLIGHT_WANDB_ARGS="--require-wandb-auth"
-    ;;
-esac
 PREFLIGHT_CMD="set -euo pipefail; cd '${REPO_DIR}'; \
   unset WANDB_API_KEY WANDB_IDENTITY_TOKEN_FILE; \
   export HF_HUB_OFFLINE=1; export HF_DATASETS_OFFLINE=1; \
@@ -217,8 +208,7 @@ PREFLIGHT_CMD="set -euo pipefail; cd '${REPO_DIR}'; \
   --dataset-task '${QWEN3VL_DATASET_TASK}' \
   --dataset-cache '${HF_DATASETS_CACHE}' \
   --process-count '${NUM_WORKERS}' --chips-per-host '${CHIPS_PER_HOST}' \
-  --mesh-shape '${QWEN3VL_MESH_SHAPE}' ${PREFLIGHT_RESUME_ARGS} \
-  ${PREFLIGHT_WANDB_ARGS}"
+  --mesh-shape '${QWEN3VL_MESH_SHAPE}' ${PREFLIGHT_RESUME_ARGS}"
 PREFLIGHT_SHELL="$(printf 'bash -lc %q' "$PREFLIGHT_CMD")"
 PREFLIGHT_REPORT="$LOCAL_LOG_DIR/preflight_workers.log"
 echo "[preflight] comparing source, environment, model, data, checkpoint, topology, and mounts"
@@ -417,7 +407,6 @@ REMOTE_CMD="set -uo pipefail; \
   export XLA_FLAGS='${XLA_FLAGS:-}'; \
   export QWEN3VL_WANDB='${QWEN3VL_WANDB:-0}'; \
   export QWEN3VL_WANDB_ENTROPY_EVERY_N_ROLLOUTS='${QWEN3VL_WANDB_ENTROPY_EVERY_N_ROLLOUTS:-10}'; \
-  export QWEN3VL_WANDB_REWIND='${QWEN3VL_WANDB_REWIND:-0}'; \
   ${WANDB_OPTIONAL_EXPORTS} \
   export RUN_NAME='${RUN_NAME:-qwen3vl-grpo}'; \
   export QWEN3VL_RUN_ID='${QWEN3VL_RUN_ID}'; \

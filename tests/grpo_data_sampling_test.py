@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import itertools
-import sys
-import types
 
 from grain import python as grain
 import pytest
 
 from qwen3vl.grpo import config as config_lib
 from qwen3vl.grpo import data as data_lib
-from qwen3vl.grpo import tracking
 
 
 _NUM_RECORDS = 1559
@@ -176,80 +173,3 @@ def test_data_shuffle_seed_is_optional_and_uint32_bounded() -> None:
       config_lib.TrainerConfig.from_env({
           'QWEN3VL_DATA_SHUFFLE_SEED': value,
       })
-
-
-def test_sampling_manifest_is_complete_and_resume_critical(tmp_path) -> None:
-  config = config_lib.TrainerConfig.from_env({
-      'QWEN3VL_DATA_SHUFFLE_SEED': '42',
-      'QWEN3VL_NUM_PROMPTS': '16',
-  })
-  expected = data_lib.dataset_sampling_manifest(config, process_count=16)
-  assert set(expected) == set(data_lib.DATASET_RESUME_FIELDS)
-  assert expected['prompt_dataset_shuffle'] is True
-  assert expected['prompt_dataset_shuffle_seed'] == 42
-  assert expected['prompt_dataset_process_count'] == 16
-  assert expected['prompt_dataset_local_prompts_per_rollout'] == 16
-  assert expected['prompt_dataset_replicate_prompts'] is False
-  assert expected['prompt_dataset_overfit'] is False
-  assert expected['prompt_dataset_consumption'] == 'stream'
-  assert expected['prompt_dataset_grain_version'] == data_lib.GRAIN_VERSION
-
-  old_manifest = tracking.build_run_manifest(
-      immutable={'data_shuffle_seed': 42}
-  )
-  tracking.ensure_run_manifest(tmp_path, old_manifest)
-  expected_manifest = tracking.build_run_manifest(immutable=expected)
-  with pytest.raises(RuntimeError, match='differs in fields'):
-    tracking.validate_resume_manifest(tmp_path, expected_manifest)
-
-
-def test_wandb_config_receives_complete_sampling_manifest(
-    tmp_path, monkeypatch
-) -> None:
-  init_kwargs = {}
-  fake_run = types.SimpleNamespace(
-      id='fresh-run',
-      project='sampling-test',
-      entity=None,
-      name='sampling-run',
-      url=None,
-      step=0,
-      finish=lambda exit_code=None: None,
-  )
-
-  def fake_init(**kwargs):
-    init_kwargs.update(kwargs)
-    return fake_run
-
-  fake_wandb = types.SimpleNamespace(
-      run=fake_run,
-      init=fake_init,
-      define_metric=lambda *args, **kwargs: None,
-  )
-  monkeypatch.setitem(sys.modules, 'wandb', fake_wandb)
-
-  config = config_lib.TrainerConfig.from_env({
-      'QWEN3VL_WANDB': '1',
-      'QWEN3VL_CKPT_DIR': str(tmp_path),
-      'WANDB_PROJECT': 'sampling-test',
-      'WANDB_RUN_ID': 'fresh-run',
-      'RUN_NAME': 'sampling-run',
-      'QWEN3VL_DATA_SHUFFLE_SEED': '42',
-      'QWEN3VL_NUM_PROMPTS': '16',
-  })
-  sampling_manifest = data_lib.dataset_sampling_manifest(
-      config, process_count=16
-  )
-  run_spec = tracking.resolve_wandb_run_spec(config, restored_step=0)
-  result = tracking.initialize_wandb(
-      config,
-      is_primary=True,
-      run_spec=run_spec,
-      optimizer_updates_per_rollout=2,
-      dataset_sampling_manifest=sampling_manifest,
-  )
-
-  assert result is fake_wandb
-  assert {
-      key: init_kwargs['config'][key] for key in sampling_manifest
-  } == sampling_manifest

@@ -33,8 +33,6 @@ FULL_STATE_ITEMS = frozenset({
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class WandbRunMetadata:
-  """Durable W&B identity stored beside the full-state checkpoints."""
-
   run_id: str
   project: str
   entity: str | None
@@ -49,8 +47,6 @@ class WandbRunMetadata:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class WandbRunSpec:
-  """Validated arguments for one fresh or resumed W&B initialization."""
-
   run_id: str | None
   project: str
   entity: str | None
@@ -71,7 +67,7 @@ def append_gradient_diagnostics(
     process_index: int,
     records: Sequence[Mapping[str, Any]],
 ) -> str:
-  """Append prompt and optimizer-update magnitudes to one process JSONL."""
+  """Append prompt and optimizer-update records to one process JSONL."""
   directory = os.fspath(directory)
   os.makedirs(directory, exist_ok=True)
   path = os.path.join(
@@ -81,34 +77,6 @@ def append_gradient_diagnostics(
     for record in records:
       file.write(json.dumps(dict(record), ensure_ascii=False) + '\n')
   return path
-
-
-def read_text_file(
-    directory: str | os.PathLike[str] | None, filename: str
-) -> str | None:
-  """Read a stripped tracking metadata file when it exists."""
-  if not directory:
-    return None
-  try:
-    path = os.path.join(os.fspath(directory), filename)
-    with open(path, encoding='utf-8') as file:
-      return file.read().strip() or None
-  except OSError:
-    return None
-
-
-def read_int_file(
-    directory: str | os.PathLike[str] | None, filename: str
-) -> int | None:
-  """Read an integer tracking watermark when it exists and is valid."""
-  text = read_text_file(directory, filename)
-  if text is None:
-    return None
-  try:
-    return int(text)
-  except ValueError:
-    return None
-
 
 def _read_tracking_text_strict(
     directory: str | os.PathLike[str] | None, filename: str
@@ -1369,14 +1337,10 @@ def log_rollout_updates(
     train_records: Sequence[Mapping[str, float]],
     rollout_metrics: Mapping[str, float],
 ) -> None:
-  """Log every update exactly once; attach rollout values to the final one."""
   for index, record in enumerate(train_records):
     payload = dict(record)
     if index == len(train_records) - 1:
       payload.update(rollout_metrics)
     step = int(record['optimizer_step'])
     payload['trainer_step'] = step
-    # W&B defaults to commit=False whenever an explicit step is supplied.
-    # Without this, the final update of each rollout remains staged until the
-    # next rollout logs, so dashboards temporarily expose only N-1 updates.
     wandb.log(payload, step=step, commit=True)

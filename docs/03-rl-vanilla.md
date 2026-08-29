@@ -7,8 +7,7 @@ Supported GRPO uses the pure-JAX vanilla rollout.
 - Complete [multihost setup and safety checks](00-prerequisites.md).
 - Stage the Qwen3-VL model and training dataset locally on every worker.
 - Keep a persistent Jobman hold running for the TPU.
-- For online W&B, authenticate every worker through `~/.netrc`. Do not export
-  an API key in the launch shell.
+- For online W&B, configure the worker credential file used by JAX process 0.
 
 ## Command
 
@@ -59,10 +58,7 @@ selects a disjoint process-local shard, then deterministically reshuffles that
 shard on every epoch. The same seed also controls logical training-chunk order;
 do not derive process- or host-specific seeds.
 
-Dataset identity, sampler semantics, sharding, process count, local prompt
-count, seed, and Grain version are immutable resume settings. A checkpoint
-created without the complete sampling provenance must start a new run rather
-than silently resuming under different prompt-order semantics.
+Use the same dataset, seed, sharding, and batch configuration when resuming.
 
 ### Resume
 
@@ -74,20 +70,7 @@ export QWEN3VL_WANDB=1
 bash scripts/run_rl_vanilla.sh
 ```
 
-Resume requires a matching run manifest and complete Tunix model, optimizer,
-update, and rollout state.
-
-When W&B is enabled, the original ID, project, entity, and display name are
-read from the resume source. The continuation uses the same W&B run and starts
-at checkpoint step + 1. Do not set a new `WANDB_RUN_ID`. Checkpoint
-continuation supports W&B `online` mode only.
-
-The checkpoint root stores `wandb_run_metadata.json`,
-`wandb_run_id.txt`, and `wandb_logged_until.txt`. Keep all three with the
-checkpoint.
-
-If W&B already contains later steps, resume stops. Set
-`QWEN3VL_WANDB_REWIND=1` only when those later rows should be truncated.
+Resume restores the model, optimizer, update count, and rollout step. W&B starts a new run unless native `WANDB_RUN_ID` and `WANDB_RESUME` options are supplied.
 
 ## Expected result
 
@@ -101,8 +84,7 @@ loss=...
 GRPO smoke complete
 ```
 
-The compatibility log is `/tmp/qwen3vl_grpo_run_<user>.log`. Checkpoints and
-run/W&B metadata are under `QWEN3VL_CKPT_DIR`.
+The compatibility log is `/tmp/qwen3vl_grpo_run_<user>.log`. Checkpoints are under `QWEN3VL_CKPT_DIR`.
 
 ## Verification
 
@@ -111,7 +93,6 @@ run/W&B metadata are under `QWEN3VL_CKPT_DIR`.
 - PPO old log-probabilities are sampled rollout values and are finite.
 - Loss, ratios, and gradients are finite.
 - Restored counters match the checkpoint directory step.
-- A resumed run reports the original W&B ID and appends at step + 1.
 
 ## Common failures
 
@@ -119,10 +100,7 @@ run/W&B metadata are under `QWEN3VL_CKPT_DIR`.
 | --- | --- |
 | Barrier timeout names one worker | Inspect that worker; do not remove the barrier |
 | Source/preflight mismatch | Redeploy the full exact SHA |
-| Resume manifest mismatch | Use the original configuration or start a new run |
-| W&B identity mismatch | Remove the conflicting override; use source metadata |
-| W&B resume mode is not online | Resume online, or disable W&B for the continuation |
-| W&B is ahead of checkpoint | Stop, or explicitly opt into rewind |
+| Restored counter mismatch | Resume with the matching checkpoint and training cadence |
 | Persistent JAX cache is enabled | Keep `JAX_ENABLE_COMPILATION_CACHE=false` for multihost vanilla |
 | HBM pressure | Reduce generations, rollout batch size, or sequence limits |
 

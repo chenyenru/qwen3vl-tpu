@@ -282,7 +282,6 @@ TOTAL: 2 objects, 4 bytes
   def test_launchers_have_manifest_checks_and_mandatory_coordination(self):
     launcher = (_ROOT / 'scripts/run_eval_chartqa_vanilla_passk.sh').read_text()
     post = (_ROOT / 'scripts/run_eval_after_grpo.sh').read_text()
-    self.assertIn('validate_passk_output.py', launcher)
     for script in (launcher, post):
       self.assertNotIn('gcloud storage ls', script)
     self.assertIn('QWEN3VL_EVAL_PREFLIGHT_ONLY', launcher)

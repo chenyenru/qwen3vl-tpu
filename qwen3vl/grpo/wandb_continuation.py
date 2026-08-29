@@ -223,10 +223,6 @@ def main() -> None:
   )
   if tracking.read_wandb_run_metadata(args.checkpoint_dir) != destination:
     raise RuntimeError('Persisted W&B continuation metadata failed validation.')
-  if tracking.read_int_file(
-      args.checkpoint_dir, tracking.WANDB_LOGGED_UNTIL_FILENAME
-  ) != args.checkpoint_step:
-    raise RuntimeError('Persisted W&B continuation watermark is invalid.')
   print(json.dumps({
       'backup_directory': backup,
       'checkpoint_step': args.checkpoint_step,

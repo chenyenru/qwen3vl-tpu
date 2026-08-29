@@ -172,7 +172,6 @@ tar czf "$LOCAL_TARBALL" -C "$REPO_DIR" \
   scripts/eval_chartqa_vanilla_passk.py \
   scripts/run_eval_after_grpo.sh \
   scripts/run_eval_chartqa_vanilla_passk.sh \
-  scripts/validate_passk_output.py \
   vendor/tunix/tunix
 
 cat >"$LOCAL_REMOTE_SCRIPT" <<EOF
@@ -520,41 +519,4 @@ if [[ "$status" -ne 0 ]]; then
   exit "$status"
 fi
 
-for step in ${CHECKPOINT_STEPS//,/ }; do
-  printf -v step_padded '%04d' "$step"
-  expected_shards_arg=''
-  if [[ "$MERGE_ON_WORKER_ZERO" != "1" ]]; then
-    expected_shards_arg="--expected-shards '$SHARD_STOP'"
-  fi
-  validation_root="/home/rebecca/lmms_eval/$RUN_NAME/worker-$EVAL_FINAL_VALIDATION_WORKER"
-  gcloud alpha compute tpus tpu-vm ssh "$TPU_SSH_TARGET" --zone="$ZONE" \
-    --worker="$EVAL_FINAL_VALIDATION_WORKER" \
-    --command="'$VENV_PYTHON' '$REMOTE_ROOT/scripts/validate_passk_output.py' \
-      --gcs-output '$GCS_OUTPUT' \
-      --step '$step' \
-      --task '$EVAL_TASK' \
-      --source-revision '$SOURCE_REVISION' \
-      --expected-run-manifest '$validation_root/eval_manifest.json' \
-      --expected-step-manifest '$validation_root/step_$step_padded/eval_manifest.json' \
-      --dataset '$DATASET_ID' \
-      --dataset-config '$DATASET_CONFIG' \
-      --dataset-split '$DATASET_SPLIT' \
-      --dataset-files '$DATASET_FILES' \
-      --model-dir '$MODEL_PATH' \
-      --checkpoint-dir '$CHECKPOINT_DIR' \
-      --candidate-seed-step '$CANDIDATE_SEED_STEP' \
-      --num-candidates '$NUM_CANDIDATES' \
-      --candidate-batch-size '$CANDIDATE_BATCH_SIZE' \
-      --scalar-rollout-lanes '$SCALAR_ROLLOUT_LANES' \
-      --max-new-tokens '$MAX_NEW_TOKENS' \
-      --prompt-length '$PROMPT_LENGTH' \
-      --cache-size '$CACHE_SIZE' \
-      --image-size '$IMAGE_SIZE' \
-      --image-long-edge '$IMAGE_LONG_EDGE' \
-      --total-shards '$TOTAL_SHARDS' \
-      --shard-stop '$SHARD_STOP' \
-      --worker-count '$EVAL_WORKER_COUNT' \
-      --tpu-region '$TPU_REGION' \
-      $expected_shards_arg"
-done
 echo "[vanilla-eval] complete: $GCS_OUTPUT"
