@@ -1,8 +1,7 @@
 #!/bin/bash
 # ============================================================================
 # grpo_launch.sh — shared launcher for multi-host Qwen3-VL GRPO on ChartQA.
-# The supported entry point is run_rl_vanilla.sh. The vLLM branches below are
-# retained only for provenance; they are known-buggy and unsupported.
+# The supported entry point is run_rl_vanilla.sh.
 #
 # Fans the trainer (qwen3vl.grpo) out to ALL workers with pure-JAX
 # multi-host (no Ray). Default mesh = (fsdp=NUM_WORKERS, tp=CHIPS_PER_HOST).
@@ -32,7 +31,7 @@
 #   QWEN3VL_FORCED_VISION_HW=<positional entries>  (vanilla; set all three)
 #   QWEN3VL_TEMPERATURE=1.0           QWEN3VL_TOP_P=0.95          QWEN3VL_TOP_K=-1
 #   QWEN3VL_MESH_SHAPE=<NUM_WORKERS,CHIPS_PER_HOST>
-#   JAX_ENABLE_COMPILATION_CACHE=false (required for multi-host vanilla)
+#   QWEN3VL_PERSISTENT_COMPILATION_CACHE=1 (process-isolated bucket cache)
 #   RUN_NAME=qwen3vl_<size>_chartqa_grpo
 #   QWEN3VL_RESUME_FROM=<ckpt mgr dir>  QWEN3VL_RESUME_FROM_STEP=<int>
 #   QWEN3VL_WANDB_REWIND=1  (explicitly truncate same-run history to resume step)
@@ -55,7 +54,7 @@ if [ -n "${WANDB_IDENTITY_TOKEN_FILE:-}" ]; then
   unset WANDB_IDENTITY_TOKEN_FILE
 fi
 
-ENGINE="${QWEN3VL_ROLLOUT_ENGINE:-vanilla}"
+ENGINE=vanilla
 # Where this repo's checkout lives on each worker. Defaults to
 # $REPO_ROOT/qwen3vl-tpu (where setup_env.sh clones it); override REPO_DIR in
 # config.sh if yours lives elsewhere. qwen3vl is editable-installed in $VENV,
@@ -67,7 +66,6 @@ CONTROLLER_REPO_DIR="${QWEN3VL_CONTROLLER_REPO_DIR:-$REPO_DIR}"
 # --- knobs (defaults match the proven smoke) --------------------------------
 QWEN3VL_MODEL_SIZE="${QWEN3VL_MODEL_SIZE:-$MODEL_SIZE}"
 QWEN3VL_MODEL_DIR="${QWEN3VL_MODEL_DIR:-$MODEL_DIR}"
-QWEN3VL_VLLM_HBM="${QWEN3VL_VLLM_HBM:-0.3}"
 QWEN3VL_DATASET="${QWEN3VL_DATASET:-HuggingFaceM4/ChartQA}"
 QWEN3VL_DATASET_SPLIT="${QWEN3VL_DATASET_SPLIT:-train}"
 QWEN3VL_DATASET_TASK="${QWEN3VL_DATASET_TASK:-chartqa}"
@@ -109,6 +107,19 @@ QWEN3VL_SSH_BATCH_SIZE="${QWEN3VL_SSH_BATCH_SIZE:-$NUM_WORKERS}"
 RUN_NAME="${RUN_NAME:-qwen3vl_${QWEN3VL_MODEL_SIZE}_chartqa_grpo}"
 QWEN3VL_RUN_ID="${QWEN3VL_RUN_ID:-$RUN_NAME}"
 JAX_ENABLE_COMPILATION_CACHE="${JAX_ENABLE_COMPILATION_CACHE:-false}"
+QWEN3VL_PERSISTENT_COMPILATION_CACHE="${QWEN3VL_PERSISTENT_COMPILATION_CACHE:-0}"
+QWEN3VL_JAX_CACHE_BUCKET_ROOT="${QWEN3VL_JAX_CACHE_BUCKET_ROOT:-$JAX_COMPILATION_CACHE_DIR}"
+QWEN3VL_CACHE_TPU_TYPE="${QWEN3VL_CACHE_TPU_TYPE:-unknown}"
+QWEN3VL_CACHE_SYNC_INTERVAL_SECONDS="${QWEN3VL_CACHE_SYNC_INTERVAL_SECONDS:-120}"
+if [ "$QWEN3VL_PERSISTENT_COMPILATION_CACHE" = 1 ]; then
+  case "$QWEN3VL_JAX_CACHE_BUCKET_ROOT" in
+    gs://*) ;;
+    *)
+      echo "[grpo] persistent cache root must be a gs:// URI" >&2
+      exit 2
+      ;;
+  esac
+fi
 
 # Resolve fixed vision caps from the configured maximum image area for the
 # vanilla rollout unless the caller supplied explicit values. ChartQA uses a
@@ -155,7 +166,6 @@ echo "[grpo] TPU=$TPU_NAME zone=$ZONE  engine=$ENGINE  venv=$VENV_PYTHON"
 echo "[grpo] model=$QWEN3VL_MODEL_DIR size=$QWEN3VL_MODEL_SIZE  mesh=$QWEN3VL_MESH_SHAPE"
 echo "[grpo] dataset=$QWEN3VL_DATASET split=$QWEN3VL_DATASET_SPLIT task=$QWEN3VL_DATASET_TASK partition=$QWEN3VL_CHARTQAPRO_PARTITION train_fraction=$QWEN3VL_CHARTQAPRO_TRAIN_FRACTION split_seed=$QWEN3VL_CHARTQAPRO_SPLIT_SEED"
 echo "[grpo] image_side_bound=$QWEN3VL_MAX_IMAGE_SIZE image_area_cap=$QWEN3VL_MAX_IMAGE_PIXELS"
-echo "[grpo] vllm_dp=${QWEN3VL_VLLM_DP:-1} (1=one rank per controller in global-mesh mode)"
 echo "[grpo] semantics=tunix-v1  iterations=$QWEN3VL_NUM_ITERATIONS  loss_agg=$QWEN3VL_LOSS_AGG_MODE"
 echo "[grpo] N_prompts=$QWEN3VL_NUM_PROMPTS  G=$QWEN3VL_NUM_GENERATIONS  steps=$QWEN3VL_MAX_STEPS  lr=$QWEN3VL_LR  weight_decay=$QWEN3VL_WEIGHT_DECAY  clip=$QWEN3VL_GRAD_CLIP  overfit=${QWEN3VL_OVERFIT:-0}"
 echo "[grpo] forced_vision_padding length=${QWEN3VL_FORCED_VISION_LENGTH:-off} windows=${QWEN3VL_FORCED_VISION_WINDOWS:-off} hw=${QWEN3VL_FORCED_VISION_HW:-off}"
@@ -167,6 +177,7 @@ echo "[grpo] checkpointing_disabled=$QWEN3VL_DISABLE_CHECKPOINTS"
 echo "[grpo] ssh_batch_size=$QWEN3VL_SSH_BATCH_SIZE"
 echo "[grpo] wandb=${QWEN3VL_WANDB:-0} entropy_every_n_rollouts=${QWEN3VL_WANDB_ENTROPY_EVERY_N_ROLLOUTS:-10}"
 echo "[grpo] jax_cache_enabled=$JAX_ENABLE_COMPILATION_CACHE  jax_cache=$JAX_COMPILATION_CACHE_DIR  local_log=$LOCAL_LOG_DIR/launcher.log"
+echo "[grpo] persistent_process_cache=$QWEN3VL_PERSISTENT_COMPILATION_CACHE root=$QWEN3VL_JAX_CACHE_BUCKET_ROOT tpu_type=$QWEN3VL_CACHE_TPU_TYPE sync_seconds=$QWEN3VL_CACHE_SYNC_INTERVAL_SECONDS"
 
 # Fail closed before starting monitors or the trainer. Worker homes are not
 # shared, so a local git check is insufficient: compare the complete runtime
@@ -265,78 +276,6 @@ if ! timeout "${QWEN3VL_PREFLIGHT_COLLECTIVE_TIMEOUT_SEC:-600}" \
 fi
 echo "[preflight] PASS region=$TPU_REGION"
 
-# Keep the TPU monitor stack armed for every launcher-driven run. Each worker
-# gets its own device/OOM/process-death guard against its worker-local log and
-# local HBM/RAM. Worker 0 additionally coordinates the pod-wide silence guard
-# and pre-kill all-worker py-spy capture. Any guard breach tears down the
-# trainer on every worker.
-# Watchdogs are opt-in. Production runs execute on capacity owned by
-# persistent Jobman hold tasks, and a watchdog failure must not tear down a
-# healthy trainer. Set QWEN3VL_START_GRPOMON=1 explicitly for a supervised
-# debugging run that needs the guard stack.
-if [ "${QWEN3VL_START_GRPOMON:-0}" = "1" ]; then
-  MONITOR_DIR="$LOCAL_LOG_DIR/grpomon"
-  REMOTE_MONITOR_DIR="/tmp/qwen3vl_grpomon_${DATE_TIME_STR}_${RUN_SAFE}"
-  mkdir -p "$MONITOR_DIR" "$HOME/.grpomon"
-
-  # Restart old monitors so they watch this run's fresh log rather than a
-  # stale path from a previous launch. Patterns are anchored to the script
-  # process itself, not this wrapper command line.
-  if [ "${QWEN3VL_RESTART_GRPOMON:-1}" = "1" ]; then
-    for pat in \
-      '^bash .*/device_watchdog[.]sh$' \
-      '^bash .*/grpo_worker_watchdog[.]sh$' \
-      '^bash .*/stall_watchdog[.]sh$' \
-      '^bash .*/pyspy_on_stall[.]sh$'; do
-      while read -r pid; do
-        [ -n "$pid" ] && kill "$pid" >/dev/null 2>&1 || true
-      done < <(pgrep -f "$pat" 2>/dev/null || true)
-    done
-  fi
-
-  # Arm a device/OOM guard on every worker. Worker homes and /tmp are not
-  # shared, so each process must read its own trainer log and sample its own
-  # chips. Treat a failure to arm even one guard as a launch failure.
-  REMOTE_DEVICE_MONITOR_CMD="set -uo pipefail; \
-    mkdir -p '${REMOTE_MONITOR_DIR}'; \
-    while read -r pid; do [ -n \"\$pid\" ] && kill \"\$pid\" >/dev/null 2>&1 || true; done < <(pgrep -f '^bash .*/grpo_worker_watchdog[.]sh$' 2>/dev/null || true); \
-    if [ -e '${REMOTE_LOG}' ] || [ -L '${REMOTE_LOG}' ]; then mv '${REMOTE_LOG}' '${REMOTE_LOG}.prelaunch.${DATE_TIME_STR}'; fi; \
-    if [ -e /tmp/qwen3vl_watchdog_killed ]; then mv /tmp/qwen3vl_watchdog_killed '/tmp/qwen3vl_watchdog_killed.prelaunch.${DATE_TIME_STR}'; fi; \
-    nohup env LOG='${REMOTE_LOG}' WD_LOG='${REMOTE_MONITOR_DIR}/device_watchdog.out' \
-      TPU_NAME='${TPU_NAME}' ZONE='${ZONE}' NUM_WORKERS='${NUM_WORKERS}' \
-      bash '${REPO_DIR}/scripts/grpo_worker_watchdog.sh' >/dev/null 2>&1 & \
-    monitor_pid=\$!; \
-    sleep 1; \
-    kill -0 \"\$monitor_pid\"; \
-    echo \"[grpomon] host=\$(hostname) device_watchdog_pid=\$monitor_pid log=${REMOTE_MONITOR_DIR}/device_watchdog.out\""
-  REMOTE_DEVICE_MONITOR_SHELL=$(printf 'bash -lc %q' "$REMOTE_DEVICE_MONITOR_CMD")
-  echo "[grpo] arming per-worker device/OOM guards"
-  if ! gcloud alpha compute tpus tpu-vm ssh "$TPU_NAME" --zone="$ZONE" \
-      --worker=all --batch-size="$QWEN3VL_SSH_BATCH_SIZE" \
-      --command="$REMOTE_DEVICE_MONITOR_SHELL"; then
-    echo "[grpo] failed to arm grpomon device guard on every worker; aborting" >&2
-    exit 3
-  fi
-
-  nohup env LOG="$REMOTE_LOG" WD_LOG="$MONITOR_DIR/stall_watchdog.out" \
-    STALL_SECS="${QWEN3VL_STALL_WATCHDOG_SECS:-2700}" \
-    TPU_NAME="$TPU_NAME" ZONE="$ZONE" NUM_WORKERS="$NUM_WORKERS" \
-    bash "$HOME/.grpomon/stall_watchdog.sh" >/dev/null 2>&1 &
-  STALL_WATCHDOG_PID=$!
-
-  nohup env LOG="$REMOTE_LOG" \
-    SILENT_SECS="${QWEN3VL_PYSPY_SILENT_SECS:-720}" \
-    OUT="$HOME/.grpomon/pyspy_${DATE_TIME_STR}_${RUN_SAFE}" \
-    TPU_NAME="$TPU_NAME" ZONE="$ZONE" NUM_WORKERS="$NUM_WORKERS" \
-    bash "$HOME/.grpomon/pyspy_on_stall.sh" >"$MONITOR_DIR/pyspy_on_stall.out" 2>&1 &
-  PYSPY_WATCHDOG_PID=$!
-
-  echo "[grpo] grpomon monitors started: device=all-workers stall=$STALL_WATCHDOG_PID pyspy=$PYSPY_WATCHDOG_PID"
-  echo "[grpo] grpomon logs: coordinator=$MONITOR_DIR per-worker=$REMOTE_MONITOR_DIR"
-else
-  echo "[grpo] grpomon monitors disabled (QWEN3VL_START_GRPOMON=0)"
-fi
-
 # Optional exports (only emitted when set) ------------------------------------
 SYS_PROMPT_EXPORT=""
 if [ -n "${QWEN3VL_SYSTEM_PROMPT:-}" ]; then
@@ -354,6 +293,7 @@ for name in \
   QWEN3VL_ACTOR_TRAIN_COMPLETION_MICRO_BATCH_SIZE \
   QWEN3VL_TRAIN_SEQ_LEN_BUCKETS \
   QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE \
+  QWEN3VL_MEMORY_PROBE_EXAMPLE_ID \
   QWEN3VL_DATA_SHUFFLE_SEED \
   QWEN3VL_TRAIN_EPOCHS \
   QWEN3VL_VERO_PROMPT_AUDIT_SHA256 \
@@ -390,28 +330,13 @@ done
 DEBUG_EXPORT_LINES=""
 for name in \
   SKIP_JAX_PRECOMPILE \
-  QWEN3VL_LOGPROB_PARITY_DIR \
-  QWEN3VL_TEXT_LOGPROB_DIAGNOSTIC \
-  QWEN3VL_VISION_BATCH_DIAGNOSTIC_ONLY \
-  QWEN3VL_LONG_DECODE_DIAGNOSTIC_ONLY \
-  QWEN3VL_LONG_DECODE_TOKENS \
   QWEN3VL_MEMORY_PROBE_MAX_IMAGE \
-  QWEN3VL_INPUT_OWNERSHIP_DIAGNOSTIC_ONLY \
-  QWEN3VL_INPUT_OWNERSHIP_B4_ONLY \
-  QWEN3VL_VISION_LAYER_DIAGNOSTIC_ONLY \
-  QWEN3VL_DECODER_LAYER_DIAGNOSTIC_ONLY \
-  QWEN3VL_DECODER_LAYER0_SUBDIAGNOSTIC_ONLY \
-  QWEN3VL_DECODER_LOCAL_B8_CONTROL \
-  QWEN3VL_DECODER_LOCAL_TP_CONTROL \
   QWEN3VL_DECODER_ATTENTION_BACKEND \
-  QWEN3VL_STABLE_PARITY_MATH \
   QWEN3VL_DUMP_ROLLOUT_INPUTS \
   QWEN3VL_DISABLE_CHUNKED_PREFILL \
   QWEN3VL_PREFILL_CHUNK_SIZE \
   QWEN3VL_POST_ROLLOUT_BARRIER_TIMEOUT_MS \
   QWEN3VL_ALLOW_LEGACY_MANIFEST \
-  QWEN3VL_VLLM_GLOBAL_MESH \
-  QWEN3VL_VLLM_INIT_WAVE_SIZE \
   QWEN3VL_ROLLOUT_HEARTBEAT_SEC \
   QWEN3VL_SAFETENSORS_LEAF_LOG; do
   if [ -n "${!name:-}" ]; then
@@ -441,9 +366,6 @@ REMOTE_CMD="set -uo pipefail; \
   export QWEN3VL_MODEL_DIR='${QWEN3VL_MODEL_DIR}'; \
   export QWEN3VL_MODEL_SIZE='${QWEN3VL_MODEL_SIZE}'; \
   export QWEN3VL_ROLLOUT_ENGINE='${ENGINE}'; \
-  export QWEN3VL_VLLM_HBM='${QWEN3VL_VLLM_HBM}'; \
-  export QWEN3VL_VLLM_DP='${QWEN3VL_VLLM_DP:-1}'; \
-  export QWEN3VL_VLLM_MAX_BATCHED_TOKENS='${QWEN3VL_VLLM_MAX_BATCHED_TOKENS:-16384}'; \
   export QWEN3VL_DATASET='${QWEN3VL_DATASET}'; \
   export QWEN3VL_DATASET_SPLIT='${QWEN3VL_DATASET_SPLIT}'; \
   export QWEN3VL_DATASET_TASK='${QWEN3VL_DATASET_TASK}'; \
@@ -483,6 +405,10 @@ REMOTE_CMD="set -uo pipefail; \
   export HF_DATASETS_CACHE='${HF_DATASETS_CACHE}'; \
   export JAX_ENABLE_COMPILATION_CACHE='${JAX_ENABLE_COMPILATION_CACHE}'; \
   export JAX_COMPILATION_CACHE_DIR='${JAX_COMPILATION_CACHE_DIR}'; \
+  export QWEN3VL_PERSISTENT_COMPILATION_CACHE='${QWEN3VL_PERSISTENT_COMPILATION_CACHE}'; \
+  export QWEN3VL_JAX_CACHE_BUCKET_ROOT='${QWEN3VL_JAX_CACHE_BUCKET_ROOT}'; \
+  export QWEN3VL_CACHE_TPU_TYPE='${QWEN3VL_CACHE_TPU_TYPE}'; \
+  export QWEN3VL_CACHE_SYNC_INTERVAL_SECONDS='${QWEN3VL_CACHE_SYNC_INTERVAL_SECONDS}'; \
   export QWEN3VL_OVERFIT='${QWEN3VL_OVERFIT:-0}'; \
   export QWEN3VL_TEMPERATURE='${QWEN3VL_TEMPERATURE:-1.0}'; \
   export QWEN3VL_TOP_P='${QWEN3VL_TOP_P:-0.95}'; \
@@ -514,9 +440,22 @@ REMOTE_CMD="set -uo pipefail; \
   rm -f '${REMOTE_LOG}'; \
   ln -s \"\${remote_unique_log}\" '${REMOTE_LOG}'; \
   echo \"[grpo] launch_utc=\$(date -u +%Y-%m-%dT%H:%M:%SZ) host=\${remote_host} pid=\${launch_pid} run=${RUN_NAME} run_safe=${RUN_SAFE} source_manifest_hash=${SOURCE_MANIFEST_HASH} log=\${remote_unique_log}\" > \"\${remote_unique_log}\"; \
+  cache_env=\"/tmp/qwen3vl_jax_cache_${RUN_SAFE}.env\"; \
+  cache_sync_pid=; \
+  if [ \"\$QWEN3VL_PERSISTENT_COMPILATION_CACHE\" = 1 ]; then \
+    bash scripts/jax_compilation_cache_worker.sh prepare \"\$cache_env\" >> \"\${remote_unique_log}\" 2>&1 || exit 12; \
+    source \"\$cache_env\"; \
+    bash scripts/jax_compilation_cache_worker.sh sync-loop \"\$cache_env\" >> \"\${remote_unique_log}\" 2>&1 & \
+    cache_sync_pid=\$!; \
+  fi; \
   set +e; \
   '${VENV_PYTHON}' -m qwen3vl.grpo >> \"\${remote_unique_log}\" 2>&1; \
   exit_code=\$?; \
+  if [ -n \"\$cache_sync_pid\" ]; then \
+    kill \"\$cache_sync_pid\" >/dev/null 2>&1 || true; \
+    wait \"\$cache_sync_pid\" 2>/dev/null || true; \
+    bash scripts/jax_compilation_cache_worker.sh sync-once \"\$cache_env\" >> \"\${remote_unique_log}\" 2>&1 || true; \
+  fi; \
   echo \"[\$(hostname)] exit=\${exit_code}; log=\${remote_unique_log} compat=${REMOTE_LOG}\"; \
   tail -40 \"\${remote_unique_log}\" || true; \
   exit \${exit_code}"

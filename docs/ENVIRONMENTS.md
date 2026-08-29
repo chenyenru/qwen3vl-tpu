@@ -4,12 +4,11 @@ The supported vanilla workflows use the existing unified environment:
 
 ```text
 $VENV
-default: ~/.venvs/qwen3vl-grpo-vllm
+default: ~/.venvs/qwen3vl-grpo
 Python: 3.12
 JAX: 0.9.2
 ```
 
-The venv name is historical. It does not mean vLLM is supported.
 
 ## Build
 
@@ -19,8 +18,7 @@ bash scripts/setup_env.sh
 ```
 
 `setup_env.sh` is the source of truth for package installation. Exact
-submodule revisions come from the superproject Git commit. vLLM and
-tpu-inference are neither initialized nor installed by the supported setup.
+submodule revisions come from the superproject Git commit.
 
 ## Verify
 

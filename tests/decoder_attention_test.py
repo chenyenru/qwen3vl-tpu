@@ -67,6 +67,37 @@ def test_optional_mesh_axis_requires_divisible_dimensions() -> None:
   assert decoder._axis_if_divisible(mesh, 'missing', 16) is None
 
 
+def test_splash_local_callable_is_stable_across_shard_map_cache_misses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  captured = []
+
+  def fake_shard_map(local_callable, **unused_kwargs):
+    captured.append(local_callable)
+    return local_callable
+
+  monkeypatch.setattr(jax, 'shard_map', fake_shard_map)
+  decoder._decoder_splash_local_callable.cache_clear()
+  decoder._decoder_splash_shard_map.cache_clear()
+  first_mesh = jax.sharding.AbstractMesh((1, 1), ('fsdp', 'tp'))
+  equivalent_mesh = jax.sharding.AbstractMesh((1, 1), ('fsdp', 'tp'))
+  other_mesh = jax.sharding.AbstractMesh((1, 1), ('data', 'model'))
+
+  decoder._decoder_splash_shard_map(
+      first_mesh, 'fsdp', 'tp', interpret=False
+  )
+  decoder._decoder_splash_shard_map.cache_clear()
+  decoder._decoder_splash_shard_map(
+      equivalent_mesh, 'fsdp', 'tp', interpret=False
+  )
+  decoder._decoder_splash_shard_map(
+      other_mesh, 'data', 'model', interpret=False
+  )
+
+  assert captured[0] is captured[1]
+  assert captured[0] is not captured[2]
+
+
 def test_splash_gqa_matches_dense_forward_and_gradients() -> None:
   query, key, value, mask = _inputs()
   scale = 128**-0.5
@@ -190,6 +221,53 @@ def test_splash_uses_legacy_actor_mesh_with_globally_sharded_state() -> None:
   assert float(state_sum) == 64.0
   assert bool(jnp.all(jnp.isfinite(output)))
   assert bool(jnp.all(jnp.isfinite(gradient)))
+
+
+def test_splash_prefill_jit_recovers_local_rollout_array_mesh() -> None:
+  if len(jax.devices()) < 2:
+    pytest.skip('requires a nontrivial local rollout mesh')
+  decoder._decoder_splash_kernel.cache_clear()
+  decoder._decoder_splash_shard_map.cache_clear()
+  query, key, value, mask = _inputs()
+  mesh = jax.sharding.Mesh(
+      np.asarray(jax.devices()[:2], dtype=object).reshape((2, 1)),
+      ('fsdp', 'tp'),
+  )
+  replicated = jax.sharding.NamedSharding(
+      mesh, jax.sharding.PartitionSpec()
+  )
+  query = jax.device_put(query[:1], replicated)
+  key = jax.device_put(key[:1], replicated)
+  value = jax.device_put(value[:1], replicated)
+  query_positions = jax.device_put(mask.query_positions[:1], replicated)
+  key_positions = jax.device_put(mask.key_positions[:1], replicated)
+  key_valid = jax.device_put(mask.key_valid[:1], replicated)
+
+  @jax.jit
+  def prefill(q, k, v, q_pos, k_pos, valid):
+    return decoder.splash_decoder_attention(
+        q,
+        k,
+        v,
+        decoder.DecoderAttentionMask(q_pos, k_pos, valid),
+        scale=128**-0.5,
+        batch_axis=None,
+        head_axis=None,
+        interpret=True,
+    )
+
+  with jax.set_mesh(mesh):
+    first = prefill(
+        query, key, value, query_positions, key_positions, key_valid
+    )
+    second = prefill(
+        query, key, value, query_positions + 1, key_positions, key_valid
+    )
+
+  assert first.shape == query.shape
+  assert second.shape == query.shape
+  assert bool(jnp.all(jnp.isfinite(first)))
+  assert bool(jnp.all(jnp.isfinite(second)))
 
 
 def test_splash_cache_does_not_capture_position_tracers() -> None:

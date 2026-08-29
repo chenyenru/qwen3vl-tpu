@@ -140,31 +140,39 @@ def validate_compilation_cache_safety(
     rollout_engine: str,
     process_count: int,
     compilation_cache_enabled: bool,
+    process_index: int = 0,
+    cache_dir: str = '',
+    process_isolated: bool = False,
 ) -> None:
   """Reject unsafe persistent-cache reads on host-local TPU rollout meshes.
 
   A warm persistent executable can carry device coordinates from process 0's
   local TPU subset and crash when a later process loads it onto a non-zero-base
-  subset.  This is the failure mode tracked by JAX issue #38004.  Vanilla
-  rollout creates one host-local mesh per process, whereas multi-host vLLM
-  uses the global mesh and does not need this restriction.
+  subset. This is the failure mode tracked by JAX issue #38004.
   """
-  if rollout_engine not in ('vanilla', 'vllm'):
+  if rollout_engine != 'vanilla':
     raise ValueError(f'Unknown rollout engine: {rollout_engine!r}.')
   if process_count < 1:
     raise ValueError(f'process_count must be positive; got {process_count}.')
+  if not 0 <= process_index < process_count:
+    raise ValueError(
+        f'process_index must be in [0, {process_count}); got {process_index}.'
+    )
   if (
-      rollout_engine == 'vanilla'
-      and process_count > 1
+      process_count > 1
       and compilation_cache_enabled
   ):
+    expected_component = f'process-{process_index:02d}'
+    if process_isolated and Path(cache_dir).name == expected_component:
+      return
     raise RuntimeError(
         'Multi-host vanilla rollout cannot safely use the JAX persistent '
         'compilation cache: warm executables may contain incompatible TPU '
         'device coordinates on non-zero-base host-local meshes, causing '
         '"Invalid logical z: enhanced-barrier-parent-phase-1" (JAX issue '
-        '#38004). Set JAX_ENABLE_COMPILATION_CACHE=false before starting '
-        'Python.'
+        '#38004). Use a verified process-isolated cache whose path ends in '
+        f'{expected_component!r}, or set JAX_ENABLE_COMPILATION_CACHE=false '
+        'before starting Python.'
     )
 
 
@@ -184,6 +192,14 @@ def initialize_jax(*, rollout_engine: str) -> None:
   validate_compilation_cache_safety(
       rollout_engine=rollout_engine,
       process_count=jax.process_count(),
+      process_index=jax.process_index(),
+      cache_dir=jax.config.jax_compilation_cache_dir,
+      process_isolated=(
+          os.environ.get(
+              'QWEN3VL_COMPILATION_CACHE_PROCESS_ISOLATED', '0'
+          ).strip().lower()
+          in ('1', 'true', 'yes', 'on')
+      ),
       compilation_cache_enabled=(
           jax.config.jax_enable_compilation_cache
       ),
@@ -661,7 +677,7 @@ def build_rollout_engine(
     actor_mesh: jax.sharding.Mesh,
     processor: Any,
 ) -> tuple[Any, Any | None, base_rollout.RolloutConfig]:
-  """Construct the selected vanilla or in-process vLLM rollout engine."""
+  """Construct the vanilla rollout engine."""
   rollout_config = base_rollout.RolloutConfig(
       max_tokens_to_generate=config.max_new_tokens,
       max_prompt_length=config.rollout_prompt_len,
@@ -669,114 +685,8 @@ def build_rollout_engine(
       top_p=config.top_p,
       top_k=config.top_k,
       eos_tokens=qwen_stop_token_ids(processor),
-      return_logprobs=(
-          config.rollout_engine == 'vanilla'
-          or config.logprob_parity_enabled
-      ),
+      return_logprobs=True,
   )
-  if config.rollout_engine == 'vllm':
-    if jax.process_count() > 1 and not config.vllm_global_mesh:
-      raise ValueError(
-          'Multi-host GRPO requires QWEN3VL_VLLM_GLOBAL_MESH=1. '
-          'Independent host-local vLLM engines advance PJRT launch IDs '
-          'independently and can hang when execution returns to the actor '
-          'global collectives.'
-      )
-    from tunix.rl.rollout import vllm_rollout
-
-    if config.vllm_global_mesh:
-      # Independent per-host vLLM programs advance PJRT launch IDs by
-      # different amounts and cannot safely alternate with the actor's global
-      # FSDP collectives. Keep vLLM on the same global device set instead.
-      os.environ['QWEN3VL_VLLM_GLOBAL_MESH'] = '1'
-      os.environ.pop('TUNIX_VLLM_USE_LOCAL_TPU_DEVICE_IDS', None)
-      if config.vllm_dp == 1:
-        # Preserve the proven default: one vLLM DP rank per JAX controller,
-        # with TP equal to the actor's host-local TP width.
-        vllm_data_parallel_size = jax.process_count()
-        tensor_parallel_size = (
-            config.mesh_shape[1] if len(config.mesh_shape) > 1 else 1
-        )
-      else:
-        # Large pods can use fewer, wider DP ranks while retaining the same
-        # global device set. This keeps every controller in the same global
-        # program but avoids backend limits at very large DP degrees.
-        total_devices = jax.device_count()
-        if total_devices % config.vllm_dp:
-          raise ValueError(
-              'QWEN3VL_VLLM_DP must divide the global TPU device count in '
-              f'global-mesh mode; got dp={config.vllm_dp}, '
-              f'devices={total_devices}.'
-          )
-        vllm_data_parallel_size = config.vllm_dp
-        tensor_parallel_size = total_devices // config.vllm_dp
-    else:
-      os.environ.pop('QWEN3VL_VLLM_GLOBAL_MESH', None)
-      os.environ.setdefault('TUNIX_VLLM_USE_LOCAL_TPU_DEVICE_IDS', '1')
-      vllm_data_parallel_size = config.vllm_dp
-      tensor_parallel_size = (
-          config.mesh_shape[1] if len(config.mesh_shape) > 1 else 1
-      )
-    engine_config = base_rollout.RolloutConfig(
-        max_tokens_to_generate=config.max_new_tokens,
-        max_prompt_length=config.rollout_prompt_len,
-        temperature=config.temperature,
-        top_p=config.top_p,
-        top_k=config.top_k,
-        eos_tokens=qwen_stop_token_ids(processor),
-        tensor_parallel_size=tensor_parallel_size,
-        data_parallel_size=vllm_data_parallel_size,
-        rollout_vllm_model_version=model_directory,
-        rollout_vllm_hf_config_path=model_directory,
-        rollout_vllm_tpu_backend_type='jax',
-        return_logprobs=(
-            config.num_iterations > 1 or config.logprob_parity_enabled
-        ),
-        rollout_vllm_init_with_random_weights=True,
-        rollout_vllm_hbm_utilization=config.vllm_hbm,
-        # The runner chunks the local completion batch before calling the
-        # rollout engine.  Size vLLM for that actual request, not for every
-        # completion produced by the whole outer step; otherwise large VERO
-        # batches allocate a needlessly huge scheduler/KV-cache state even
-        # when QWEN3VL_ROLLOUT_BATCH_SIZE is small.
-        rollout_vllm_max_num_seqs=(
-            (
-                config.rollout_batch_size
-                or config.num_prompts * config.num_generations
-            )
-            * (jax.process_count() if config.vllm_global_mesh else 1)
-        ),
-        rollout_vllm_max_num_batched_tokens=config.vllm_max_batched_tokens,
-        # ChartQA images are normalized to a fixed square before rollout.
-        # Tell vLLM the same bound so it does not reserve/validate against the
-        # model processor's much larger default (16,777,216 pixels, or 16,384
-        # merged visual tokens for Qwen3-VL).  Keeping the rollout processor
-        # contract aligned lets max_num_batched_tokens reflect the real input
-        # shapes instead of that unreachable worst case.
-        rollout_vllm_kwargs={
-            'mm_processor_kwargs': {
-                'max_pixels': config.max_image_pixels,
-            },
-        },
-    )
-    logger.info(
-        '[rollout] engine=vllm tp=%d dp=%d global_mesh=%s '
-        'hbm_util=%s model_dir=%s',
-        tensor_parallel_size,
-        vllm_data_parallel_size,
-        config.vllm_global_mesh,
-        config.vllm_hbm,
-        model_directory,
-    )
-    rollout = vllm_rollout.VllmRollout(
-        model,
-        processor.tokenizer,
-        cache_config_or_size=config.rollout_cache_size,
-        mesh=actor_mesh,
-        rollout_config=engine_config,
-    )
-    return rollout, None, rollout_config
-
   rollout_mesh = make_local_rollout_mesh(config.rollout_fsdp)
   logger.info(
       'Loading local replicated rollout copy on %s (proc %d)',
@@ -1407,7 +1317,7 @@ def start_pyspy_timeout(config: TrainerConfig, stage: str, timeout_sec: int):
   proc = jax.process_index()
   worker_id = os.environ.get('JAX_PROCESS_ID', 'unknown')
   pyspy = os.environ.get(
-      'PYSPY', '/home/rebecca/.venvs/qwen3vl-grpo-vllm/bin/py-spy'
+      'PYSPY', 'py-spy'
   )
   output_path = (
       f'/tmp/qwen3vl_pyspy_{config.run_id}_{stage}_'

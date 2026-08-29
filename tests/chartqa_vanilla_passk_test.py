@@ -846,19 +846,14 @@ class VanillaEvaluatorContractTest(unittest.TestCase):
   def test_system_prompt_matches_grpo_default(self):
     self.assertEqual(evaluator.SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT)
 
-  def test_launcher_wires_batching_and_enables_cpu_autokill(self):
+  def test_launcher_wires_vanilla_batching(self):
     launcher = (
         _REPO_ROOT / 'scripts' / 'run_eval_chartqa_vanilla_passk.sh'
-    ).read_text()
-    watchdog = (
-        _REPO_ROOT / 'scripts' / 'eval_resource_watchdog.sh'
     ).read_text()
     self.assertIn('CANDIDATE_BATCH_SIZE="${CANDIDATE_BATCH_SIZE:-1}"', launcher)
     self.assertIn("--candidate-batch-size '${CANDIDATE_BATCH_SIZE}'", launcher)
     self.assertIn('SCALAR_ROLLOUT_LANES="${SCALAR_ROLLOUT_LANES:-4}"', launcher)
     self.assertIn("--scalar-rollout-lanes '${SCALAR_ROLLOUT_LANES}'", launcher)
-    self.assertIn('ROLLOUT_ENGINE="${ROLLOUT_ENGINE:-vanilla}"', launcher)
-    self.assertIn('vLLM is unsupported', launcher)
     self.assertNotIn('qwen3vl8b_vero_gpu256', launcher)
     self.assertNotIn('gs://rebecca_central1', launcher)
     self.assertIn(
@@ -873,9 +868,6 @@ class VanillaEvaluatorContractTest(unittest.TestCase):
     self.assertIn("--candidate-seed-step '${CANDIDATE_SEED_STEP}'", launcher)
     self.assertIn('coordination_loop', launcher)
     self.assertIn("FAILURE-'\"\\$WID\"", launcher)
-    self.assertIn('EVAL_MONITOR_ENABLED="${EVAL_MONITOR_ENABLED:-0}"', launcher)
-    self.assertNotIn('TUNIX_VLLM_USE_LOCAL_TPU_DEVICE_IDS', launcher)
-    self.assertIn("--rollout-engine '${ROLLOUT_ENGINE}'", launcher)
     self.assertIn('EVALUATE_BASE_MODEL="${EVALUATE_BASE_MODEL:-0}"', launcher)
     self.assertIn(
         'base-model evaluation requires CHECKPOINT_STEPS=0', launcher
@@ -898,8 +890,6 @@ class VanillaEvaluatorContractTest(unittest.TestCase):
     self.assertIn(r'--worker-index "\$LOGICAL_WID"', launcher)
     self.assertIn("--worker-count '${EVAL_WORKER_COUNT}'", launcher)
     self.assertIn('--worker="$EVAL_WORKER_TARGET"', launcher)
-    self.assertIn('EVAL_CPU_KILL_PCT="${EVAL_CPU_KILL_PCT:-95}"', launcher)
-    self.assertIn('CPU_KILL_PCT="${EVAL_CPU_KILL_PCT:-95}"', watchdog)
 
 
 if __name__ == '__main__':

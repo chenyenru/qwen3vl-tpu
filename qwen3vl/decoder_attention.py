@@ -305,6 +305,26 @@ def _local_decoder_splash_attention(
 
 
 @functools.lru_cache(maxsize=32)
+def _decoder_splash_local_callable(
+    trace_scope: tuple[str, ...], interpret: bool
+) -> Any:
+  """Return one stable local callable for each actor/rollout mesh scope.
+
+  The shard-map cache can be missed when JAX constructs an equivalent mesh
+  object for a new outer actor trace. Creating a fresh ``partial`` on that
+  miss makes the nested Splash function look newly defined to JAX and causes
+  expensive per-layer retracing. Cache the partial independently by its
+  structural scope so equivalent mesh objects share the same function
+  identity.
+  """
+  return functools.partial(
+      _local_decoder_splash_attention,
+      trace_scope=trace_scope,
+      interpret=interpret,
+  )
+
+
+@functools.lru_cache(maxsize=32)
 def _decoder_splash_shard_map(
     mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh,
     batch_axis: str | None,
@@ -327,11 +347,7 @@ def _decoder_splash_shard_map(
   key_spec = jax.sharding.PartitionSpec(batch_axis, head_axis, None, None)
   ids_spec = jax.sharding.PartitionSpec(batch_axis, None)
   return jax.shard_map(
-      functools.partial(
-          _local_decoder_splash_attention,
-          trace_scope=trace_scope,
-          interpret=interpret,
-      ),
+      _decoder_splash_local_callable(trace_scope, interpret),
       mesh=mesh,
       in_specs=(query_spec, key_spec, key_spec, ids_spec, ids_spec),
       out_specs=query_spec,

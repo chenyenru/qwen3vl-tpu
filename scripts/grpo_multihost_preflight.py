@@ -38,8 +38,7 @@ REQUIRED_DISTRIBUTION_VERSIONS = {
     'math-verify': '0.9.0',
 }
 RUNTIME_SUBMODULES = {
-    # Vanilla training imports Tunix. The retained vLLM and tpu-inference
-    # submodules are provenance-only and must not block this acceptance gate.
+    # Vanilla training imports Tunix.
     'vendor/tunix': ('tunix/',),
     # ChartQAPro training imports the official prompt templates, answer
     # extraction, and relaxed scoring implementation from this pinned tree.
@@ -217,12 +216,8 @@ def _source_identity(repo: Path) -> dict[str, Any]:
               '.gitmodules',
               'pyproject.toml',
               'scripts/grpo_launch.sh',
-              'scripts/prepare_vero_chartocr_free_v5p128_worker.sh',
               'scripts/run_rl_vanilla.sh',
-              'scripts/run_vero_chartocr_free_v5p128.sh',
               'scripts/grpo_multihost_preflight.py',
-              'scripts/audit_vero_chartocr_prompt_lengths.py',
-              'scripts/validate_vero_chartocr_checkpoint.py',
               'scripts/setup_env.sh',
           )
       )

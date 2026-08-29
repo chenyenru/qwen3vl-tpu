@@ -477,6 +477,27 @@ def _load_vero_chart_ocr_dataset(
   return selected
 
 
+def load_vero_chart_ocr_example_by_id(
+    dataset_id: str, split: str, sample_id: str
+) -> dict[str, Any]:
+  """Load one uniquely identified example from the audited VERO selection."""
+  sample_id = sample_id.strip()
+  if not sample_id:
+    raise ValueError('VERO probe example id must be non-empty.')
+  selected = _load_vero_chart_ocr_dataset(dataset_id, split)
+  matching_indices = [
+      index
+      for index, value in enumerate(selected['id'])
+      if str(value).strip() == sample_id
+  ]
+  if len(matching_indices) != 1:
+    raise ValueError(
+        'VERO probe example id must match exactly one selected row: '
+        f'id={sample_id!r} matches={len(matching_indices)}.'
+    )
+  return PrepareVeroChartOCR().map(dict(selected[matching_indices[0]]))
+
+
 def _load_hf_dataset(dataset_id: str, split: str) -> datasets.Dataset:
   """Load either a Hub dataset or a local ``save_to_disk`` artifact."""
   is_saved_to_disk = os.path.isdir(dataset_id) and any(

@@ -146,6 +146,25 @@ def test_vero_audit_and_selection_happen_before_scheduling(
   ) == {'numeric': 1, 'string_match': 1}
 
 
+def test_load_vero_probe_example_by_unique_id(monkeypatch) -> None:
+  rows = [_vero_row(0), _vero_row(1, reward_type='numeric')]
+  selected = datasets.Dataset.from_list(rows)
+  monkeypatch.setattr(
+      data_lib, '_load_vero_chart_ocr_dataset', lambda *_: selected
+  )
+
+  example = data_lib.load_vero_chart_ocr_example_by_id(
+      '/canonical/Vero-600k', 'train', 'row-1'
+  )
+  assert example['id'] == 'row-1'
+  assert example['reward_type'] == 'numeric'
+
+  with pytest.raises(ValueError, match='matches=0'):
+    data_lib.load_vero_chart_ocr_example_by_id(
+        '/canonical/Vero-600k', 'train', 'missing'
+    )
+
+
 def test_exact_epoch_schedule_covers_every_row_and_only_pads_final_batch(
 ) -> None:
   rows = [{'value': index} for index in range(5)]

@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+import contextlib
 import hashlib
 import io
 import logging
@@ -167,6 +168,15 @@ def _local_device_ids() -> list[str]:
       str(getattr(device, 'id', getattr(device, 'device_kind', device)))
       for device in jax.local_devices()
   ]
+
+
+def _named_mesh_from_tree(tree) -> jax.sharding.Mesh | None:
+  """Return the first concrete NamedSharding mesh carried by ``tree``."""
+  for leaf in jax.tree.leaves(tree):
+    mesh = getattr(getattr(leaf, 'sharding', None), 'mesh', None)
+    if mesh is not None and not mesh.empty:
+      return mesh
+  return None
 
 
 def _categorical_per_row(
@@ -396,11 +406,19 @@ class Qwen3VLSampler:
     self._flattened_model_state = jax.tree.leaves(
         self._model_state, is_leaf=lambda x: isinstance(x, nnx.Variable)
     )
+    self._prefill_mesh = _named_mesh_from_tree(self._flattened_model_state)
     self._cache_size = cache_size
     self._config: model_lib.ModelConfig = model.config
     self._processor = processor
     self._tokenizer = processor.tokenizer
 
+    # Prefill used to execute the merged NNX model eagerly once per rollout
+    # chunk.  That recreates thousands of JAX/Pallas trace scopes around the
+    # vision and decoder Splash shard-maps, so a fixed-shape B=1 rollout paid
+    # roughly a minute of tracing/lowering on every image.  Keep one stable
+    # top-level JIT, just like decode, and pass parameters dynamically so
+    # sync_from_actor() can update weights without rebuilding the callable.
+    self._compiled_prefill_model_fn = jax.jit(self._prefill_model_fn)
     self._compiled_decode_fn = jax.jit(self._decode_fn)
 
   @property
@@ -414,6 +432,42 @@ class Qwen3VLSampler:
   # ------------------------------------------------------------------
   # Prefill
   # ------------------------------------------------------------------
+
+  def _prefill_model_fn(
+      self,
+      params: statelib.State,
+      input_ids: jax.Array,
+      positions_3d: jax.Array,
+      pixel_values: jax.Array | None,
+      vision_grid: VisionGridData | None,
+      cache,
+      attention_mask: jax.Array,
+  ):
+    """Run one model prefill behind a stable, reusable JIT boundary."""
+    model = nnx.merge(self._model_graphdef, params)
+    logits, new_cache = model(
+        input_ids,
+        positions_3d,
+        pixel_values,
+        vision_grid,
+        cache,
+        attention_mask,
+    )
+    # Rollout needs only the distribution following the final prompt token.
+    # Keep the slice inside the compiled graph so the full [B, L, V] logits
+    # tensor never crosses the JIT boundary and XLA can sink it toward the LM
+    # head when profitable.
+    return logits[:, -1:, :], new_cache
+
+  def _run_compiled_prefill_model(self, *args):
+    """Execute compiled prefill with the host-local rollout mesh active."""
+    mesh_context = (
+        jax.set_mesh(self._prefill_mesh)
+        if self._prefill_mesh is not None
+        else contextlib.nullcontext()
+    )
+    with mesh_context:
+      return self._compiled_prefill_model_fn(*args)
 
   def _prefill(
       self,
@@ -532,7 +586,6 @@ class Qwen3VLSampler:
         cache=_tree_shape_summary(cache),
         devices=_local_device_ids(),
     )
-    model = nnx.merge(self._model_graphdef, self._flattened_model_state)
     grid_cu_seqlens = (
         np.asarray(vision_grid.cu_seqlens).tolist()
         if vision_grid is not None
@@ -663,7 +716,8 @@ class Qwen3VLSampler:
         pixels=_array_shape(pixel_values_jax),
     )
     try:
-      logits, cache = model(
+      logits, cache = self._run_compiled_prefill_model(
+          self._flattened_model_state,
           input_ids_jax,
           positions_3d,
           pixel_values_jax,

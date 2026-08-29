@@ -15,7 +15,7 @@
 """Export a GRPO Orbax checkpoint back to a HuggingFace safetensors dir.
 
 The GRPO trainer (qwen3vl.grpo) saves the full model state as an
-Orbax PyTree checkpoint; the eval harness (tpu-vero-eval / vLLM) consumes a
+Orbax PyTree checkpoint; downstream evaluation tools consume a
 HuggingFace model directory. This script inverts the HF->nnx key/transform
 mapping in qwen3vl.params._get_key_and_transform_mapping to produce a
 weights-only-different clone of the base model directory.

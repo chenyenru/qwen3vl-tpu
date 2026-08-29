@@ -61,21 +61,14 @@ NUM_CANDIDATES="${NUM_CANDIDATES:-64}"
 CANDIDATE_BATCH_SIZE="${CANDIDATE_BATCH_SIZE:-1}"
 SCALAR_ROLLOUT_LANES="${SCALAR_ROLLOUT_LANES:-4}"
 CANDIDATE_SEED_STEP="${CANDIDATE_SEED_STEP:-0}"
-ROLLOUT_ENGINE="${ROLLOUT_ENGINE:-vanilla}"
 RUN_NAME="${RUN_NAME:-qwen3vl8b_grpo_${EVAL_TASK}_pass64_$(date -u +%Y%m%dT%H%M%SZ)}"
 GCS_OUTPUT="${GCS_OUTPUT:-${GCS_BUCKET%/}/lmms_eval/$RUN_NAME}"
 LOCAL_OUTPUT="${LOCAL_OUTPUT:-/home/rebecca/lmms_eval/$RUN_NAME}"
 CHIPS_PER_PROCESS_BOUNDS="${CHIPS_PER_PROCESS_BOUNDS:-2,2,1}"
 MERGE_ON_WORKER_ZERO="${MERGE_ON_WORKER_ZERO:-1}"
-EVAL_MONITOR_ENABLED="${EVAL_MONITOR_ENABLED:-0}"
-EVAL_MONITOR_INTERVAL="${EVAL_MONITOR_INTERVAL:-12}"
 EVAL_COORDINATION_INTERVAL="${EVAL_COORDINATION_INTERVAL:-10}"
 EVAL_HEARTBEAT_TIMEOUT="${EVAL_HEARTBEAT_TIMEOUT:-120}"
 EVAL_STARTUP_TIMEOUT="${EVAL_STARTUP_TIMEOUT:-300}"
-EVAL_HBM_KILL_PCT="${EVAL_HBM_KILL_PCT:-96}"
-EVAL_RAM_KILL_PCT="${EVAL_RAM_KILL_PCT:-93}"
-EVAL_CPU_KILL_PCT="${EVAL_CPU_KILL_PCT:-95}"
-EVAL_STALL_SECS="${EVAL_STALL_SECS:-1800}"
 EVAL_LAUNCH_VALIDATE_ONLY="${EVAL_LAUNCH_VALIDATE_ONLY:-0}"
 EVAL_WORKER_TARGET="${EVAL_WORKER_TARGET:-all}"
 if [[ "$EVAL_WORKER_TARGET" == 'all' ]]; then
@@ -137,10 +130,6 @@ EVAL_JAX_CACHE_URI="${EVAL_JAX_CACHE_URI:-${GCS_BUCKET%/}/jax_caches/qwen3vl_${E
 TPU_REGION="${TPU_REGION:-${ZONE%-*}}"
 SOURCE_REVISION="${SOURCE_REVISION:-$(git -C "$REPO_DIR" rev-parse HEAD)}"
 
-if [[ "$ROLLOUT_ENGINE" != 'vanilla' ]]; then
-  echo '[vanilla-eval] vLLM is unsupported; set ROLLOUT_ENGINE=vanilla' >&2
-  exit 2
-fi
 if [[ ! "$CANDIDATE_SEED_STEP" =~ ^[0-9]+$ ]]; then
   echo '[vanilla-eval] CANDIDATE_SEED_STEP must be a non-negative integer' >&2
   exit 2
@@ -168,10 +157,9 @@ trap 'rm -f "$LOCAL_TARBALL" "$LOCAL_REMOTE_SCRIPT"' EXIT
 
 echo "[vanilla-eval] task=$EVAL_TASK dataset=$DATASET_ID/$DATASET_CONFIG:$DATASET_SPLIT TPU=$TPU_NAME workers=$NUM_WORKERS target=$EVAL_WORKER_TARGET logical_workers=$EVAL_WORKER_COUNT index_offset=$EVAL_WORKER_INDEX_OFFSET steps=$CHECKPOINT_STEPS base_model=$EVALUATE_BASE_MODEL"
 echo "[vanilla-eval] checkpoints=$CHECKPOINT_DIR"
-echo "[vanilla-eval] engine=$ROLLOUT_ENGINE shards=$SHARD_STOP/$TOTAL_SHARDS candidates=$NUM_CANDIDATES candidate_batch_size=$CANDIDATE_BATCH_SIZE scalar_rollout_lanes=$SCALAR_ROLLOUT_LANES image_long_edge=$IMAGE_LONG_EDGE prompt=$PROMPT_LENGTH response=$MAX_NEW_TOKENS cache=$CACHE_SIZE"
+echo "[vanilla-eval] engine=vanilla shards=$SHARD_STOP/$TOTAL_SHARDS candidates=$NUM_CANDIDATES candidate_batch_size=$CANDIDATE_BATCH_SIZE scalar_rollout_lanes=$SCALAR_ROLLOUT_LANES image_long_edge=$IMAGE_LONG_EDGE prompt=$PROMPT_LENGTH response=$MAX_NEW_TOKENS cache=$CACHE_SIZE"
 echo "[vanilla-eval] candidate_seed_step=$CANDIDATE_SEED_STEP source=$SOURCE_REVISION jax_cache=$EVAL_JAX_CACHE_URI"
 echo "[vanilla-eval] GCS=$GCS_OUTPUT"
-echo "[vanilla-eval] monitor=$EVAL_MONITOR_ENABLED interval=${EVAL_MONITOR_INTERVAL}s HBM_KILL=${EVAL_HBM_KILL_PCT}% RAM_KILL=${EVAL_RAM_KILL_PCT}% CPU_KILL=${EVAL_CPU_KILL_PCT}% stall=${EVAL_STALL_SECS}s"
 echo "[vanilla-eval] guard_attempt=$EVAL_ATTEMPT_ID guard_dir=$EVAL_GUARD_DIR"
 
 # The guard directory is created on TPU workers. The launch host may have a
@@ -182,7 +170,6 @@ echo "[vanilla-eval] guard_attempt=$EVAL_ATTEMPT_ID guard_dir=$EVAL_GUARD_DIR"
 tar czf "$LOCAL_TARBALL" -C "$REPO_DIR" \
   qwen3vl \
   scripts/eval_chartqa_vanilla_passk.py \
-  scripts/eval_resource_watchdog.sh \
   scripts/run_eval_after_grpo.sh \
   scripts/run_eval_chartqa_vanilla_passk.sh \
   scripts/validate_passk_output.py \
@@ -337,7 +324,6 @@ if [[ '${EVALUATE_BASE_MODEL}' == '1' ]]; then
   BASE_MODEL_ARG='--base-model-only'
 fi
 LOG='/home/rebecca/lmms_eval/${RUN_NAME}/worker-'"\$WID"'/run.log'
-WD_LOG='/home/rebecca/lmms_eval/${RUN_NAME}/worker-'"\$WID"'/resource_watchdog.log'
 echo "[vanilla-eval] host=\$HN physical_worker=\$WID logical_worker=\$LOGICAL_WID log=\$LOG"
 set +e
 '${VENV_PYTHON}' -u '${REMOTE_ROOT}/scripts/eval_chartqa_vanilla_passk.py' \
@@ -362,7 +348,6 @@ set +e
   --num-candidates '${NUM_CANDIDATES}' \
   --candidate-batch-size '${CANDIDATE_BATCH_SIZE}' \
   --scalar-rollout-lanes '${SCALAR_ROLLOUT_LANES}' \
-  --rollout-engine '${ROLLOUT_ENGINE}' \
   --source-revision '${SOURCE_REVISION}' \
   --tpu-region '${TPU_REGION}' \
   --input-bucket-uri '${GCS_BUCKET}' \
@@ -381,7 +366,7 @@ printf 'attempt=%s run=%s source=%s pid=%s command=%s\n' \
   '${REMOTE_ROOT}/scripts/eval_chartqa_vanilla_passk.py' \
   >'${EVAL_GUARD_DIR}/PID-'"\$WID"
 
-# Failure propagation is mandatory even when resource watchdogs are disabled.
+# Propagate peer failures across evaluation workers.
 evaluator_pid_matches() {
   local pid_file='${EVAL_GUARD_DIR}/PID-'"\$WID"
   local command='${REMOTE_ROOT}/scripts/eval_chartqa_vanilla_passk.py'
@@ -449,24 +434,6 @@ coordination_loop() {
 coordination_loop &
 COORD_PID=\$!
 
-if [[ '${EVAL_MONITOR_ENABLED}' == '1' ]]; then
-  env \
-    EVAL_PID="\$EVAL_PID" \
-    EVAL_LOG="\$LOG" \
-    WD_LOG="\$WD_LOG" \
-    SHARED_STOP_MARKER='${SHARED_STOP_MARKER}' \
-    WORKER_INDEX="\$WID" \
-    VENV_PYTHON='${VENV_PYTHON}' \
-    EVAL_MONITOR_INTERVAL='${EVAL_MONITOR_INTERVAL}' \
-    EVAL_HBM_KILL_PCT='${EVAL_HBM_KILL_PCT}' \
-    EVAL_RAM_KILL_PCT='${EVAL_RAM_KILL_PCT}' \
-    EVAL_CPU_KILL_PCT='${EVAL_CPU_KILL_PCT}' \
-    EVAL_STALL_SECS='${EVAL_STALL_SECS}' \
-    bash '${REMOTE_ROOT}/scripts/eval_resource_watchdog.sh' &
-  WD_PID=\$!
-else
-  WD_PID=''
-fi
 
 wait "\$EVAL_PID"
 EVAL_STATUS=\$?
@@ -483,18 +450,9 @@ else
     "\$WID" "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     >'${EVAL_GUARD_DIR}/DONE-'"\$WID"
 fi
-if [[ -n "\$WD_PID" ]]; then
-  wait "\$WD_PID"
-  WD_STATUS=\$?
-else
-  WD_STATUS=0
-fi
 set -e
 if [[ "\$EVAL_STATUS" -ne 0 ]]; then
   exit "\$EVAL_STATUS"
-fi
-if [[ "\$WD_STATUS" -ne 0 ]]; then
-  exit "\$WD_STATUS"
 fi
 rm -f /tmp/qwen3vl_vanilla_eval.lock.meta
 EOF

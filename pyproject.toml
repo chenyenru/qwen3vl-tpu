@@ -9,10 +9,6 @@ include = ["qwen3vl*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-m 'not unsupported_vllm'"
-markers = [
-  "unsupported_vllm: provenance-only vLLM coverage excluded from acceptance",
-]
 
 [build-system]
 requires = ["setuptools>=68"]
