@@ -18,10 +18,8 @@ def test_defaults_are_fixed_tunix_v1() -> None:
   assert config.dapo_overlong_buffer_penalty == 1.0
   assert config.dapo_overlong_max_response_length == config.max_new_tokens
   assert config.lr_schedule_updates_per_step == 1
-  assert not config.gradient_diagnostics_enabled
   assert not config.replicate_prompts
   assert config.train_seq_len_buckets == (1536,)
-  assert not config.completion_grad_memory_probe
   assert config.wandb_project == 'qwen3vl-grpo-verify'
   assert config.wandb_entity is None
   assert config.wandb_mode == 'online'
@@ -101,17 +99,3 @@ def test_sequence_length_buckets_parse_auto_and_explicit() -> None:
       'QWEN3VL_TRAIN_SEQ_LEN_BUCKETS': '1024,4096,17152',
   })
   assert explicit.train_seq_len_buckets == (1024, 4096, 17152)
-
-
-
-
-def test_completion_grad_memory_probe_parses_configured_buckets() -> None:
-  config = config_lib.TrainerConfig.from_env({
-      'QWEN3VL_MAX_NEW_TOKENS': '16384',
-      'QWEN3VL_MAX_SEQ_LEN': '17152',
-      'QWEN3VL_ROLLOUT_CACHE_SIZE': '17152',
-      'QWEN3VL_TRAIN_SEQ_LEN_BUCKETS': 'auto',
-      'QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE': '6144,17152',
-      'QWEN3VL_KL_COEFF': '0',
-  })
-  assert config.completion_grad_memory_probe == (6144, 17152)

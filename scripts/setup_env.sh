@@ -56,7 +56,7 @@ ensure_os_login_ssh_key() {
 if [ "${TPU_VLM_ON_WORKER:-0}" != "1" ]; then
   # shellcheck disable=SC1091
   source "${QWEN3VL_CONFIG_FILE:-$HERE/config.sh}"
-  REMOTE_USER="${REMOTE_USER:-rebecca}"
+  REMOTE_USER="${REMOTE_USER:-${USER}}"
   ensure_agent_keys
   ensure_os_login_ssh_key
   echo "[setup_env] fanning out to all $NUM_WORKERS workers of $TPU_NAME ($ZONE)"
@@ -136,7 +136,7 @@ uv pip install --python "$VENV/bin/python" --index-strategy unsafe-best-match \
 echo "[install] pinned ChartQAPro scorer (editable, no-deps)"
 uv pip install --python "$VENV/bin/python" --no-deps -e "$VERO_DIR" \
   2>&1 | tail -2
-uv pip install --python "$VENV/bin/python" sacrebleu loguru 2>&1 | tail -2
+uv pip install --python "$VENV/bin/python" sacrebleu loguru pytz 2>&1 | tail -2
 
 # 5. libtpu is not pulled by the resolver (no [tpu] extra index) — install it.
 echo "[install] libtpu (jax-releases find-links)"

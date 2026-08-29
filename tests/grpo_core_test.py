@@ -104,6 +104,7 @@ def test_chartqapro_split_is_deterministic_and_chart_disjoint() -> None:
 
 
 def test_chartqapro_prepare_and_official_reward() -> None:
+  pytest.importorskip('torch')
   row = {
       'image': Image.new('RGB', (8, 8), 'white'),
       'Question': ['What is shown?', 'What is the value?'],
@@ -618,18 +619,6 @@ def test_vanilla_actor_topology_is_process_fsdp_and_local_tp() -> None:
     runtime_lib.validate_vanilla_actor_topology(
         (8, 4), process_count=8, local_device_count=4, device_count=31
     )
-
-
-def test_multihost_requires_preflight_sha256() -> None:
-  runtime_lib.validate_multihost_preflight_identity(None, process_count=1)
-  runtime_lib.validate_multihost_preflight_identity(
-      'a' * 64, process_count=8
-  )
-  for invalid in (None, 'unknown', 'a' * 12, 'g' * 64):
-    with pytest.raises(RuntimeError, match='launcher preflight'):
-      runtime_lib.validate_multihost_preflight_identity(
-          invalid, process_count=8
-      )
 
 
 def test_single_process_finite_gate_rejects_before_update(monkeypatch) -> None:

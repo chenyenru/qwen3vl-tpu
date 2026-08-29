@@ -168,7 +168,6 @@ class TrainerConfig:
   max_new_tokens: int
   max_seq_len: int
   train_seq_len_buckets: tuple[int, ...]
-  completion_grad_memory_probe: tuple[int, ...]
   rollout_cache_size: int
   rollout_prompt_len: int
   max_image_size: int
@@ -214,7 +213,6 @@ class TrainerConfig:
   run_id: str
   ckpt_dir: str
   sample_dump_dir: str | None
-  gradient_diagnostics_dir: str | None
   replicate_prompts: bool
   resume_from: str | None
   resume_from_step: int | None
@@ -236,12 +234,6 @@ class TrainerConfig:
   @property
   def sample_dump_enabled(self) -> bool:
     return self.sample_dump_dir not in (None, '', '0', 'false', 'False')
-
-  @property
-  def gradient_diagnostics_enabled(self) -> bool:
-    return self.gradient_diagnostics_dir not in (
-        None, '', '0', 'false', 'False'
-    )
 
   @classmethod
   def from_env(
@@ -275,7 +267,6 @@ class TrainerConfig:
     sample_dump_dir = env.get('QWEN3VL_SAMPLE_DUMP_DIR')
     if sample_dump_dir is None:
       sample_dump_dir = os.path.join(os.path.dirname(ckpt_dir), 'samples')
-    gradient_diagnostics_dir = env.get('QWEN3VL_GRADIENT_DIAGNOSTICS_DIR')
     loss_agg_mode = env.get(
         'QWEN3VL_LOSS_AGG_MODE', 'sequence-mean-token-mean'
     )
@@ -313,9 +304,6 @@ class TrainerConfig:
             env,
             rollout_prompt_len=rollout_prompt_len,
             max_seq_len=max_seq_len,
-        ),
-        completion_grad_memory_probe=_optional_int_tuple(
-            env, 'QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE'
         ),
         rollout_cache_size=int(
             env.get('QWEN3VL_ROLLOUT_CACHE_SIZE', '1536')
@@ -395,7 +383,6 @@ class TrainerConfig:
         run_id=env.get('QWEN3VL_RUN_ID', 'default'),
         ckpt_dir=ckpt_dir,
         sample_dump_dir=sample_dump_dir,
-        gradient_diagnostics_dir=gradient_diagnostics_dir,
         replicate_prompts=_bool(env, 'QWEN3VL_REPLICATE_PROMPTS'),
         resume_from=env.get('QWEN3VL_RESUME_FROM') or None,
         resume_from_step=_optional_int(env, 'QWEN3VL_RESUME_FROM_STEP'),
@@ -417,6 +404,14 @@ class TrainerConfig:
       raise ValueError("rollout engine must be vanilla")
     if self.dataset_task not in {"chartqa", "chartqapro", "vero_chart_ocr"}:
       raise ValueError(f"unsupported dataset task: {self.dataset_task}")
+    if self.train_epochs < 1:
+      raise ValueError("QWEN3VL_TRAIN_EPOCHS must be positive")
+    if self.max_image_size < 1 or self.max_image_pixels < 1:
+      raise ValueError("image size and pixel cap must be positive")
+    if self.data_shuffle_seed is not None and not (
+        0 <= self.data_shuffle_seed < 2**32
+    ):
+      raise ValueError("QWEN3VL_DATA_SHUFFLE_SEED must be an unsigned 32-bit integer")
     if self.num_generations < 2 or min(self.num_prompts, self.max_steps) < 1:
       raise ValueError("invalid prompt, generation, or step count")
     needed = self.rollout_prompt_len + self.max_new_tokens
@@ -427,8 +422,6 @@ class TrainerConfig:
       raise ValueError("train sequence buckets must be sorted and unique")
     if buckets[-1] != self.max_seq_len:
       raise ValueError("final train sequence bucket must equal max_seq_len")
-    if set(self.completion_grad_memory_probe) - set(buckets):
-      raise ValueError("memory-probe buckets must be training buckets")
     if self.loss_agg_mode not in SUPPORTED_LOSS_AGG_MODES:
       raise ValueError(f"unsupported loss aggregation: {self.loss_agg_mode}")
     if not 0 <= self.reward_alpha <= 1:

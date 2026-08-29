@@ -495,7 +495,6 @@ def _source_fingerprint() -> str:
       for path in (
           Path(__file__).resolve(),
           root / 'scripts' / 'run_eval_chartqa_vanilla_passk.sh',
-          root / 'scripts' / 'run_eval_after_grpo.sh',
       )
       if path.is_file()
   )

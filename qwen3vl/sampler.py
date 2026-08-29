@@ -37,7 +37,6 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 import contextlib
-import hashlib
 import io
 import logging
 import os
@@ -54,7 +53,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from transformers import AutoProcessor
-from qwen3vl import diagnostics
 from qwen3vl import model as model_lib
 from qwen3vl import params as params_lib
 from qwen3vl.utils import encode_batch
@@ -136,13 +134,6 @@ def _start_rollout_heartbeat(
       daemon=True,
   ).start()
   return done.set
-
-
-def _array_sha256(value) -> str | None:
-  if value is None:
-    return None
-  arr = np.asarray(value)
-  return hashlib.sha256(arr.tobytes()).hexdigest()
 
 
 def _array_shape(value) -> tuple[int, ...] | None:
@@ -490,8 +481,6 @@ class Qwen3VLSampler:
     """Run the prefill pass and initialise the sampling state."""
     prefill_start = time.perf_counter()
     batch_size, seq_len = input_ids.shape
-    debug_step = getattr(self, 'debug_step', None)
-    debug_outer_chunk = getattr(self, 'debug_outer_chunk', None)
     inner_idx = 0
     num_inner_chunks = 1
     forced_prefill_chunk_size = os.environ.get('QWEN3VL_PREFILL_CHUNK_SIZE')
@@ -501,8 +490,6 @@ class Qwen3VLSampler:
     _log_rollout_stage(
         'prefill_start',
         prefill_start,
-        step=debug_step,
-        outer=debug_outer_chunk,
         inner=f'{inner_idx + 1}/{num_inner_chunks}',
         batch=batch_size,
         seq_len=seq_len,
@@ -517,8 +504,6 @@ class Qwen3VLSampler:
     _log_rollout_stage(
         'vision_prefill_device_put_start',
         prefill_start,
-        step=debug_step,
-        outer=debug_outer_chunk,
         inner=f'{inner_idx + 1}/{num_inner_chunks}',
         tokens=_array_shape(input_ids),
         pixels=_array_shape(pixel_values),
@@ -542,8 +527,6 @@ class Qwen3VLSampler:
     _log_rollout_stage(
         'vision_prefill_device_put_done',
         prefill_start,
-        step=debug_step,
-        outer=debug_outer_chunk,
         inner=f'{inner_idx + 1}/{num_inner_chunks}',
         tokens=_array_shape(input_ids_jax),
         positions=_array_shape(positions_3d),
@@ -579,8 +562,6 @@ class Qwen3VLSampler:
     _log_rollout_stage(
         'vision_prefill_prepare_start',
         prefill_start,
-        step=debug_step,
-        outer=debug_outer_chunk,
         inner=f'{inner_idx + 1}/{num_inner_chunks}',
         num_inner_chunks=num_inner_chunks,
         cache=_tree_shape_summary(cache),
@@ -594,8 +575,6 @@ class Qwen3VLSampler:
     _log_rollout_stage(
         'vision_prefill_prepare_done',
         prefill_start,
-        step=debug_step,
-        outer=debug_outer_chunk,
         inner=f'{inner_idx + 1}/{num_inner_chunks}',
         tokens=_array_shape(input_ids_jax),
         positions=_array_shape(positions_3d),
@@ -605,102 +584,15 @@ class Qwen3VLSampler:
     )
     logger.info(
         '[rollout] proc=%d stage=vision_prefill_model_start '
-        'step=%s outer=%s inner=%d/%d input_tokens=%s positions=%s pixel_values=%s '
-        'vision_grid_cos=%s vision_grid_sin=%s '
-        'vision_grid_cu_seqlens=%s '
-        'vision_grid_pos_embed_idx=%s vision_grid_pos_embed_weights=%s '
-        'vision_grid_pos_embed_gather=%s '
-        'vision_grid_hashes={cos:%s,sin:%s,cu_seqlens:%s,'
-        'pos_embed_idx:%s,pos_embed_weights:%s,pos_embed_gather:%s} '
-        'padding_mask=%s cache=%s devices=%s elapsed_sec=%.2f',
+        'tokens=%s pixels=%s elapsed_sec=%.2f',
         jax.process_index(),
-        debug_step,
-        debug_outer_chunk,
-        inner_idx + 1,
-        num_inner_chunks,
         _array_shape(input_ids_jax),
-        _array_shape(positions_3d),
         _array_shape(pixel_values_jax),
-        _array_shape(vision_grid.cos) if vision_grid is not None else None,
-        _array_shape(vision_grid.sin) if vision_grid is not None else None,
-        grid_cu_seqlens,
-        _array_shape(vision_grid.pos_embed_idx)
-        if vision_grid is not None
-        else None,
-        _array_shape(vision_grid.pos_embed_weights)
-        if vision_grid is not None
-        else None,
-        _array_shape(vision_grid.pos_embed_gather)
-        if vision_grid is not None
-        else None,
-        _array_sha256(vision_grid.cos) if vision_grid is not None else None,
-        _array_sha256(vision_grid.sin) if vision_grid is not None else None,
-        _array_sha256(vision_grid.cu_seqlens)
-        if vision_grid is not None
-        else None,
-        _array_sha256(vision_grid.pos_embed_idx)
-        if vision_grid is not None
-        else None,
-        _array_sha256(vision_grid.pos_embed_weights)
-        if vision_grid is not None
-        else None,
-        _array_sha256(vision_grid.pos_embed_gather)
-        if vision_grid is not None
-        else None,
-        _array_shape(attn_mask_jax),
-        _tree_shape_summary(cache),
-        _local_device_ids(),
         time.perf_counter() - prefill_start,
-    )
-    diagnostics.record_rollout_stage(
-        'vision_prefill_model_start',
-        elapsed_sec=time.perf_counter() - prefill_start,
-        step=debug_step,
-        outer_chunk=debug_outer_chunk,
-        inner_chunk=f'{inner_idx + 1}/{num_inner_chunks}',
-        prompts=batch_size,
-        input_tokens_shape=_array_shape(input_ids_jax),
-        positions_shape=_array_shape(positions_3d),
-        pixel_values_shape=_array_shape(pixel_values_jax),
-        vision_grid_cu_seqlens=grid_cu_seqlens,
-        vision_grid_cos_shape=(
-            _array_shape(vision_grid.cos) if vision_grid is not None else None
-        ),
-        vision_grid_sin_shape=(
-            _array_shape(vision_grid.sin) if vision_grid is not None else None
-        ),
-        vision_grid_pos_embed_idx_shape=(
-            _array_shape(vision_grid.pos_embed_idx)
-            if vision_grid is not None else None
-        ),
-        vision_grid_pos_embed_weights_shape=(
-            _array_shape(vision_grid.pos_embed_weights)
-            if vision_grid is not None else None
-        ),
-        vision_grid_pos_embed_gather_shape=(
-            _array_shape(vision_grid.pos_embed_gather)
-            if vision_grid is not None else None
-        ),
-        vision_grid_hashes={
-            'cos': _array_sha256(vision_grid.cos)
-            if vision_grid is not None else None,
-            'sin': _array_sha256(vision_grid.sin)
-            if vision_grid is not None else None,
-            'cu_seqlens': _array_sha256(vision_grid.cu_seqlens)
-            if vision_grid is not None else None,
-            'pos_embed_idx': _array_sha256(vision_grid.pos_embed_idx)
-            if vision_grid is not None else None,
-            'pos_embed_weights': _array_sha256(vision_grid.pos_embed_weights)
-            if vision_grid is not None else None,
-            'pos_embed_gather': _array_sha256(vision_grid.pos_embed_gather)
-            if vision_grid is not None else None,
-        },
     )
     _log_rollout_stage(
         'vision_prefill_model_dispatch_start',
         prefill_start,
-        step=debug_step,
-        outer=debug_outer_chunk,
         inner=f'{inner_idx + 1}/{num_inner_chunks}',
         tokens=_array_shape(input_ids_jax),
         positions=_array_shape(positions_3d),
@@ -709,8 +601,6 @@ class Qwen3VLSampler:
     stop_dispatch_heartbeat = _start_rollout_heartbeat(
         'vision_prefill_model_dispatch',
         prefill_start,
-        step=debug_step,
-        outer=debug_outer_chunk,
         inner=f'{inner_idx + 1}/{num_inner_chunks}',
         tokens=_array_shape(input_ids_jax),
         pixels=_array_shape(pixel_values_jax),
@@ -730,8 +620,6 @@ class Qwen3VLSampler:
     _log_rollout_stage(
         'vision_prefill_model_dispatch_returned',
         prefill_start,
-        step=debug_step,
-        outer=debug_outer_chunk,
         inner=f'{inner_idx + 1}/{num_inner_chunks}',
         logits=_array_shape(logits),
         cache=_tree_shape_summary(cache),
@@ -739,15 +627,11 @@ class Qwen3VLSampler:
     _log_rollout_stage(
         'vision_prefill_model_block_start',
         prefill_start,
-        step=debug_step,
-        outer=debug_outer_chunk,
         inner=f'{inner_idx + 1}/{num_inner_chunks}',
     )
     stop_block_heartbeat = _start_rollout_heartbeat(
         'vision_prefill_model_block',
         prefill_start,
-        step=debug_step,
-        outer=debug_outer_chunk,
         inner=f'{inner_idx + 1}/{num_inner_chunks}',
     )
     try:
@@ -757,15 +641,11 @@ class Qwen3VLSampler:
     _log_rollout_stage(
         'vision_prefill_model_block_done',
         prefill_start,
-        step=debug_step,
-        outer=debug_outer_chunk,
         inner=f'{inner_idx + 1}/{num_inner_chunks}',
     )
     _log_rollout_stage(
         'vision_prefill_cache_update_start',
         prefill_start,
-        step=debug_step,
-        outer=debug_outer_chunk,
         inner=f'{inner_idx + 1}/{num_inner_chunks}',
         cache=_tree_shape_summary(cache),
     )
@@ -773,8 +653,6 @@ class Qwen3VLSampler:
     _log_rollout_stage(
         'vision_prefill_cache_update_done',
         prefill_start,
-        step=debug_step,
-        outer=debug_outer_chunk,
         inner=f'{inner_idx + 1}/{num_inner_chunks}',
     )
     _log_rollout_stage('vision_prefill_model_done', prefill_start)
@@ -1158,16 +1036,6 @@ class Qwen3VLSampler:
         input_shape=getattr(batch.input_tokens, 'shape', None),
         pixel_shape=getattr(batch.pixel_values, 'shape', None),
     )
-    diagnostics.record_rollout_stage(
-        'preprocess_done',
-        elapsed_sec=time.perf_counter() - generate_start,
-        step=getattr(self, 'debug_step', None),
-        outer_chunk=getattr(self, 'debug_outer_chunk', None),
-        prompts=len(prompts),
-        input_tokens_shape=_array_shape(batch.input_tokens),
-        pixel_values_shape=_array_shape(batch.pixel_values),
-    )
-
     # Vision SPMD fix: pad the (ragged) vision inputs to fixed shapes so every
     # host compiles the identical vision graph. Without this, an FSDP-sharded
     # rollout deadlocks inside encode_vision -- the vision analogue of the
@@ -1251,11 +1119,6 @@ class Qwen3VLSampler:
       stop_decode_heartbeat()
     _log_rollout_stage('decode_jit_execute_done', generate_start)
 
-    pad_id = (
-        self._tokenizer.pad_token_id
-        if self._tokenizer.pad_token_id is not None
-        else eos_id
-    )
     _log_rollout_stage('host_transfer_start', generate_start)
     stop_transfer_heartbeat = _start_rollout_heartbeat(
         'host_transfer',

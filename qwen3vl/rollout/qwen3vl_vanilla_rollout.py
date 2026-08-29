@@ -33,6 +33,7 @@ import jax
 from jax.experimental import multihost_utils
 import jaxtyping
 import numpy as np
+from qwen3vl import model as model_lib
 from qwen3vl import sampler as qwen3vl_sampler_lib
 from tunix.rl import reshard
 from tunix.rl import utils
@@ -226,15 +227,11 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
 
     logger.info(
         '[rollout] proc=%d stage=sampler_generate_start images=%s '
-        'step=%s outer=%s elapsed_sec=%.2f',
+        'elapsed_sec=%.2f',
         jax.process_index(),
         images is not None,
-        getattr(self, 'debug_step', None),
-        getattr(self, 'debug_outer_chunk', None),
         time.perf_counter() - rollout_start,
     )
-    self._sampler.debug_step = getattr(self, 'debug_step', None)
-    self._sampler.debug_outer_chunk = getattr(self, 'debug_outer_chunk', None)
     vision_target = self._active_vision_padding_target
     if vision_target is None:
       vision_target = self.vision_hard_caps

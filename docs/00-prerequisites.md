@@ -6,7 +6,7 @@
 - `gcloud` authentication and SSH access to every worker.
 - A GCS bucket in the same region as the TPU.
 - The bucket mounted with gcsfuse on every worker.
-- A clean, exact repository SHA with the Tunix submodule initialized.
+- One repository SHA with both runtime submodules initialized on every worker.
 - Model and dataset files staged on every worker.
 - For online W&B, an owner-only W&B credential file on every worker
   (`~/.netrc` by default). JAX process 0 is not tied to TPU VM worker 0.
@@ -25,8 +25,7 @@ bash scripts/01_stage_model.sh
 There is no generic dataset uploader in this repository. Before launch, put the
 same worker-local `datasets.save_to_disk` artifact on every worker and point
 `QWEN3VL_DATASET` to it, or populate the same Hugging Face cache under
-`HF_DATASETS_CACHE` on every worker. The GRPO preflight loads the selected
-dataset and rejects missing or mismatched caches.
+`HF_DATASETS_CACHE` on every worker.
 
 ## Capacity
 
@@ -58,20 +57,15 @@ gcloud alpha compute tpus tpu-vm ssh "$TPU_NAME" \
   --command="hostname; test -x '$VENV/bin/python'; mountpoint '$BUCKET_MOUNT'"
 ```
 
-After any source change, deploy the full runtime closure and compare its
-manifest on every worker. A missing file, dirty checkout, import mismatch, or
-checksum mismatch blocks launch.
-
-The checked-in launcher runs the repository preflight before training.
-It checks W&B authentication without printing or forwarding the API key.
-Environment API keys and identity-token files are not forwarded.
+The launcher checks the checkout and submodule revisions, required imports,
+model and dataset paths, same-region gcsfuse mount, mesh shape, and a real JAX
+collective before training. Environment W&B secrets are not forwarded.
 
 ## Expected result
 
 - TPU reports `READY`.
 - Every worker has a distinct hostname and the expected process index.
-- Source, submodule, environment, model, dataset, and checkpoint manifests
-  match.
+- Checkout, imports, paths, storage, and topology match on every worker.
 - A small distributed collective succeeds.
 
 ## Common failures
@@ -80,7 +74,7 @@ Environment API keys and identity-token files are not forwarded.
 | --- | --- |
 | Bucket region differs from TPU | Use a same-region bucket; do not mirror data |
 | gcsfuse path is empty after reboot | Remount it on that worker |
-| Source hashes differ | Redeploy the exact committed SHA to every worker |
+| Worker prerequisites differ | Redeploy the same commit and environment |
 | Tunix submodule is empty | Run `git submodule update --init vendor/tunix` |
 | One worker fails the collective probe | Do not launch; repair or replace it |
 

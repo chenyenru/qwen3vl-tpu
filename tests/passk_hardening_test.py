@@ -281,9 +281,7 @@ TOTAL: 2 objects, 4 bytes
 
   def test_launchers_have_manifest_checks_and_mandatory_coordination(self):
     launcher = (_ROOT / 'scripts/run_eval_chartqa_vanilla_passk.sh').read_text()
-    post = (_ROOT / 'scripts/run_eval_after_grpo.sh').read_text()
-    for script in (launcher, post):
-      self.assertNotIn('gcloud storage ls', script)
+    self.assertNotIn('gcloud storage ls', launcher)
     self.assertIn('QWEN3VL_EVAL_PREFLIGHT_ONLY', launcher)
     self.assertIn('stale peer heartbeat', launcher)
     self.assertIn('conflicting evaluator lock', launcher)
@@ -298,12 +296,8 @@ TOTAL: 2 objects, 4 bytes
         launcher.index('gcloud storage buckets describe'),
         launcher.index("mkdir -p '${EVAL_GUARD_DIR}'"),
     )
-    self.assertIn('--expected-run-manifest', launcher)
-    self.assertIn('--worker="$EVAL_FINAL_VALIDATION_WORKER"', launcher)
+    self.assertIn('EVAL_FINAL_VALIDATION_WORKER', launcher)
     self.assertIn('REPO_DIR="${REPO_DIR:-$REPO_TOP}"', launcher)
-    self.assertEqual(post.count('REPO_DIR="$REPO_TOP"'), 2)
-    self.assertEqual(post.count('SOURCE_REVISION="$SOURCE_REVISION"'), 2)
-    self.assertNotIn('gs://rebecca_central1', post)
 
 
 if __name__ == '__main__':

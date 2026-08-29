@@ -92,7 +92,7 @@ PY
     elif [ -d /mnt/disks/localssd ]; then
       local_root=/mnt/disks/localssd/qwen3vl-jax-cache
     else
-      local_root=/home/rebecca/local_cache/qwen3vl-jax-cache
+      local_root="${XDG_CACHE_HOME:-$HOME/.cache}/qwen3vl-jax-cache"
     fi
     local_dir="$local_root/$namespace/$process_component"
     remote_uri="${QWEN3VL_JAX_CACHE_BUCKET_ROOT%/}/$namespace/$process_component"

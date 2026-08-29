@@ -14,7 +14,6 @@
 #   QWEN3VL_ACTOR_TRAIN_COMPLETION_MICRO_BATCH_SIZE=<local completions>
 #   QWEN3VL_DATA_SHUFFLE_SEED=<uint32>  (prompt epochs + logical train chunks)
 #   QWEN3VL_TRAIN_SEQ_LEN_BUCKETS=auto|1024,1536,...,<MAX_SEQ_LEN>
-#   QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE=6144,17152  (diagnostic-only)
 #   QWEN3VL_MAX_STEPS=4               QWEN3VL_LR=1e-6
 #   QWEN3VL_WEIGHT_DECAY=1e-4         QWEN3VL_GRAD_CLIP=0
 #   QWEN3VL_CLIP_RATIO_C=<optional>    QWEN3VL_ADVANTAGE_EPSILON=1e-4
@@ -26,7 +25,6 @@
 #   QWEN3VL_WANDB_ENTROPY_EVERY_N_ROLLOUTS=10  (0 disables sampled entropy)
 #   QWEN3VL_OVERFIT=0                 QWEN3VL_MAX_NEW_TOKENS=128  QWEN3VL_MAX_IMAGE_SIZE=512
 #   QWEN3VL_MAX_IMAGE_PIXELS=<side^2> (smart-resize area cap; Vero uses 16777216)
-#   QWEN3VL_EXPECTED_RUNTIME_FINGERPRINT=<64-hex> (optional fail-closed gate)
 #   QWEN3VL_FORCED_VISION_LENGTH=<patches> QWEN3VL_FORCED_VISION_WINDOWS=<cu cap>
 #   QWEN3VL_FORCED_VISION_HW=<positional entries>  (vanilla; set all three)
 #   QWEN3VL_TEMPERATURE=1.0           QWEN3VL_TOP_P=0.95          QWEN3VL_TOP_K=-1
@@ -153,10 +151,13 @@ LOCAL_LOG_DIR="${LOCAL_LOG_DIR:-$(pwd)/logs/${DATE_TIME_STR}_${RUN_NAME}}"
 RUN_SAFE="${RUN_NAME//[^A-Za-z0-9_.-]/_}"
 REMOTE_LOG="/tmp/qwen3vl_grpo_run_$(whoami).log"
 SOURCE_GIT_COMMIT="$(git -C "$CONTROLLER_REPO_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
-SOURCE_MANIFEST_HASH="${QWEN3VL_SOURCE_MANIFEST_HASH:-${SOURCE_GIT_COMMIT:0:12}}"
-if ! git -C "$CONTROLLER_REPO_DIR" diff --no-ext-diff --quiet -- . 2>/dev/null; then
-  SOURCE_MANIFEST_HASH="${SOURCE_MANIFEST_HASH}-dirty"
-fi
+SOURCE_MANIFEST_HASH="$(
+  {
+    git -C "$CONTROLLER_REPO_DIR" rev-parse HEAD
+    git -C "$CONTROLLER_REPO_DIR" submodule status -- \
+      vendor/tunix vendor/tpu-vero-eval
+  } | sha256sum | awk '{print $1}'
+)"
 mkdir -p "$LOCAL_LOG_DIR"
 
 echo "[grpo] TPU=$TPU_NAME zone=$ZONE  engine=$ENGINE  venv=$VENV_PYTHON"
@@ -211,7 +212,7 @@ PREFLIGHT_CMD="set -euo pipefail; cd '${REPO_DIR}'; \
   --mesh-shape '${QWEN3VL_MESH_SHAPE}' ${PREFLIGHT_RESUME_ARGS}"
 PREFLIGHT_SHELL="$(printf 'bash -lc %q' "$PREFLIGHT_CMD")"
 PREFLIGHT_REPORT="$LOCAL_LOG_DIR/preflight_workers.log"
-echo "[preflight] comparing source, environment, model, data, checkpoint, topology, and mounts"
+echo "[preflight] checking imports, paths, topology, and mounts"
 if ! timeout "${QWEN3VL_PREFLIGHT_TIMEOUT_SEC:-1800}" \
     gcloud alpha compute tpus tpu-vm ssh "$TPU_NAME" --zone="$ZONE" \
       --worker=all --batch-size="$QWEN3VL_SSH_BATCH_SIZE" \
@@ -219,30 +220,8 @@ if ! timeout "${QWEN3VL_PREFLIGHT_TIMEOUT_SEC:-1800}" \
   echo "[preflight] worker identity collection failed" >&2
   exit 4
 fi
-PREFLIGHT_COMPARE_OUTPUT="$(
-  "$VENV_PYTHON" "$CONTROLLER_REPO_DIR/scripts/grpo_multihost_preflight.py" \
-    --compare "$PREFLIGHT_REPORT" --expected-workers "$NUM_WORKERS"
-)"
-echo "$PREFLIGHT_COMPARE_OUTPUT"
-SOURCE_MANIFEST_HASH="$(
-  awk -F= '/^QWEN3VL_PREFLIGHT_FINGERPRINT=/{print $2}' \
-    <<<"$PREFLIGHT_COMPARE_OUTPUT"
-)"
-if [ -z "$SOURCE_MANIFEST_HASH" ]; then
-  echo "[preflight] comparison did not return a source fingerprint" >&2
-  exit 4
-fi
-if [ -n "${QWEN3VL_EXPECTED_RUNTIME_FINGERPRINT:-}" ]; then
-  if [[ ! "$QWEN3VL_EXPECTED_RUNTIME_FINGERPRINT" =~ ^[0-9a-f]{64}$ ]]; then
-    echo "[preflight] expected runtime fingerprint is not 64 lowercase hex" >&2
-    exit 4
-  fi
-  if [ "$SOURCE_MANIFEST_HASH" != "$QWEN3VL_EXPECTED_RUNTIME_FINGERPRINT" ]; then
-    echo "[preflight] runtime fingerprint changed: expected=$QWEN3VL_EXPECTED_RUNTIME_FINGERPRINT observed=$SOURCE_MANIFEST_HASH" >&2
-    exit 4
-  fi
-  echo "[preflight] runtime fingerprint matches trusted earlier stage"
-fi
+"$VENV_PYTHON" "$CONTROLLER_REPO_DIR/scripts/grpo_multihost_preflight.py" \
+  --compare "$PREFLIGHT_REPORT" --expected-workers "$NUM_WORKERS"
 
 PREFLIGHT_COLLECTIVE_CMD="set -euo pipefail; cd '${REPO_DIR}'; \
   export TUNIX_JAX_DISTRIBUTED_AUTO_INIT=1; \
@@ -282,8 +261,6 @@ for name in \
   QWEN3VL_TRAIN_MICRO_BATCH_SIZE \
   QWEN3VL_ACTOR_TRAIN_COMPLETION_MICRO_BATCH_SIZE \
   QWEN3VL_TRAIN_SEQ_LEN_BUCKETS \
-  QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE \
-  QWEN3VL_MEMORY_PROBE_EXAMPLE_ID \
   QWEN3VL_DATA_SHUFFLE_SEED \
   QWEN3VL_TRAIN_EPOCHS \
   QWEN3VL_VERO_PROMPT_AUDIT_SHA256 \
@@ -296,7 +273,6 @@ for name in \
 done
 for name in \
   QWEN3VL_SAMPLE_DUMP_DIR \
-  QWEN3VL_GRADIENT_DIAGNOSTICS_DIR \
   QWEN3VL_REPLICATE_PROMPTS; do
   if [ -n "${!name:-}" ]; then
     TUNIX_BATCH_EXPORTS="${TUNIX_BATCH_EXPORTS} export ${name}='${!name}';"
@@ -320,13 +296,10 @@ done
 DEBUG_EXPORT_LINES=""
 for name in \
   SKIP_JAX_PRECOMPILE \
-  QWEN3VL_MEMORY_PROBE_MAX_IMAGE \
   QWEN3VL_DECODER_ATTENTION_BACKEND \
-  QWEN3VL_DUMP_ROLLOUT_INPUTS \
   QWEN3VL_DISABLE_CHUNKED_PREFILL \
   QWEN3VL_PREFILL_CHUNK_SIZE \
   QWEN3VL_POST_ROLLOUT_BARRIER_TIMEOUT_MS \
-  QWEN3VL_ALLOW_LEGACY_MANIFEST \
   QWEN3VL_ROLLOUT_HEARTBEAT_SEC \
   QWEN3VL_SAFETENSORS_LEAF_LOG; do
   if [ -n "${!name:-}" ]; then
@@ -347,7 +320,6 @@ for name in \
   fi
 done
 REMOTE_CMD="set -uo pipefail; \
-  unset QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE; \
   unset WANDB_API_KEY WANDB_IDENTITY_TOKEN_FILE; \
   unset WANDB_PROJECT WANDB_ENTITY WANDB_MODE WANDB_RUN_ID WANDB_RESUME; \
   if [ ! -r '${QWEN3VL_MODEL_DIR}/config.json' ]; then echo '[grpo] model config preflight failed: ${QWEN3VL_MODEL_DIR}' >&2; exit 2; fi; \
@@ -413,7 +385,6 @@ REMOTE_CMD="set -uo pipefail; \
   export QWEN3VL_RUN_SAFE='${RUN_SAFE}'; \
   export QWEN3VL_SOURCE_MANIFEST_HASH='${SOURCE_MANIFEST_HASH}'; \
   export QWEN3VL_SOURCE_GIT_COMMIT='${SOURCE_GIT_COMMIT}'; \
-  export QWEN3VL_DIAGNOSTICS_INCLUDE_JAX=1; \
   ${SYS_PROMPT_EXPORT} \
   ${RESUME_EXPORT_LINES} \
   ${TUNIX_BATCH_EXPORTS} \
@@ -424,11 +395,9 @@ REMOTE_CMD="set -uo pipefail; \
   remote_host=\$(hostname); \
   launch_pid=\$\$; \
   remote_unique_log=\"/tmp/qwen3vl_grpo_${RUN_SAFE}_host_\${remote_host}_pid_\${launch_pid}.log\"; \
-  export QWEN3VL_IDENTITY_PATH=\"/tmp/qwen3vl_grpo_${RUN_SAFE}_identity.json\"; \
-  export QWEN3VL_ROLLOUT_SHAPES_PATH=\"/tmp/qwen3vl_grpo_${RUN_SAFE}_rollout_shapes.jsonl\"; \
   rm -f '${REMOTE_LOG}'; \
   ln -s \"\${remote_unique_log}\" '${REMOTE_LOG}'; \
-  echo \"[grpo] launch_utc=\$(date -u +%Y-%m-%dT%H:%M:%SZ) host=\${remote_host} pid=\${launch_pid} run=${RUN_NAME} run_safe=${RUN_SAFE} source_manifest_hash=${SOURCE_MANIFEST_HASH} log=\${remote_unique_log}\" > \"\${remote_unique_log}\"; \
+  echo \"[grpo] launch_utc=\$(date -u +%Y-%m-%dT%H:%M:%SZ) host=\${remote_host} pid=\${launch_pid} run=${RUN_NAME} log=\${remote_unique_log}\" > \"\${remote_unique_log}\"; \
   cache_env=\"/tmp/qwen3vl_jax_cache_${RUN_SAFE}.env\"; \
   cache_sync_pid=; \
   if [ \"\$QWEN3VL_PERSISTENT_COMPILATION_CACHE\" = 1 ]; then \
@@ -465,7 +434,7 @@ chmod 700 "$LOCAL_LAUNCH_SCRIPT"
 # worker, then keep the concurrent SSH command short. Concurrent startup is
 # still required: a serialized foreground launch deadlocks distributed init.
 gcloud compute tpus tpu-vm scp "$LOCAL_LAUNCH_SCRIPT" \
-  "${REMOTE_USER:-rebecca}@${TPU_NAME}:${REMOTE_LAUNCH_SCRIPT}" \
+  "${REMOTE_USER:-${USER}}@${TPU_NAME}:${REMOTE_LAUNCH_SCRIPT}" \
   --zone="$ZONE" --worker=all
 REMOTE_SHELL_CMD=$(printf 'bash %q' "$REMOTE_LAUNCH_SCRIPT")
 gcloud alpha compute tpus tpu-vm ssh "$TPU_NAME" --zone="$ZONE" \

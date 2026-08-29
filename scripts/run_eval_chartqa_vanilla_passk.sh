@@ -63,7 +63,8 @@ SCALAR_ROLLOUT_LANES="${SCALAR_ROLLOUT_LANES:-4}"
 CANDIDATE_SEED_STEP="${CANDIDATE_SEED_STEP:-0}"
 RUN_NAME="${RUN_NAME:-qwen3vl8b_grpo_${EVAL_TASK}_pass64_$(date -u +%Y%m%dT%H%M%SZ)}"
 GCS_OUTPUT="${GCS_OUTPUT:-${GCS_BUCKET%/}/lmms_eval/$RUN_NAME}"
-LOCAL_OUTPUT="${LOCAL_OUTPUT:-/home/rebecca/lmms_eval/$RUN_NAME}"
+LOCAL_OUTPUT="${LOCAL_OUTPUT:-$REPO_TOP/outputs/$RUN_NAME}"
+REMOTE_OUTPUT="${REMOTE_OUTPUT:-${REMOTE_HOME%/}/lmms_eval/$RUN_NAME}"
 CHIPS_PER_PROCESS_BOUNDS="${CHIPS_PER_PROCESS_BOUNDS:-2,2,1}"
 MERGE_ON_WORKER_ZERO="${MERGE_ON_WORKER_ZERO:-1}"
 EVAL_COORDINATION_INTERVAL="${EVAL_COORDINATION_INTERVAL:-10}"
@@ -124,7 +125,7 @@ fi
 HF_HOME="${HF_HOME:-$BUCKET_MOUNT/hf_cache}"
 HF_HUB_CACHE="${HF_HUB_CACHE:-$HF_HOME/hub}"
 HF_DATASETS_CACHE="${HF_DATASETS_CACHE:-$REMOTE_HOME/hf_datasets_cache}"
-TPU_SSH_TARGET="${TPU_SSH_USER:-rebecca}@${TPU_NAME}"
+TPU_SSH_TARGET="${TPU_SSH_USER:-${REMOTE_USER:-$USER}}@${TPU_NAME}"
 EVAL_ATTEMPT_ID="${EVAL_ATTEMPT_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 EVAL_JAX_CACHE_URI="${EVAL_JAX_CACHE_URI:-${GCS_BUCKET%/}/jax_caches/qwen3vl_${EVAL_TASK}_eval}"
 TPU_REGION="${TPU_REGION:-${ZONE%-*}}"
@@ -170,7 +171,6 @@ echo "[vanilla-eval] guard_attempt=$EVAL_ATTEMPT_ID guard_dir=$EVAL_GUARD_DIR"
 tar czf "$LOCAL_TARBALL" -C "$REPO_DIR" \
   qwen3vl \
   scripts/eval_chartqa_vanilla_passk.py \
-  scripts/run_eval_after_grpo.sh \
   scripts/run_eval_chartqa_vanilla_passk.sh \
   vendor/tunix/tunix
 
@@ -302,7 +302,7 @@ if [[ -e /tmp/libtpu_lockfile ]] && ! sudo fuser /tmp/libtpu_lockfile >/dev/null
   echo "[vanilla-eval] removed stale unowned libtpu lockfile on \$HN"
 fi
 rm -rf '${REMOTE_ROOT}'
-mkdir -p '${REMOTE_ROOT}' '/home/rebecca/lmms_eval/${RUN_NAME}/worker-'"\$WID"
+mkdir -p '${REMOTE_ROOT}' '${REMOTE_OUTPUT}/worker-'"\$WID"
 tar xzf '${REMOTE_TARBALL}' -C '${REMOTE_ROOT}'
 export PYTHONPATH='${REMOTE_ROOT}:${REMOTE_ROOT}/vendor/tunix'
 unset JAX_PLATFORMS
@@ -322,7 +322,7 @@ BASE_MODEL_ARG=''
 if [[ '${EVALUATE_BASE_MODEL}' == '1' ]]; then
   BASE_MODEL_ARG='--base-model-only'
 fi
-LOG='/home/rebecca/lmms_eval/${RUN_NAME}/worker-'"\$WID"'/run.log'
+LOG='${REMOTE_OUTPUT}/worker-'"\$WID"'/run.log'
 echo "[vanilla-eval] host=\$HN physical_worker=\$WID logical_worker=\$LOGICAL_WID log=\$LOG"
 set +e
 '${VENV_PYTHON}' -u '${REMOTE_ROOT}/scripts/eval_chartqa_vanilla_passk.py' \
@@ -338,7 +338,7 @@ set +e
   --dataset-files '${DATASET_FILES}' \
   --dataset-split '${DATASET_SPLIT}' \
   --gcs-output '${GCS_OUTPUT}' \
-  --local-output '/home/rebecca/lmms_eval/${RUN_NAME}/worker-'"\$WID" \
+  --local-output '${REMOTE_OUTPUT}/worker-'"\$WID" \
   --worker-index "\$LOGICAL_WID" \
   --worker-count '${EVAL_WORKER_COUNT}' \
   --input-validation-leader-index '${EVAL_INPUT_VALIDATION_LEADER_INDEX}' \

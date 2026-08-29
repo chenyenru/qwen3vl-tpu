@@ -5,6 +5,7 @@ from __future__ import annotations
 import glob
 import hashlib
 import importlib.metadata
+from collections import Counter
 from io import BytesIO
 import json
 import logging
@@ -28,12 +29,30 @@ from qwen3vl.utils import normalize_image_rows
 
 
 logger = logging.getLogger(__name__)
+GRAIN_VERSION = importlib.metadata.version('grain')
 
 DATASET_SAMPLING_SEMANTICS = 'grain-shard-then-epoch-shuffle-v1'
 DATASET_NUM_EPOCHS = 1000
 VERO_CHART_OCR_TRAIN_ROWS = 100_000
 VERO_FREE_RESPONSE_REWARD_TYPES = frozenset({"numeric", "string_match"})
 VERO_CHART_OCR_FREE_RESPONSE_ROWS = 87_670
+VERO_CHART_OCR_SHARDS_BY_SOURCE = {
+    'CoSyn_400k_chart': 6,
+    'CoSyn_400k_diagram': 4,
+    'CoSyn_400k_table': 5,
+    'arxivqa_formatted': 21,
+    'chartqa_difficulty': 2,
+    'ecd_vqa': 2,
+    'evochart': 3,
+    'infographic_vqa': 28,
+    'reachqa': 11,
+}
+VERO_CHART_OCR_SOURCES = frozenset(VERO_CHART_OCR_SHARDS_BY_SOURCE)
+VERO_CHART_OCR_REWARD_TYPE_COUNTS = {
+    'multiple_choice': 12_330,
+    'numeric': 65_444,
+    'string_match': 22_226,
+}
 VERO_SELECTION_SEMANTICS = (
     'reward_type-in-numeric|string_match-before-process-scheduling-v1'
 )
@@ -120,7 +139,9 @@ class PrepareVeroChartOCR(grain.MapTransform):
     source = str(element['data_source'])
     extra_info = element['extra_info']
     reward_type = str(extra_info.get('reward_type', '')).strip().lower()
-    tolerance = float(extra_info.get('tolerance', 0.0))
+    if reward_type not in VERO_FREE_RESPONSE_REWARD_TYPES:
+      raise ValueError(f'Expected a free-response reward type, got {reward_type!r}.')
+    tolerance = float(extra_info.get('tolerance') or 0.0)
 
     prompt = element['prompt']
     roles = prompt.get('role')
@@ -239,10 +260,23 @@ def discover_vero_chart_ocr_files(
     dataset_id: str, split: str
 ) -> list[str]:
   """Return the exact canonical local VERO chart/OCR shard closure."""
+  if split != 'train':
+    raise ValueError('VERO chart/OCR supports only the train split.')
   pattern = os.path.join(dataset_id, 'chart_ocr-*', 'train-*.parquet')
   files = sorted(glob.glob(pattern))
   if not files:
     return []
+  expected = {
+      os.path.join(
+          dataset_id,
+          f'chart_ocr-{source}',
+          f'train-{index:05d}-of-{count:05d}.parquet',
+      )
+      for source, count in VERO_CHART_OCR_SHARDS_BY_SOURCE.items()
+      for index in range(count)
+  }
+  if set(files) != expected:
+    raise ValueError('VERO chart/OCR shard closure is incomplete or unexpected.')
   return files
 
 
@@ -269,6 +303,22 @@ def _select_vero_free_response(
   return hf_ds.select(selected_indices)
 
 
+def _validate_vero_chart_ocr_dataset(hf_ds: datasets.Dataset) -> None:
+  """Validate the small metadata columns before scheduling examples."""
+  if len(hf_ds) != VERO_CHART_OCR_TRAIN_ROWS:
+    raise ValueError(
+        f'Expected {VERO_CHART_OCR_TRAIN_ROWS} VERO rows, got {len(hf_ds)}.'
+    )
+  sources = set(map(str, hf_ds['data_source']))
+  if sources != VERO_CHART_OCR_SOURCES:
+    raise ValueError(f'Unexpected VERO sources: {sorted(sources)}.')
+  reward_types = Counter(map(
+      str, _nested_struct_field_values(hf_ds, 'extra_info', 'reward_type')
+  ))
+  if reward_types != Counter(VERO_CHART_OCR_REWARD_TYPE_COUNTS):
+    raise ValueError(f'Unexpected VERO reward types: {dict(reward_types)}.')
+
+
 def _load_vero_chart_ocr_dataset(
     dataset_id: str, split: str
 ) -> datasets.Dataset:
@@ -283,6 +333,7 @@ def _load_vero_chart_ocr_dataset(
   hf_ds = datasets.load_dataset(
       'parquet', data_files={split: files}, split=split
   )
+  _validate_vero_chart_ocr_dataset(hf_ds)
   selected = _select_vero_free_response(hf_ds)
   logger.info(
       '[data] VERO source_rows=%d selected_rows=%d selection=%s',
@@ -304,6 +355,11 @@ def load_vero_chart_ocr_example_by_id(
       for index, value in enumerate(selected['id'])
       if str(value).strip() == sample_id
   ]
+  if len(matching_indices) != 1:
+    raise ValueError(
+        f'VERO sample id {sample_id!r} must be unique; '
+        f'matches={len(matching_indices)}.'
+    )
   return PrepareVeroChartOCR().map(dict(selected[matching_indices[0]]))
 
 
@@ -805,7 +861,7 @@ def apply_prompt_sample_weights(
     global_real = int(global_chunk.sum())
     global_slots = int(global_chunk.size)
     if not global_real:
-      raise ValueError("batch contains only padding")
+      raise ValueError("padding-only batch")
     scale = global_slots / global_real
     completion_weights = np.repeat(
         local_weights[prompt_lo:prompt_hi], num_generations
@@ -900,6 +956,8 @@ def validate_and_align_behavior_logps(
     completion_mask: np.ndarray | jax.Array,
 ) -> np.ndarray:
   """Validate sampled behavior log-probs and place them in loss coordinates."""
+  if completion_logps is None:
+    raise RuntimeError('Vanilla rollout did not return sampled log-probabilities.')
   for row, (tokens, values) in enumerate(
       zip(completion_tokens, completion_logps)
   ):

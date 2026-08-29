@@ -27,7 +27,7 @@ bash scripts/run_rl_vanilla.sh
 ```
 
 The launcher fans `python -m qwen3vl.grpo` out to every worker and runs the
-fail-closed preflight before model loading.
+preflight before model loading.
 
 [Launcher defaults](../scripts/grpo_launch.sh) and the
 [configuration contract](../qwen3vl/grpo/config.py) are the source of truth.
@@ -88,7 +88,7 @@ The compatibility log is `/tmp/qwen3vl_grpo_run_<user>.log`. Checkpoints are und
 
 ## Verification
 
-- All workers use the same exact source manifest.
+- All workers use the same checkout, imports, paths, and topology.
 - The post-rollout barrier exits before prompt or trajectory all-gathers.
 - PPO old log-probabilities are sampled rollout values and are finite.
 - Loss, ratios, and gradients are finite.
@@ -99,7 +99,7 @@ The compatibility log is `/tmp/qwen3vl_grpo_run_<user>.log`. Checkpoints are und
 | Failure | Action |
 | --- | --- |
 | Barrier timeout names one worker | Inspect that worker; do not remove the barrier |
-| Source/preflight mismatch | Redeploy the full exact SHA |
+| Worker preflight mismatch | Redeploy the same commit and environment |
 | Restored counter mismatch | Resume with the matching checkpoint and training cadence |
 | Persistent JAX cache is enabled | Keep `JAX_ENABLE_COMPILATION_CACHE=false` for multihost vanilla |
 | HBM pressure | Reduce generations, rollout batch size, or sequence limits |
