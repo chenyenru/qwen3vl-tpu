@@ -495,7 +495,6 @@ def _source_fingerprint() -> str:
       for path in (
           Path(__file__).resolve(),
           root / 'scripts' / 'run_eval_chartqa_vanilla_passk.sh',
-          root / 'scripts' / 'eval_resource_watchdog.sh',
           root / 'scripts' / 'run_eval_after_grpo.sh',
           root / 'scripts' / 'validate_passk_output.py',
       )
@@ -1262,16 +1261,6 @@ def _local_rollout_mesh(device_index: int = 0) -> jax.sharding.Mesh:
   )
 
 
-def _local_vllm_mesh() -> jax.sharding.Mesh:
-  """Uses every local TPU as one host-local tensor-parallel vLLM engine."""
-  devices = np.asarray(jax.local_devices(), dtype=object)
-  if not devices.size:
-    raise ValueError('vLLM requires at least one local device.')
-  return jax.sharding.Mesh(
-      devices.reshape((1, int(devices.size))), ('fsdp', 'tp')
-  )
-
-
 def _create_scalar_rollout_lanes(
     model: model_lib.Qwen3VL,
     processor,
@@ -1471,26 +1460,6 @@ def _make_rollout_config(args) -> base_rollout.RolloutConfig:
       temperature=args.temperature,
       top_p=args.top_p,
       top_k=None,
-  )
-
-
-def _make_vllm_engine_config(args, model_dir: str) -> base_rollout.RolloutConfig:
-  """Builds the engine configuration proven by qwen3vl.grpo's vLLM path."""
-  return base_rollout.RolloutConfig(
-      max_tokens_to_generate=args.max_new_tokens,
-      max_prompt_length=args.prompt_length,
-      temperature=args.temperature,
-      top_p=args.top_p,
-      top_k=None,
-      tensor_parallel_size=len(jax.local_devices()),
-      data_parallel_size=1,
-      rollout_vllm_model_version=model_dir,
-      rollout_vllm_hf_config_path=model_dir,
-      rollout_vllm_tpu_backend_type='jax',
-      rollout_vllm_init_with_random_weights=True,
-      rollout_vllm_hbm_utilization=args.vllm_hbm_utilization,
-      rollout_vllm_max_num_seqs=args.vllm_max_num_seqs,
-      rollout_vllm_max_num_batched_tokens=args.vllm_max_num_batched_tokens,
   )
 
 
@@ -2256,12 +2225,6 @@ def _parse_args():
   parser.add_argument('--num-candidates', type=int, default=64)
   parser.add_argument('--candidate-batch-size', type=int, default=1)
   parser.add_argument('--scalar-rollout-lanes', type=int, default=1)
-  parser.add_argument(
-      '--rollout-engine', choices=('vanilla', 'vllm'), default='vanilla'
-  )
-  parser.add_argument('--vllm-hbm-utilization', type=float, default=0.5)
-  parser.add_argument('--vllm-max-num-seqs', type=int, default=16)
-  parser.add_argument('--vllm-max-num-batched-tokens', type=int, default=16384)
   parser.add_argument('--max-new-tokens', type=int, default=128)
   parser.add_argument('--prompt-length', type=int, default=768)
   parser.add_argument('--cache-size', type=int, default=1536)
@@ -2321,8 +2284,6 @@ def main() -> None:
   args = _parse_args()
   steps = [int(x) for x in args.checkpoint_steps.split(',') if x]
   _validate_evaluation_steps(steps, args.base_model_only)
-  if args.rollout_engine != 'vanilla':
-    raise ValueError('vLLM pass@k is unsupported; use --rollout-engine=vanilla.')
   if args.candidate_seed_step < 0:
     raise ValueError('--candidate-seed-step must be non-negative.')
   if args.num_candidates < 1 or args.num_candidates > 64:
@@ -2405,8 +2366,7 @@ def main() -> None:
       args.gcs_output,
   )
   logger.info(
-      '[rollout] engine=%s scalar_lanes=%d',
-      args.rollout_engine,
+      '[rollout] engine=vanilla scalar_lanes=%d',
       args.scalar_rollout_lanes,
   )
   model_dir = resolve_model_dir(args.model_dir)

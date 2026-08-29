@@ -95,12 +95,6 @@ def test_invalid_compilation_cache_guard_inputs_are_rejected(
     [
         ('vanilla', 16, False),
         ('vanilla', 1, True),
-        pytest.param(
-            'vllm',
-            16,
-            True,
-            marks=pytest.mark.unsupported_vllm,
-        ),
     ],
 )
 def test_safe_compilation_cache_combinations_are_accepted(

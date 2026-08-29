@@ -37,7 +37,6 @@ def test_defaults_are_fixed_tunix_v1() -> None:
   assert config.lr_schedule_updates_per_step == 1
   assert not config.gradient_diagnostics_enabled
   assert not config.replicate_prompts
-  assert not config.vllm_global_mesh
   assert config.train_seq_len_buckets == (1536,)
   assert not config.completion_grad_memory_probe
   assert config.wandb_project == 'qwen3vl-grpo-verify'
@@ -168,14 +167,6 @@ def test_completion_grad_memory_probe_rejects_unconfigured_bucket() -> None:
             'must exceed .*ROLLOUT_PROMPT_LEN',
         ),
         ('6144,17152', {'QWEN3VL_KL_COEFF': '0.04'}, 'requires vanilla'),
-        (
-            '6144,17152',
-            {
-                'QWEN3VL_KL_COEFF': '0',
-                'QWEN3VL_ROLLOUT_ENGINE': 'vllm',
-            },
-            'requires vanilla',
-        ),
     ],
 )
 def test_completion_grad_memory_probe_rejects_unsafe_configuration(
@@ -236,13 +227,6 @@ def test_sequence_length_bucket_selection_is_globally_coordinated(
   assert selected == (1024, 2048, 17152)
 
 
-@pytest.mark.unsupported_vllm
-def test_global_vllm_mesh_control_is_parsed() -> None:
-  config = config_lib.TrainerConfig.from_env({
-      'QWEN3VL_VLLM_GLOBAL_MESH': '1',
-  })
-  assert config.vllm_global_mesh
-
 
 def test_gradient_diagnostic_controls_are_parsed() -> None:
   config = config_lib.TrainerConfig.from_env({
@@ -254,22 +238,6 @@ def test_gradient_diagnostic_controls_are_parsed() -> None:
   assert config.replicate_prompts
 
 
-def test_logprob_parity_control_is_parsed() -> None:
-  config = config_lib.TrainerConfig.from_env({
-      'QWEN3VL_LOGPROB_PARITY_DIR': '/tmp/logprob-parity',
-  })
-  assert config.logprob_parity_enabled
-  assert config.logprob_parity_dir == '/tmp/logprob-parity'
-
-
-def test_zero_learning_rate_is_allowed_only_for_logprob_parity() -> None:
-  config = config_lib.TrainerConfig.from_env({
-      'QWEN3VL_LR': '0',
-      'QWEN3VL_LOGPROB_PARITY_DIR': '/tmp/logprob-parity',
-  })
-  assert config.learning_rate == 0
-  with pytest.raises(ValueError, match='positive for training'):
-    config_lib.TrainerConfig.from_env({'QWEN3VL_LR': '0'})
 
 
 @pytest.mark.parametrize(
@@ -371,14 +339,8 @@ def test_entrypoint_delegates_only_to_runner_main() -> None:
   assert not (_REPO_ROOT / 'qwen3vl' / 'grpo_metrics.py').exists()
 
 
-def test_launchers_and_watchdogs_match_only_new_entrypoint() -> None:
+def test_launchers_match_only_new_entrypoint() -> None:
   launcher = (_REPO_ROOT / 'scripts' / 'grpo_launch.sh').read_text()
-  chartqa_launcher = (
-      _REPO_ROOT
-      / 'scripts'
-      / 'run_chartqa_accuracy_vanilla_v5p128_east5.sh'
-  ).read_text()
-  watchdog = (_REPO_ROOT / 'scripts' / 'grpo_worker_watchdog.sh').read_text()
   post_eval = (_REPO_ROOT / 'scripts' / 'run_eval_after_grpo.sh').read_text()
   assert "-m qwen3vl.grpo >" in launcher
   assert 'QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE' in launcher
@@ -389,25 +351,14 @@ def test_launchers_and_watchdogs_match_only_new_entrypoint() -> None:
   assert launcher.index(
       'unset QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE;'
   ) < launcher.rindex('${TUNIX_BATCH_EXPORTS}')
-  assert '--completion-grad-memory-probe' in chartqa_launcher
-  assert (
-      'QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE=6144,17152'
-      in chartqa_launcher
-  )
-  assert (
-      'QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE \\\n'
-      in chartqa_launcher
-  )
-  assert "python -m qwen3vl\\.grpo$" in watchdog
   assert '/proc/[0-9]*/cmdline' in post_eval
   assert '\\${argv[0]:-}' in post_eval
   assert "'$VENV_PYTHON'" in post_eval
   assert '\\${argv[2]:-}' in post_eval
   assert "'qwen3vl.grpo'" in post_eval
-  assert 'qwen3vl-grpo-vllm' not in post_eval
   for name in config_lib.REMOVED_ENV_VARS:
     assert name not in launcher
-  assert 'grpo_example' not in launcher + watchdog + post_eval
+  assert 'grpo_example' not in launcher + post_eval
   assert (
       'unset WANDB_PROJECT WANDB_ENTITY WANDB_MODE WANDB_RUN_ID WANDB_RESUME;'
       in launcher
@@ -423,8 +374,6 @@ def test_launchers_and_watchdogs_match_only_new_entrypoint() -> None:
     assert f"export {name}='${{{name}:-}}';" not in launcher
   assert "export QWEN3VL_WANDB_REWIND=" in launcher
   assert 'WANDB_KEY_EXPORT' not in launcher
-  assert 'WANDB_RUN_ID="${WANDB_RUN_ID:-$RUN_NAME}"' not in chartqa_launcher
-  assert 'WANDB_RESUME="${WANDB_RESUME:-allow}"' not in chartqa_launcher
   assert (
       'JAX_ENABLE_COMPILATION_CACHE="${JAX_ENABLE_COMPILATION_CACHE:-false}"'
       in launcher
@@ -435,64 +384,6 @@ def test_launchers_and_watchdogs_match_only_new_entrypoint() -> None:
       "'${VENV_PYTHON}' -m qwen3vl.grpo"
   )
   assert 'BUCKET_LOCATION' in launcher and 'TPU_REGION' in launcher
-  assert "--worker=all --batch-size=\"$NUM_WORKERS\"" in watchdog
-  assert 'for ((worker = 0; worker < NUM_WORKERS; worker++))' not in watchdog
-  assert launcher.index("if [ -e '${REMOTE_LOG}' ]") < launcher.index(
-      "nohup env LOG='${REMOTE_LOG}'"
-  )
-
-
-def test_chartqa_memory_probe_requires_one_shot_flag(tmp_path) -> None:
-  source = (
-      _REPO_ROOT
-      / 'scripts'
-      / 'run_chartqa_accuracy_vanilla_v5p128_east5.sh'
-  )
-  wrapper = tmp_path / source.name
-  wrapper.write_text(source.read_text())
-  fake_launcher = tmp_path / 'run_rl_vanilla.sh'
-  fake_launcher.write_text(
-      '#!/usr/bin/env bash\n'
-      "printf 'PROBE=%s CHECKPOINTS=%s WANDB=%s\\n' "
-      '"${QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE-<unset>}" '
-      '"${QWEN3VL_DISABLE_CHECKPOINTS-<unset>}" '
-      '"${QWEN3VL_WANDB-<unset>}"\n'
-  )
-  fake_launcher.chmod(0o755)
-  env = {
-      **os.environ,
-      'TPU_NAME': 'stub',
-      'QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE': '999',
-  }
-
-  normal = subprocess.run(
-      ['bash', str(wrapper)],
-      check=True,
-      capture_output=True,
-      env=env,
-      text=True,
-  )
-  assert 'PROBE=<unset> CHECKPOINTS=0 WANDB=1' in normal.stdout
-
-  probe = subprocess.run(
-      ['bash', str(wrapper), '--completion-grad-memory-probe'],
-      check=True,
-      capture_output=True,
-      env=env,
-      text=True,
-  )
-  assert 'PROBE=6144,17152 CHECKPOINTS=1 WANDB=0' in probe.stdout
-
-  for arguments in (('--unknown',), ('--completion-grad-memory-probe', 'x')):
-    invalid = subprocess.run(
-        ['bash', str(wrapper), *arguments],
-        check=False,
-        capture_output=True,
-        env=env,
-        text=True,
-    )
-    assert invalid.returncode != 0
-    assert 'PROBE=' not in invalid.stdout
 
 
 def test_launcher_never_embeds_wandb_api_key_in_remote_payload(
@@ -648,41 +539,10 @@ def test_global_bucket_selection_precedes_actor_training() -> None:
   assert barrier < bucket_selection < first_actor_execution
 
 
-def test_input_ownership_local_to_global_barrier_precedes_allgather() -> None:
-  source = (
-      _REPO_ROOT / 'qwen3vl' / 'grpo' / 'text_logprob_diagnostic.py'
-  ).read_text()
-  execute_teacher = source.index('def _execute_teacher_path(')
-  selected_phase = source.index(
-      "f'{barrier_prefix}_selected_logits'", execute_teacher
-  )
-  vision_phase = source.index(
-      "f'{barrier_prefix}_vision_trace'", selected_phase
-  )
-  assert execute_teacher < selected_phase < vision_phase
-
-  local_teacher = source.index(
-      '_, local_reference, local_metadata = _execute_teacher_path('
-  )
-  barrier = source.index(
-      "f'input_ownership_post_local_{vision_mode}_{case_name}'",
-      local_teacher,
-  )
-  rollout_timeout = source.index(
-      "'QWEN3VL_POST_ROLLOUT_BARRIER_TIMEOUT_MS'", barrier
-  )
-  first_collective = source.index(
-      'global_reference = _gather_process_rows(local_reference)', barrier
-  )
-  assert local_teacher < barrier < rollout_timeout < first_collective
-
 
 def test_multi_update_rollout_caches_behavior_policy_logps() -> None:
   source = (_REPO_ROOT / 'qwen3vl' / 'grpo' / 'runner.py').read_text()
-  cache_condition = source.index(
-      "ROLLOUT_ENGINE == 'vanilla'\n"
-      '        or optimizer_updates_per_outer_step > 1'
-  )
+  cache_condition = source.index('needs_old_logps = True')
   first_update = source.index('training.apply_completion_grads(', cache_condition)
   sampled = source.index(
       "logps_chunk['old_logps'] = sampled_old_logps", cache_condition
@@ -731,10 +591,9 @@ def test_vanilla_behavior_logps_are_requested_and_never_recomputed() -> None:
   runner_source = (
       _REPO_ROOT / 'qwen3vl' / 'grpo' / 'runner.py'
   ).read_text()
-  assert "config.rollout_engine == 'vanilla'" in runtime_source
-  vanilla_branch = runner_source.index("if ROLLOUT_ENGINE == 'vanilla':")
+  assert 'return_logprobs=True' in runtime_source
   assignment = runner_source.index(
-      "logps_chunk['old_logps'] = sampled_old_logps", vanilla_branch
+      "logps_chunk['old_logps'] = sampled_old_logps"
   )
   fallback = runner_source.index(
       'training.logps_step(model, **logps_kwargs)', assignment
@@ -897,158 +756,3 @@ def test_vanilla_rollout_factory(monkeypatch) -> None:
       'drain',
       'model_load_07_after_vanilla_rollout',
   ]
-
-
-@pytest.mark.unsupported_vllm
-def test_vllm_rollout_factory_requests_behavior_logps(monkeypatch) -> None:
-  config = dataclasses.replace(
-      config_lib.TrainerConfig.from_env({}),
-      rollout_engine='vllm',
-      num_iterations=2,
-      num_prompts=16,
-      num_generations=8,
-      rollout_batch_size=8,
-  )
-  captured = {}
-
-  class FakeVllmRollout:
-    def __init__(self, *args, **kwargs):
-      captured['args'] = args
-      captured['kwargs'] = kwargs
-
-  import tunix.rl.rollout as rollout_package
-  fake_module = types.SimpleNamespace(VllmRollout=FakeVllmRollout)
-  monkeypatch.setitem(
-      sys.modules, 'tunix.rl.rollout.vllm_rollout', fake_module
-  )
-  monkeypatch.setattr(
-      rollout_package, 'vllm_rollout', fake_module, raising=False
-  )
-  monkeypatch.setattr(runtime.jax, 'process_count', lambda: 1)
-  rollout, rollout_model, generation_config = runtime.build_rollout_engine(
-      config,
-      model=object(),
-      model_config=object(),
-      model_directory='/tmp/model',
-      actor_mesh=object(),
-      processor=types.SimpleNamespace(tokenizer=object()),
-  )
-
-  assert isinstance(rollout, FakeVllmRollout)
-  assert rollout_model is None
-  assert captured['kwargs']['rollout_config'].return_logprobs is True
-  assert captured['kwargs']['rollout_config'].rollout_vllm_max_num_seqs == 8
-  assert captured['kwargs']['rollout_config'].rollout_vllm_kwargs == {
-      'mm_processor_kwargs': {'max_pixels': 512 * 512}
-  }
-  assert generation_config.max_prompt_length == config.rollout_prompt_len
-
-
-@pytest.mark.unsupported_vllm
-def test_vllm_rollout_factory_uses_global_process_mesh(monkeypatch) -> None:
-  config = dataclasses.replace(
-      config_lib.TrainerConfig.from_env({}),
-      rollout_engine='vllm',
-      vllm_global_mesh=True,
-      rollout_batch_size=8,
-  )
-  captured = {}
-
-  class FakeVllmRollout:
-    def __init__(self, *args, **kwargs):
-      captured['kwargs'] = kwargs
-
-  import tunix.rl.rollout as rollout_package
-  fake_module = types.SimpleNamespace(VllmRollout=FakeVllmRollout)
-  monkeypatch.setitem(
-      sys.modules, 'tunix.rl.rollout.vllm_rollout', fake_module
-  )
-  monkeypatch.setattr(
-      rollout_package, 'vllm_rollout', fake_module, raising=False
-  )
-  monkeypatch.setattr(runtime.jax, 'process_count', lambda: 8)
-  monkeypatch.setenv('TUNIX_VLLM_USE_LOCAL_TPU_DEVICE_IDS', '1')
-  # build_rollout_engine intentionally exports this process-wide flag for
-  # vLLM. Register it with monkeypatch first so the test restores the caller's
-  # environment instead of leaking global-mesh mode into later tests.
-  monkeypatch.setenv('QWEN3VL_VLLM_GLOBAL_MESH', '')
-
-  runtime.build_rollout_engine(
-      config,
-      model=object(),
-      model_config=object(),
-      model_directory='/tmp/model',
-      actor_mesh=object(),
-      processor=types.SimpleNamespace(tokenizer=object()),
-  )
-
-  engine_config = captured['kwargs']['rollout_config']
-  assert engine_config.data_parallel_size == 8
-  assert engine_config.tensor_parallel_size == config.mesh_shape[1]
-  assert engine_config.rollout_vllm_max_num_seqs == 64
-  assert 'TUNIX_VLLM_USE_LOCAL_TPU_DEVICE_IDS' not in runtime.os.environ
-  assert runtime.os.environ['QWEN3VL_VLLM_GLOBAL_MESH'] == '1'
-
-
-@pytest.mark.unsupported_vllm
-def test_vllm_rollout_factory_supports_wider_global_tp(monkeypatch) -> None:
-  config = dataclasses.replace(
-      config_lib.TrainerConfig.from_env({}),
-      rollout_engine='vllm',
-      vllm_global_mesh=True,
-      vllm_dp=8,
-      rollout_batch_size=1,
-  )
-  captured = {}
-
-  class FakeVllmRollout:
-    def __init__(self, *args, **kwargs):
-      captured['kwargs'] = kwargs
-
-  import tunix.rl.rollout as rollout_package
-  fake_module = types.SimpleNamespace(VllmRollout=FakeVllmRollout)
-  monkeypatch.setitem(
-      sys.modules, 'tunix.rl.rollout.vllm_rollout', fake_module
-  )
-  monkeypatch.setattr(
-      rollout_package, 'vllm_rollout', fake_module, raising=False
-  )
-  monkeypatch.setattr(runtime.jax, 'process_count', lambda: 16)
-  monkeypatch.setattr(runtime.jax, 'device_count', lambda: 64)
-  monkeypatch.setenv('QWEN3VL_VLLM_GLOBAL_MESH', '')
-
-  runtime.build_rollout_engine(
-      config,
-      model=object(),
-      model_config=object(),
-      model_directory='/tmp/model',
-      actor_mesh=object(),
-      processor=types.SimpleNamespace(tokenizer=object()),
-  )
-
-  engine_config = captured['kwargs']['rollout_config']
-  assert engine_config.data_parallel_size == 8
-  assert engine_config.tensor_parallel_size == 8
-  assert engine_config.rollout_vllm_max_num_seqs == 16
-
-
-@pytest.mark.unsupported_vllm
-def test_vllm_rollout_factory_rejects_multihost_local_engines(
-    monkeypatch,
-) -> None:
-  config = dataclasses.replace(
-      config_lib.TrainerConfig.from_env({}),
-      rollout_engine='vllm',
-      vllm_global_mesh=False,
-  )
-  monkeypatch.setattr(runtime.jax, 'process_count', lambda: 8)
-
-  with pytest.raises(ValueError, match='VLLM_GLOBAL_MESH=1'):
-    runtime.build_rollout_engine(
-        config,
-        model=object(),
-        model_config=object(),
-        model_directory='/tmp/model',
-        actor_mesh=object(),
-        processor=types.SimpleNamespace(tokenizer=object()),
-    )

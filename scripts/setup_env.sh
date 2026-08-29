@@ -6,8 +6,7 @@
 #
 # It clones this repo onto each worker, initializes the pinned Tunix runtime
 # and lmms-eval scorer reference, then builds a uv venv at $VENV with the
-# vanilla JAX stack. vLLM and tpu-inference remain as uninitialized gitlinks
-# for provenance and are intentionally absent from this environment.
+# vanilla JAX stack.
 #
 # See docs/ENVIRONMENTS.md. libtpu is installed explicitly from the JAX
 # release index. Submodules resolve inside this repo's own .git tree, so the

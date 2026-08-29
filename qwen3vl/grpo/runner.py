@@ -9,7 +9,7 @@ padding_mask)`` signature.
 Flow per rollout step:
   1. Sample ``NUM_PROMPTS`` prompts (image + question + label).
   2. Tile to G generations per prompt.
-  3. Roll out completions through the selected vanilla or vLLM engine.
+  3. Roll out completions through the vanilla engine.
   4. Score completions and optionally add token-count DAPO overlong shaping.
   5. Compute group-relative advantages.
   6. Reconstruct multimodal prompt metadata and append the exact raw rollout
@@ -41,9 +41,7 @@ from qwen3vl import decoder_attention
 from qwen3vl import vision as vision_lib
 from qwen3vl.grpo import config as config_lib
 from qwen3vl.grpo import data as data_lib
-from qwen3vl.grpo import logprob_parity
 from qwen3vl.grpo import runtime as runtime_lib
-from qwen3vl.grpo import text_logprob_diagnostic
 from qwen3vl.grpo import tracking
 from qwen3vl.grpo import training
 from qwen3vl.train_example import resolve_model_dir
@@ -837,38 +835,13 @@ def main():
       processor=processor,
   )
 
-  if CONFIG.logprob_parity_enabled:
-    if os.environ.get('QWEN3VL_TEXT_LOGPROB_DIAGNOSTIC', '0') == '1':
-      text_logprob_diagnostic.run(
-          CONFIG,
-          model=model,
-          processor=processor,
-          rollout=rollout,
-          rollout_model=rollout_model,
-          model_directory=model_dir,
-          model_config=config,
-          actor_mesh=mesh,
-      )
-    else:
-      logprob_parity.run(
-          CONFIG,
-          model=model,
-          processor=processor,
-          rollout=rollout,
-          rollout_config=rollout_config,
-          actor_mesh=mesh,
-      )
-    return
-
   # The vanilla sampler owns the live rollout Variables. A merged NNX model
   # held across sync_from_actor() would retain the replaced Variables and keep
-  # a complete stale rollout copy resident beside the actor. Diagnostics above
-  # may need a concrete model, but normal training and the HBM probe must drop
-  # that external owner before the first synchronization.
-  if ROLLOUT_ENGINE == 'vanilla':
-    if rollout_model is None:
-      raise RuntimeError('Vanilla rollout engine did not provide its model.')
-    rollout_model = None
+  # a complete stale rollout copy resident beside the actor. Drop that external
+  # owner before the first synchronization.
+  if rollout_model is None:
+    raise RuntimeError('Vanilla rollout engine did not provide its model.')
+  rollout_model = None
 
   # --- Optimizer and full-state resume.
   optimizer, lr_fn = training.create_optimizer(model, mesh, CONFIG)
@@ -899,8 +872,7 @@ def main():
     actor_params = nnx.state(model, nnx.Param)
     runtime_lib.block_until_ready(actor_params)
     rollout.sync_from_actor(actor_params)
-    if ROLLOUT_ENGINE != 'vllm':
-      runtime_lib.block_until_ready(rollout.parameter_state())
+    runtime_lib.block_until_ready(rollout.parameter_state())
 
   # --- Dataset ---
   data_iter = iter(data_lib.create_dataset(CONFIG))
@@ -1355,31 +1327,17 @@ def main():
             'sequence_bucket': sequence_bucket,
             'global_required_sequence_length': global_required_length,
         })
-        if ROLLOUT_ENGINE == 'vanilla':
-          micro_chunks[-1]['sampled_old_logps'] = (
-              data_lib.validate_and_align_behavior_logps(
-                  rollout_out.tokens[micro_lo:micro_hi],
-                  (
-                      None
-                      if rollout_out.logprobs is None
-                      else rollout_out.logprobs[micro_lo:micro_hi]
-                  ),
-                  encoded.completion_mask,
-              )
-          )
-        elif ROLLOUT_ENGINE == 'vllm' and NUM_ITERATIONS > 1:
-          if rollout_out.logprobs is None:
-            raise RuntimeError(
-                'tunix-v1 with vLLM and NUM_ITERATIONS>1 requires sampled '
-                'behavior log-probabilities, but rollout returned none.'
+        micro_chunks[-1]['sampled_old_logps'] = (
+            data_lib.validate_and_align_behavior_logps(
+                rollout_out.tokens[micro_lo:micro_hi],
+                (
+                    None
+                    if rollout_out.logprobs is None
+                    else rollout_out.logprobs[micro_lo:micro_hi]
+                ),
+                encoded.completion_mask,
             )
-          micro_chunks[-1]['sampled_old_logps'] = np.asarray(
-              data_lib.align_completion_logps(
-                  rollout_out.logprobs[micro_lo:micro_hi],
-                  encoded.completion_mask,
-              ),
-              dtype=np.float32,
-          )
+        )
       chunks.append({'micro_chunks': micro_chunks})
 
     if CONFIG.dataset_task == 'vero_chart_ocr':
@@ -1480,13 +1438,9 @@ def main():
                 group_idx == len(prompt_micro_chunks) - 1
             )
 
-    # 6b. Vanilla uses the exact sampled behavior logps for every update.
-    # Reference logps and the legacy vLLM fallback are evaluated once before
-    # any update from this rollout.
-    needs_old_logps = (
-        ROLLOUT_ENGINE == 'vanilla'
-        or optimizer_updates_per_outer_step > 1
-    )
+    # 6b. Use the exact sampled behavior logps for every update. Reference
+    # logps are evaluated once before any update from this rollout.
+    needs_old_logps = True
     needs_ref_logps = KL_COEFF > 0
     if needs_old_logps or needs_ref_logps:
       with mesh:
@@ -1905,8 +1859,7 @@ def main():
 
     # Ensure rollout weights are ready before the next generation step.
     logger.info('[step %d] draining train work', step)
-    if ROLLOUT_ENGINE != 'vllm':
-      runtime_lib.block_until_ready(rollout.parameter_state())
+    runtime_lib.block_until_ready(rollout.parameter_state())
     local_sync_sec = time.perf_counter() - sync_start
     local_total_step_sec = time.perf_counter() - outer_step_start
     host_timings = runtime_lib.gather_post_sync_timings(CONFIG, step, {

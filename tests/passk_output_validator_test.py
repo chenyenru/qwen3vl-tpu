@@ -275,7 +275,7 @@ class PassKOutputValidatorTest(unittest.TestCase):
             changed, args=args, root='gs://output/run'
         )
       changed = json.loads(json.dumps(run))
-      changed['sampling']['backend'] = 'vllm'
+      changed['sampling']['backend'] = 'unsupported'
       with self.assertRaisesRegex(RuntimeError, 'vanilla'):
         validator._validate_run_manifest(
             changed, args=args, root='gs://output/run'

@@ -22,8 +22,7 @@ bash scripts/run_rl_vanilla.sh
 bash scripts/run_eval_chartqa_vanilla_passk.sh
 ```
 
-The production pass@k launcher accepts only the vanilla backend. vLLM code is
-retained for provenance but is unsupported.
+The production pass@k launcher accepts only the vanilla backend.
 
 ## Multihost invariants
 

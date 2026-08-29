@@ -222,7 +222,6 @@ class TrainerConfig:
   ckpt_dir: str
   sample_dump_dir: str | None
   gradient_diagnostics_dir: str | None
-  logprob_parity_dir: str | None
   replicate_prompts: bool
   resume_from: str | None
   resume_from_step: int | None
@@ -232,10 +231,6 @@ class TrainerConfig:
   temperature: float
   top_p: float | None
   top_k: int | None
-  vllm_hbm: float
-  vllm_dp: int
-  vllm_global_mesh: bool
-  vllm_max_batched_tokens: int
 
   @property
   def semantics(self) -> str:
@@ -254,10 +249,6 @@ class TrainerConfig:
     return self.gradient_diagnostics_dir not in (
         None, '', '0', 'false', 'False'
     )
-
-  @property
-  def logprob_parity_enabled(self) -> bool:
-    return self.logprob_parity_dir not in (None, '', '0', 'false', 'False')
 
   @classmethod
   def from_env(
@@ -416,7 +407,6 @@ class TrainerConfig:
         ckpt_dir=ckpt_dir,
         sample_dump_dir=sample_dump_dir,
         gradient_diagnostics_dir=gradient_diagnostics_dir,
-        logprob_parity_dir=env.get('QWEN3VL_LOGPROB_PARITY_DIR'),
         replicate_prompts=_bool(env, 'QWEN3VL_REPLICATE_PROMPTS'),
         resume_from=env.get('QWEN3VL_RESUME_FROM') or None,
         resume_from_step=_optional_int(env, 'QWEN3VL_RESUME_FROM_STEP'),
@@ -429,20 +419,14 @@ class TrainerConfig:
         temperature=float(env.get('QWEN3VL_TEMPERATURE', '1.0')),
         top_p=top_p,
         top_k=top_k,
-        vllm_hbm=float(env.get('QWEN3VL_VLLM_HBM', '0.3')),
-        vllm_dp=int(env.get('QWEN3VL_VLLM_DP', '1')),
-        vllm_global_mesh=_bool(env, 'QWEN3VL_VLLM_GLOBAL_MESH'),
-        vllm_max_batched_tokens=int(
-            env.get('QWEN3VL_VLLM_MAX_BATCHED_TOKENS', '16384')
-        ),
     )
     config.validate()
     return config
 
   def validate(self) -> None:
-    if self.rollout_engine not in ('vanilla', 'vllm'):
+    if self.rollout_engine != 'vanilla':
       raise ValueError(
-          'QWEN3VL_ROLLOUT_ENGINE must be vanilla or vllm; received '
+          'QWEN3VL_ROLLOUT_ENGINE must be vanilla; received '
           f'{self.rollout_engine!r}.'
       )
     if self.dataset_task not in ('chartqa', 'chartqapro', 'vero_chart_ocr'):
@@ -589,18 +573,16 @@ class TrainerConfig:
     if self.kl_coeff < 0:
       raise ValueError('QWEN3VL_KL_COEFF must be non-negative.')
     if (
-        self.learning_rate < 0
-        or (self.learning_rate == 0 and not self.logprob_parity_enabled)
+        self.learning_rate <= 0
         or self.weight_decay < 0
         or self.grad_clip < 0
         or self.lr_warmup_steps < 0
         or self.lr_schedule_updates_per_step < 1
     ):
       raise ValueError(
-          'Learning rate must be positive for training (zero is allowed only '
-          'for log-probability parity diagnostics); weight decay, grad clip, '
-          'and warmup must be non-negative; schedule updates per step must be '
-          'at least 1.'
+          'Learning rate must be positive; weight decay, grad clip, and '
+          'warmup must be non-negative; schedule updates per step must be at '
+          'least 1.'
       )
     if not 0 <= self.reward_alpha <= 1:
       raise ValueError('QWEN3VL_REWARD_ALPHA must be between 0 and 1.')
@@ -681,10 +663,6 @@ class TrainerConfig:
       raise ValueError('QWEN3VL_TEMPERATURE must be positive.')
     if self.top_p is not None and not 0 < self.top_p <= 1:
       raise ValueError('QWEN3VL_TOP_P must be in (0, 1].')
-    if not 0 < self.vllm_hbm < 1 or self.vllm_dp < 1:
-      raise ValueError('vLLM HBM must be in (0, 1) and DP must be positive.')
-    if self.vllm_max_batched_tokens < 1:
-      raise ValueError('QWEN3VL_VLLM_MAX_BATCHED_TOKENS must be positive.')
     if self.resume_from and self.resume_from_step is None:
       raise ValueError(
           'QWEN3VL_RESUME_FROM_STEP is required with QWEN3VL_RESUME_FROM.'

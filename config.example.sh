@@ -15,10 +15,6 @@ export ZONE="${ZONE:-CHANGE_ME}"
 export NUM_WORKERS="${NUM_WORKERS:-8}"
 export CHIPS_PER_HOST="${CHIPS_PER_HOST:-4}"
 
-# Legacy only: worker-0 internal IP for the unsupported Ray/vLLM path.
-#   gcloud compute tpus tpu-vm describe "$TPU_NAME" --zone "$ZONE" \
-#     --format='value(networkEndpoints[0].ipAddress)'
-export RAY_HEAD_IP="${RAY_HEAD_IP:-CHANGE_ME}"
 
 # --- Storage -----------------------------------------------------------------
 # This bucket must be in the TPU's region.
@@ -50,7 +46,6 @@ export REPO_REF="${REPO_REF:-CHANGE_ME_COMMIT_SHA}"
 export REPO_ROOT="${REPO_ROOT:-$REMOTE_HOME/repo}"
 
 # --- Environment -------------------------------------------------------------
-# The supported vanilla workflows share this environment. Its name is
-# historical and does not imply vLLM support.
-export VENV="${VENV:-$REMOTE_HOME/.venvs/qwen3vl-grpo-vllm}"
+# The supported workflows share this environment.
+export VENV="${VENV:-$REMOTE_HOME/.venvs/qwen3vl-grpo}"
 export VENV_PYTHON="${VENV_PYTHON:-$VENV/bin/python}"
