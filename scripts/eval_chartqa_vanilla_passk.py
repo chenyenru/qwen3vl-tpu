@@ -520,6 +520,17 @@ def _source_fingerprint() -> str:
   vendor = root / 'vendor' / 'tunix' / 'tunix'
   if vendor.is_dir():
     paths.extend(vendor.rglob('*.py'))
+  vero_prompts = (
+      root
+      / 'vendor'
+      / 'tpu-vero-eval'
+      / 'lmms_eval'
+      / 'tasks'
+      / 'chartqa_pro'
+      / 'chartqa_pro_prompts_alt'
+  )
+  if vero_prompts.is_dir():
+    paths.extend(path for path in vero_prompts.rglob('*') if path.is_file())
   return _hash_files(root, paths)
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import json
 from pathlib import Path
 import re
@@ -301,6 +302,15 @@ TOTAL: 2 objects, 4 bytes
     )
     self.assertIn('--expected-run-manifest', launcher)
     self.assertIn('--worker="$EVAL_FINAL_VALIDATION_WORKER"', launcher)
+    self.assertIn(
+        'vendor/tpu-vero-eval/lmms_eval/tasks/chartqa_pro/'
+        'chartqa_pro_prompts_alt',
+        launcher,
+    )
+    self.assertIn(
+        "chartqa_pro_prompts_alt",
+        inspect.getsource(evaluator._source_fingerprint),
+    )
     self.assertIn('REPO_DIR="${REPO_DIR:-$REPO_TOP}"', launcher)
     self.assertEqual(post.count('REPO_DIR="$REPO_TOP"'), 2)
     self.assertEqual(post.count('SOURCE_REVISION="$SOURCE_REVISION"'), 2)

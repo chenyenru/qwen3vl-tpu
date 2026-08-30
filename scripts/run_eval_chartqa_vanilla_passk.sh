@@ -227,6 +227,7 @@ tar czf "$LOCAL_TARBALL" -C "$REPO_DIR" \
   scripts/run_eval_after_grpo.sh \
   scripts/run_eval_chartqa_vanilla_passk.sh \
   scripts/validate_passk_output.py \
+  vendor/tpu-vero-eval/lmms_eval/tasks/chartqa_pro/chartqa_pro_prompts_alt \
   vendor/tunix/tunix
 
 cat >"$LOCAL_REMOTE_SCRIPT" <<EOF
