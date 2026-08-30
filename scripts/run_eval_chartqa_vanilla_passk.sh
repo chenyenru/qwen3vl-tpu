@@ -95,8 +95,10 @@ CANDIDATE_BATCH_SIZE="${CANDIDATE_BATCH_SIZE:-1}"
 SCALAR_ROLLOUT_LANES="${SCALAR_ROLLOUT_LANES:-4}"
 if [[ "$EVAL_TASK" == *_reasoning ]]; then
   TEMPERATURE="${TEMPERATURE:-0.6}"
+  DECODER_ATTENTION_BACKEND="${DECODER_ATTENTION_BACKEND:-splash}"
 else
   TEMPERATURE="${TEMPERATURE:-1.0}"
+  DECODER_ATTENTION_BACKEND="${DECODER_ATTENTION_BACKEND:-xla}"
 fi
 TOP_P="${TOP_P:-0.95}"
 CANDIDATE_SEED_STEP="${CANDIDATE_SEED_STEP:-0}"
@@ -207,7 +209,7 @@ trap 'rm -f "$LOCAL_TARBALL" "$LOCAL_REMOTE_SCRIPT"' EXIT
 
 echo "[vanilla-eval] task=$EVAL_TASK dataset=$DATASET_ID/$DATASET_CONFIG:$DATASET_SPLIT TPU=$TPU_NAME workers=$NUM_WORKERS target=$EVAL_WORKER_TARGET logical_workers=$EVAL_WORKER_COUNT index_offset=$EVAL_WORKER_INDEX_OFFSET steps=$CHECKPOINT_STEPS base_model=$EVALUATE_BASE_MODEL"
 echo "[vanilla-eval] checkpoints=$CHECKPOINT_DIR"
-echo "[vanilla-eval] engine=$ROLLOUT_ENGINE shards=$SHARD_STOP/$TOTAL_SHARDS candidates=$NUM_CANDIDATES candidate_batch_size=$CANDIDATE_BATCH_SIZE scalar_rollout_lanes=$SCALAR_ROLLOUT_LANES image_long_edge=$IMAGE_LONG_EDGE prompt=$PROMPT_LENGTH response=$MAX_NEW_TOKENS cache=$CACHE_SIZE"
+echo "[vanilla-eval] engine=$ROLLOUT_ENGINE attention=$DECODER_ATTENTION_BACKEND shards=$SHARD_STOP/$TOTAL_SHARDS candidates=$NUM_CANDIDATES candidate_batch_size=$CANDIDATE_BATCH_SIZE scalar_rollout_lanes=$SCALAR_ROLLOUT_LANES image_long_edge=$IMAGE_LONG_EDGE prompt=$PROMPT_LENGTH response=$MAX_NEW_TOKENS cache=$CACHE_SIZE"
 echo "[vanilla-eval] candidate_seed_step=$CANDIDATE_SEED_STEP source=$SOURCE_REVISION jax_cache=$EVAL_JAX_CACHE_URI"
 echo "[vanilla-eval] GCS=$GCS_OUTPUT"
 echo "[vanilla-eval] monitor=$EVAL_MONITOR_ENABLED interval=${EVAL_MONITOR_INTERVAL}s HBM_KILL=${EVAL_HBM_KILL_PCT}% RAM_KILL=${EVAL_RAM_KILL_PCT}% CPU_KILL=${EVAL_CPU_KILL_PCT}% stall=${EVAL_STALL_SECS}s"
@@ -414,6 +416,7 @@ set +e
   --image-long-edge '${IMAGE_LONG_EDGE}' \
   --temperature '${TEMPERATURE}' \
   --top-p '${TOP_P}' \
+  --decoder-attention-backend '${DECODER_ATTENTION_BACKEND}' \
   \$MERGE_ARG \
   >"\$LOG" 2>&1 &
 EVAL_PID=\$!
@@ -634,6 +637,7 @@ for step in ${CHECKPOINT_STEPS//,/ }; do
       --cache-size '$CACHE_SIZE' \
       --image-size '$IMAGE_SIZE' \
       --image-long-edge '$IMAGE_LONG_EDGE' \
+      --decoder-attention-backend '$DECODER_ATTENTION_BACKEND' \
       --total-shards '$TOTAL_SHARDS' \
       --shard-stop '$SHARD_STOP' \
       --worker-count '$EVAL_WORKER_COUNT' \

@@ -318,6 +318,9 @@ def _validate_run_manifest(
       raise RuntimeError(f'sampling.{key} must be finite.')
   if sampling['temperature'] <= 0 or not 0 < sampling['top_p'] <= 1:
     raise RuntimeError('sampling temperature/top_p is invalid.')
+  attention_backend = sampling.get('decoder_attention_backend', 'xla')
+  if attention_backend not in ('xla', 'splash'):
+    raise RuntimeError('sampling decoder attention backend is invalid.')
   if sampling['candidate_batch_size'] > sampling['num_candidates']:
     raise RuntimeError('candidate_batch_size exceeds num_candidates.')
   expected_sampling = {
@@ -330,6 +333,9 @@ def _validate_run_manifest(
       'cache_size': _arg(args, 'cache_size'),
       'image_size': _arg(args, 'image_size'),
       'image_long_edge': _arg(args, 'image_long_edge'),
+      'decoder_attention_backend': _arg(
+          args, 'decoder_attention_backend'
+      ),
   }
   for key, expected in expected_sampling.items():
     _expect(sampling.get(key), expected, location=f'sampling.{key}')
@@ -878,6 +884,9 @@ def _parse_args():
   parser.add_argument('--cache-size', type=int)
   parser.add_argument('--image-size', type=int)
   parser.add_argument('--image-long-edge', type=int)
+  parser.add_argument(
+      '--decoder-attention-backend', choices=('xla', 'splash')
+  )
   parser.add_argument('--total-shards', type=int)
   parser.add_argument('--shard-stop', type=int)
   parser.add_argument('--worker-count', type=int)

@@ -34,6 +34,7 @@ from tunix.rl.rollout import base_rollout
 
 from qwen3vl import chartqa_passk
 from qwen3vl import chartqapro_passk
+from qwen3vl import decoder_attention
 from qwen3vl import docvqa_passk
 from qwen3vl import visualprobe_passk
 from qwen3vl import model as model_lib
@@ -139,6 +140,7 @@ def _build_run_manifest(
           'cache_size': args.cache_size,
           'image_size': args.image_size,
           'image_long_edge': args.image_long_edge,
+          'decoder_attention_backend': args.decoder_attention_backend,
           'temperature': args.temperature,
           'top_p': args.top_p,
       },
@@ -2393,6 +2395,11 @@ def _parse_args():
   )
   parser.add_argument('--temperature', type=float, default=1.0)
   parser.add_argument('--top-p', type=float, default=0.95)
+  parser.add_argument(
+      '--decoder-attention-backend',
+      choices=('xla', 'splash'),
+      default='xla',
+  )
   parser.add_argument('--merge-on-worker-zero', action='store_true')
   parser.add_argument('--merge-timeout-sec', type=int, default=7 * 24 * 3600)
   parser.add_argument('--merge-poll-sec', type=int, default=60)
@@ -2575,6 +2582,11 @@ def main() -> None:
   )
   config = getattr(model_lib.ModelConfig, f'qwen3vl_{args.model_size}')()
   config.remat_config = model_lib.RematConfig.NONE
+  config.decoder_attention_backend = (
+      decoder_attention.DECODER_ATTENTION_BACKEND_SPLASH
+      if args.decoder_attention_backend == 'splash'
+      else decoder_attention.DECODER_ATTENTION_BACKEND_XLA
+  )
   mesh = _local_rollout_mesh(0)
   with mesh:
     model = params_lib.create_model_from_safe_tensors(
