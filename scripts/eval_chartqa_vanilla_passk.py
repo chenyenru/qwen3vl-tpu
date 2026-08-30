@@ -33,7 +33,9 @@ import tensorstore as ts
 from tunix.rl.rollout import base_rollout
 
 from qwen3vl import chartqa_passk
+from qwen3vl import chartqapro_passk
 from qwen3vl import docvqa_passk
+from qwen3vl import visualprobe_passk
 from qwen3vl import model as model_lib
 from qwen3vl import params as params_lib
 from qwen3vl.rollout import qwen3vl_vanilla_rollout
@@ -71,8 +73,12 @@ DOCVQA_SYSTEM_PROMPT = (
 
 
 def _task_module(task: str):
-  if task == 'chartqa':
+  if task in ('chartqa', 'chartqa_reasoning'):
     return chartqa_passk
+  if task == 'chartqa_pro_reasoning':
+    return chartqapro_passk
+  if task == 'visual_probe_hard_reasoning':
+    return visualprobe_passk
   if task == 'docvqa':
     return docvqa_passk
   raise ValueError(f'unsupported evaluation task {task!r}.')
@@ -87,8 +93,16 @@ def _build_run_manifest(
           'relaxed': chartqa_passk.RELAXED_SCORER,
           'training_strict': chartqa_passk.TRAIN_STRICT_SCORER,
       }
-      if args.task == 'chartqa'
-      else {'anls': 'docvqa_thresholded_anls_v1'}
+      if args.task in ('chartqa', 'chartqa_reasoning')
+      else (
+          {'relaxed': 'vero_chartqapro_relaxed_v1'}
+          if args.task == 'chartqa_pro_reasoning'
+          else (
+              {'judge': 'deferred_vero_visualprobe_judge_v1'}
+              if args.task == 'visual_probe_hard_reasoning'
+              else {'anls': 'docvqa_thresholded_anls_v1'}
+          )
+      )
   )
   return _with_fingerprint({
       'manifest_schema_version': EVAL_MANIFEST_SCHEMA_VERSION,
@@ -896,17 +910,31 @@ def _dataset_identity(dataset, args) -> dict[str, Any]:
 def _validate_dataset_schema(dataset, task: str) -> None:
   if not len(dataset):
     raise ValueError('evaluation dataset is empty.')
-  required = (
-      {'image', 'query', 'label', 'human_or_machine'}
-      if task == 'chartqa'
-      else {'image', 'question', 'answers'}
-  )
+  if task == 'chartqa':
+    required = {'image', 'query', 'label', 'human_or_machine'}
+  elif task == 'chartqa_reasoning':
+    required = {'image', 'question', 'answer', 'type'}
+  elif task == 'chartqa_pro_reasoning':
+    required = {'image', 'Question', 'Answer'}
+  elif task == 'visual_probe_hard_reasoning':
+    required = {'image', 'problem', 'solution', 'doc_id'}
+  else:
+    required = {'image', 'question', 'answers'}
   available = set(dataset.column_names)
   missing = sorted(required - available)
   if missing:
     raise ValueError(f'{task} dataset is missing columns: {missing}.')
   sample = dataset[0]
-  references = sample['label'] if task == 'chartqa' else sample['answers']
+  if task == 'chartqa':
+    references = sample['label']
+  elif task == 'chartqa_reasoning':
+    references = [sample['answer']]
+  elif task == 'chartqa_pro_reasoning':
+    references = sample['Answer']
+  elif task == 'visual_probe_hard_reasoning':
+    references = [sample['solution']]
+  else:
+    references = sample['answers']
   if not isinstance(references, (list, tuple)) or not references:
     raise ValueError(f'{task} references must be a non-empty sequence.')
 
@@ -983,6 +1011,22 @@ def _validate_mounted_inputs(
 
 
 def _render_prompt(processor, question: str, task: str = 'chartqa') -> str:
+  if task in (
+      'chartqa_reasoning',
+      'chartqa_pro_reasoning',
+      'visual_probe_hard_reasoning',
+  ):
+    return processor.apply_chat_template(
+        [{
+            'role': 'user',
+            'content': [
+                {'type': 'image'},
+                {'type': 'text', 'text': question},
+            ],
+        }],
+        tokenize=False,
+        add_generation_prompt=True,
+    )
   system_prompt = (
       CHARTQA_SYSTEM_PROMPT if task == 'chartqa' else DOCVQA_SYSTEM_PROMPT
   )
@@ -1417,6 +1461,19 @@ def _task_item(item: dict[str, Any], task: str):
         _dataset_split_name(item),
         None,
     )
+  if task == 'chartqa_reasoning':
+    split = 'human' if item['type'] == 'human_test' else 'augmented'
+    return str(item['question']), [str(item['answer'])], split, None
+  if task == 'chartqa_pro_reasoning':
+    return (
+        chartqapro_passk.render_question(item),
+        [str(value) for value in item['Answer']],
+        'augmented',
+        None,
+    )
+  if task == 'visual_probe_hard_reasoning':
+    question = str(item['problem']).replace('<image>', '').strip()
+    return question, [str(item['solution'])], 'augmented', item['doc_id']
   return (
       str(item['question']),
       list(item['answers']),
@@ -1436,6 +1493,8 @@ def _prepare_image(image, image_size: int, image_long_edge: int = 0):
     resized_width = max(32, int(round(width * scale / 32)) * 32)
     resized_height = max(32, int(round(height * scale / 32)) * 32)
     return image.resize((resized_width, resized_height))
+  if image_size <= 0:
+    return image
   return image.resize((image_size, image_size))
 
 
@@ -1645,7 +1704,7 @@ def _evaluate_document(
           ),
       })
 
-  if task == 'chartqa':
+  if task in ('chartqa', 'chartqa_reasoning'):
     standard, strict = chartqa_passk.score_completions(decoded, labels)
     for candidate, standard_value, strict_value in zip(
         candidates, standard, strict
@@ -1653,6 +1712,22 @@ def _evaluate_document(
       candidate['standard_correct'] = standard_value
       candidate['train_strict_correct'] = strict_value
     metrics = chartqa_passk.document_metrics(standard, strict)
+  elif task == 'chartqa_pro_reasoning':
+    scores = []
+    for candidate in candidates:
+      parsed_answer, score = chartqapro_passk.score_completion(
+          candidate['text'], item
+      )
+      candidate['parsed_answer'] = parsed_answer
+      candidate['relaxed_score'] = score
+      scores.append(score)
+    metrics = chartqapro_passk.document_metrics(scores)
+  elif task == 'visual_probe_hard_reasoning':
+    for candidate in candidates:
+      candidate['parsed_answer'] = visualprobe_passk.extract_answer(
+          candidate['text']
+      )
+    metrics = visualprobe_passk.document_metrics()
   else:
     scores = [docvqa_passk.anls_score(text, labels) for text in decoded]
     for candidate, score in zip(candidates, scores):
@@ -1677,6 +1752,14 @@ def _evaluate_document(
       'metrics': metrics,
       'candidates': candidates,
   }
+  if task == 'chartqa_pro_reasoning':
+    # Preserve only the scorer inputs (never the PIL image) so resumed shard
+    # validation exactly reproduces Vero's type/year-aware relaxed score.
+    result['scoring_document'] = {
+        key: item[key]
+        for key in ('Answer', 'Question', 'Question Type', 'Year')
+        if key in item
+    }
   if question_id is not None:
     result['question_id'] = question_id
   return result
@@ -1824,7 +1907,7 @@ def _validate_document_result(
   labels = document.get('labels') or document.get('answers') or ()
   if not labels:
     raise RuntimeError(f'document {doc_id} has no reference answers.')
-  if args.task == 'chartqa':
+  if args.task in ('chartqa', 'chartqa_reasoning'):
     relaxed, strict = chartqa_passk.score_completions(
         [candidate['text'] for candidate in candidates], labels
     )
@@ -1839,6 +1922,34 @@ def _validate_document_result(
             f'document {doc_id} candidate {index} scoring is stale.'
         )
     expected_metrics = chartqa_passk.document_metrics(relaxed, strict)
+  elif args.task == 'chartqa_pro_reasoning':
+    scoring_document = document.get('scoring_document')
+    if not isinstance(scoring_document, Mapping):
+      raise RuntimeError(
+          f'document {doc_id} is missing ChartQAPro scorer inputs.'
+      )
+    scores = []
+    for index, candidate in enumerate(candidates):
+      parsed_answer, score = chartqapro_passk.score_completion(
+          candidate['text'], dict(scoring_document)
+      )
+      if (
+          candidate.get('parsed_answer') != parsed_answer
+          or candidate.get('relaxed_score') != score
+      ):
+        raise RuntimeError(
+            f'document {doc_id} candidate {index} scoring is stale.'
+        )
+      scores.append(score)
+    expected_metrics = chartqapro_passk.document_metrics(scores)
+  elif args.task == 'visual_probe_hard_reasoning':
+    for index, candidate in enumerate(candidates):
+      parsed_answer = visualprobe_passk.extract_answer(candidate['text'])
+      if candidate.get('parsed_answer') != parsed_answer:
+        raise RuntimeError(
+            f'document {doc_id} candidate {index} extraction is stale.'
+        )
+    expected_metrics = visualprobe_passk.document_metrics()
   else:
     scores = [
         docvqa_passk.anls_score(candidate['text'], labels)
@@ -2220,7 +2331,17 @@ def _wait_and_merge(
 
 def _parse_args():
   parser = argparse.ArgumentParser(description=__doc__)
-  parser.add_argument('--task', choices=('chartqa', 'docvqa'), default='chartqa')
+  parser.add_argument(
+      '--task',
+      choices=(
+          'chartqa',
+          'chartqa_reasoning',
+          'chartqa_pro_reasoning',
+          'visual_probe_hard_reasoning',
+          'docvqa',
+      ),
+      default='chartqa',
+  )
   parser.add_argument('--checkpoint-dir', required=True)
   parser.add_argument('--checkpoint-steps', default='224,448,672,896,1120')
   parser.add_argument(
@@ -2347,6 +2468,8 @@ def main() -> None:
     raise ValueError('prompt length + max new tokens exceeds cache size.')
   if args.image_long_edge < 0:
     raise ValueError('--image-long-edge must be non-negative.')
+  if args.image_size < 0:
+    raise ValueError('--image-size must be non-negative.')
   if args.input_validation_timeout_sec < 1:
     raise ValueError('--input-validation-timeout-sec must be positive.')
   if args.input_validation_poll_sec < 1:
@@ -2431,6 +2554,10 @@ def main() -> None:
         args.dataset_config or None,
         split=args.dataset_split,
     )
+  if args.task == 'visual_probe_hard_reasoning' and not isinstance(
+      dataset.features.get('image'), datasets.Image
+  ):
+    dataset = dataset.cast_column('image', datasets.Image())
   _validate_dataset_schema(dataset, args.task)
   if args.total_shards > len(dataset):
     raise ValueError(

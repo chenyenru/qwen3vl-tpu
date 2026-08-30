@@ -44,7 +44,37 @@ if [[ "$EVAL_TASK" == 'docvqa' ]]; then
   PROMPT_LENGTH="${PROMPT_LENGTH:-2048}"
   CACHE_SIZE="${CACHE_SIZE:-2304}"
   MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-128}"
-else
+elif [[ "$EVAL_TASK" == 'chartqa_reasoning' ]]; then
+  DATASET_ID="${DATASET_ID:-lmms-lab/ChartQA}"
+  DATASET_CONFIG="${DATASET_CONFIG:-}"
+  DATASET_SPLIT="${DATASET_SPLIT:-test}"
+  DATASET_FILES="${DATASET_FILES:-$BUCKET_MOUNT/hf_datasets_cache/ChartQA/data/test-*.parquet}"
+  IMAGE_SIZE="${IMAGE_SIZE:-0}"
+  IMAGE_LONG_EDGE="${IMAGE_LONG_EDGE:-0}"
+  PROMPT_LENGTH="${PROMPT_LENGTH:-17408}"
+  CACHE_SIZE="${CACHE_SIZE:-33792}"
+  MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-16384}"
+elif [[ "$EVAL_TASK" == 'chartqa_pro_reasoning' ]]; then
+  DATASET_ID="${DATASET_ID:-ahmed-masry/ChartQAPro}"
+  DATASET_CONFIG="${DATASET_CONFIG:-}"
+  DATASET_SPLIT="${DATASET_SPLIT:-test}"
+  DATASET_FILES="${DATASET_FILES:-$BUCKET_MOUNT/hf_datasets_cache/ChartQAPro/data/test-*.parquet}"
+  IMAGE_SIZE="${IMAGE_SIZE:-0}"
+  IMAGE_LONG_EDGE="${IMAGE_LONG_EDGE:-0}"
+  PROMPT_LENGTH="${PROMPT_LENGTH:-17408}"
+  CACHE_SIZE="${CACHE_SIZE:-33792}"
+  MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-16384}"
+elif [[ "$EVAL_TASK" == 'visual_probe_hard_reasoning' ]]; then
+  DATASET_ID="${DATASET_ID:-Mini-o3/VisualProbe_Hard}"
+  DATASET_CONFIG="${DATASET_CONFIG:-}"
+  DATASET_SPLIT="${DATASET_SPLIT:-test}"
+  DATASET_FILES="${DATASET_FILES:-$BUCKET_MOUNT/lmms_eval_inputs/VisualProbe_Hard/test-*.parquet}"
+  IMAGE_SIZE="${IMAGE_SIZE:-0}"
+  IMAGE_LONG_EDGE="${IMAGE_LONG_EDGE:-0}"
+  PROMPT_LENGTH="${PROMPT_LENGTH:-17408}"
+  CACHE_SIZE="${CACHE_SIZE:-33792}"
+  MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-16384}"
+elif [[ "$EVAL_TASK" == 'chartqa' ]]; then
   DATASET_ID="${DATASET_ID:-HuggingFaceM4/ChartQA}"
   DATASET_CONFIG="${DATASET_CONFIG:-}"
   DATASET_SPLIT="${DATASET_SPLIT:-test}"
@@ -54,12 +84,21 @@ else
   PROMPT_LENGTH="${PROMPT_LENGTH:-768}"
   CACHE_SIZE="${CACHE_SIZE:-1536}"
   MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-128}"
+else
+  echo "[vanilla-eval] unsupported EVAL_TASK=$EVAL_TASK" >&2
+  exit 2
 fi
 TOTAL_SHARDS="${TOTAL_SHARDS:-256}"
 SHARD_STOP="${SHARD_STOP:-$TOTAL_SHARDS}"
 NUM_CANDIDATES="${NUM_CANDIDATES:-64}"
 CANDIDATE_BATCH_SIZE="${CANDIDATE_BATCH_SIZE:-1}"
 SCALAR_ROLLOUT_LANES="${SCALAR_ROLLOUT_LANES:-4}"
+if [[ "$EVAL_TASK" == *_reasoning ]]; then
+  TEMPERATURE="${TEMPERATURE:-0.6}"
+else
+  TEMPERATURE="${TEMPERATURE:-1.0}"
+fi
+TOP_P="${TOP_P:-0.95}"
 CANDIDATE_SEED_STEP="${CANDIDATE_SEED_STEP:-0}"
 ROLLOUT_ENGINE="${ROLLOUT_ENGINE:-vanilla}"
 RUN_NAME="${RUN_NAME:-qwen3vl8b_grpo_${EVAL_TASK}_pass64_$(date -u +%Y%m%dT%H%M%SZ)}"
@@ -373,6 +412,8 @@ set +e
   --cache-size '${CACHE_SIZE}' \
   --image-size '${IMAGE_SIZE}' \
   --image-long-edge '${IMAGE_LONG_EDGE}' \
+  --temperature '${TEMPERATURE}' \
+  --top-p '${TOP_P}' \
   \$MERGE_ARG \
   >"\$LOG" 2>&1 &
 EVAL_PID=\$!

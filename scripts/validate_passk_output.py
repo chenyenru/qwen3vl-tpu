@@ -18,7 +18,9 @@ if str(_REPO_ROOT) not in sys.path:
   sys.path.insert(0, str(_REPO_ROOT))
 
 from qwen3vl import chartqa_passk  # pylint: disable=wrong-import-position
+from qwen3vl import chartqapro_passk  # pylint: disable=wrong-import-position
 from qwen3vl import docvqa_passk  # pylint: disable=wrong-import-position
+from qwen3vl import visualprobe_passk  # pylint: disable=wrong-import-position
 
 
 _NOT_FOUND = ('matched no objects', 'no urls matched', 'status=404')
@@ -170,14 +172,17 @@ def _validate_run_manifest(
   if task != args.task:
     raise RuntimeError('run manifest task does not match the request.')
   helpers = _task_helpers(task)
-  expected_scorers = (
-      {
+  if task in ('chartqa', 'chartqa_reasoning'):
+    expected_scorers = {
           'relaxed': chartqa_passk.RELAXED_SCORER,
           'training_strict': chartqa_passk.TRAIN_STRICT_SCORER,
-      }
-      if task == 'chartqa'
-      else {'anls': 'docvqa_thresholded_anls_v1'}
-  )
+    }
+  elif task == 'chartqa_pro_reasoning':
+    expected_scorers = {'relaxed': 'vero_chartqapro_relaxed_v1'}
+  elif task == 'visual_probe_hard_reasoning':
+    expected_scorers = {'judge': 'deferred_vero_visualprobe_judge_v1'}
+  else:
+    expected_scorers = {'anls': 'docvqa_thresholded_anls_v1'}
   if (
       run.get('metric_semantics') != helpers.METRIC_SEMANTICS
       or run.get('scorers') != expected_scorers
@@ -300,7 +305,7 @@ def _validate_run_manifest(
       'max_new_tokens': 1,
       'prompt_length': 1,
       'cache_size': 1,
-      'image_size': 1,
+      'image_size': 0,
       'image_long_edge': 0,
   }
   for key, minimum in integer_sampling.items():
@@ -523,7 +528,15 @@ def _require_finite(value: Any, *, location: str) -> None:
 
 
 def _task_helpers(task: str):
-  return chartqa_passk if task == 'chartqa' else docvqa_passk
+  if task in ('chartqa', 'chartqa_reasoning'):
+    return chartqa_passk
+  if task == 'chartqa_pro_reasoning':
+    return chartqapro_passk
+  if task == 'visual_probe_hard_reasoning':
+    return visualprobe_passk
+  if task == 'docvqa':
+    return docvqa_passk
+  raise RuntimeError(f'unsupported task {task!r}.')
 
 
 def _validate_document(
@@ -583,7 +596,7 @@ def _validate_document(
       raise RuntimeError(
           f'document {doc_id} candidate {index} is internally inconsistent.'
       )
-  if task == 'chartqa':
+  if task in ('chartqa', 'chartqa_reasoning'):
     relaxed, strict = chartqa_passk.score_completions(
         [candidate['text'] for candidate in candidates], labels
     )
@@ -596,6 +609,33 @@ def _validate_document(
       ):
         raise RuntimeError(f'document {doc_id} has stale ChartQA scores.')
     metrics = chartqa_passk.document_metrics(relaxed, strict)
+  elif task == 'chartqa_pro_reasoning':
+    scoring_document = document.get('scoring_document')
+    if not isinstance(scoring_document, Mapping):
+      raise RuntimeError(
+          f'document {doc_id} is missing ChartQAPro scorer inputs.'
+      )
+    scores = []
+    for candidate in candidates:
+      parsed_answer, score = chartqapro_passk.score_completion(
+          candidate['text'], dict(scoring_document)
+      )
+      if (
+          candidate.get('parsed_answer') != parsed_answer
+          or candidate.get('relaxed_score') != score
+      ):
+        raise RuntimeError(f'document {doc_id} has stale ChartQAPro scores.')
+      scores.append(score)
+    metrics = chartqapro_passk.document_metrics(scores)
+  elif task == 'visual_probe_hard_reasoning':
+    for candidate in candidates:
+      if candidate.get('parsed_answer') != visualprobe_passk.extract_answer(
+          candidate['text']
+      ):
+        raise RuntimeError(
+            f'document {doc_id} has stale VisualProbe extraction.'
+        )
+    metrics = visualprobe_passk.document_metrics()
   else:
     scores = [
         docvqa_passk.anls_score(candidate['text'], labels)
@@ -806,7 +846,17 @@ def _parse_args():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument('--gcs-output', required=True)
   parser.add_argument('--step', type=int, required=True)
-  parser.add_argument('--task', choices=('chartqa', 'docvqa'), required=True)
+  parser.add_argument(
+      '--task',
+      choices=(
+          'chartqa',
+          'chartqa_reasoning',
+          'chartqa_pro_reasoning',
+          'visual_probe_hard_reasoning',
+          'docvqa',
+      ),
+      required=True,
+  )
   parser.add_argument('--source-revision')
   parser.add_argument('--expected-shards', type=int)
   parser.add_argument('--expected-run-manifest')
