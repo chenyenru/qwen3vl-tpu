@@ -20,6 +20,7 @@ if str(_REPO_ROOT) not in sys.path:
 from qwen3vl import chartqa_passk  # pylint: disable=wrong-import-position
 from qwen3vl import chartqapro_passk  # pylint: disable=wrong-import-position
 from qwen3vl import docvqa_passk  # pylint: disable=wrong-import-position
+from qwen3vl import mathvision_passk  # pylint: disable=wrong-import-position
 from qwen3vl import visualprobe_passk  # pylint: disable=wrong-import-position
 
 
@@ -179,6 +180,8 @@ def _validate_run_manifest(
     }
   elif task == 'chartqa_pro_reasoning':
     expected_scorers = {'relaxed': 'vero_chartqapro_relaxed_v1'}
+  elif task == 'mathvision_test_reasoning':
+    expected_scorers = {'standard': mathvision_passk.SCORER}
   elif task == 'visual_probe_hard_reasoning':
     expected_scorers = {'judge': 'deferred_vero_visualprobe_judge_v1'}
   else:
@@ -387,6 +390,21 @@ def _validate_run_manifest(
       location='storage.tpu_region',
   )
   _validate_regions(run, root)
+  requested_pixels = _arg(args, 'processor_max_pixels')
+  if requested_pixels is not None:
+    _expect(
+        run['sampling'].get('processor_max_pixels', 0), requested_pixels,
+        location='sampling.processor_max_pixels',
+    )
+  if task == 'mathvision_test_reasoning':
+    tokenizer_dir = (
+        Path(storage['input_mount']).resolve() / 'models/Qwen3-8B-eval-tokenizer'
+    )
+    tokenizer_dir.resolve().relative_to(Path(storage['input_mount']).resolve())
+    assets = mathvision_passk.scoring_assets(tokenizer_dir)
+    if run.get('scoring_assets') != assets:
+      raise RuntimeError('MathVision scorer tokenizer fingerprint mismatch.')
+    mathvision_passk.configure_scorer(tokenizer_dir)
 
 
 def _validate_step_manifest(
@@ -538,6 +556,8 @@ def _task_helpers(task: str):
     return chartqa_passk
   if task == 'chartqa_pro_reasoning':
     return chartqapro_passk
+  if task == 'mathvision_test_reasoning':
+    return mathvision_passk
   if task == 'visual_probe_hard_reasoning':
     return visualprobe_passk
   if task == 'docvqa':
@@ -633,6 +653,19 @@ def _validate_document(
         raise RuntimeError(f'document {doc_id} has stale ChartQAPro scores.')
       scores.append(score)
     metrics = chartqapro_passk.document_metrics(scores)
+  elif task == 'mathvision_test_reasoning':
+    scoring_document = document.get('scoring_document')
+    if not isinstance(scoring_document, Mapping):
+      raise RuntimeError(f'document {doc_id} is missing MathVision scorer inputs.')
+    scores = []
+    for candidate in candidates:
+      score = mathvision_passk.score_completion(
+          candidate['text'], dict(scoring_document)
+      )
+      if candidate.get('standard_correct') is not score:
+        raise RuntimeError(f'document {doc_id} has stale MathVision scores.')
+      scores.append(score)
+    metrics = mathvision_passk.document_metrics(scores)
   elif task == 'visual_probe_hard_reasoning':
     for candidate in candidates:
       if candidate.get('parsed_answer') != visualprobe_passk.extract_answer(
@@ -858,12 +891,14 @@ def _parse_args():
           'chartqa',
           'chartqa_reasoning',
           'chartqa_pro_reasoning',
+          'mathvision_test_reasoning',
           'visual_probe_hard_reasoning',
           'docvqa',
       ),
       required=True,
   )
   parser.add_argument('--source-revision')
+  parser.add_argument('--processor-max-pixels', type=int)
   parser.add_argument('--expected-shards', type=int)
   parser.add_argument('--expected-run-manifest')
   parser.add_argument('--expected-step-manifest')

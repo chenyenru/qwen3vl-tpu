@@ -38,6 +38,7 @@ from qwen3vl import chartqa_passk
 from qwen3vl import chartqapro_passk
 from qwen3vl import decoder_attention
 from qwen3vl import docvqa_passk
+from qwen3vl import mathvision_passk
 from qwen3vl import visualprobe_passk
 from qwen3vl import model as model_lib
 from qwen3vl import params as params_lib
@@ -80,6 +81,8 @@ def _task_module(task: str):
     return chartqa_passk
   if task == 'chartqa_pro_reasoning':
     return chartqapro_passk
+  if task == 'mathvision_test_reasoning':
+    return mathvision_passk
   if task == 'visual_probe_hard_reasoning':
     return visualprobe_passk
   if task == 'docvqa':
@@ -107,12 +110,19 @@ def _build_run_manifest(
           )
       )
   )
+  scoring_assets = {}
+  if args.task == 'mathvision_test_reasoning':
+    scorer = {'standard': mathvision_passk.SCORER}
+    scoring_assets = {'scoring_assets': mathvision_passk.scoring_assets(
+        Path(args.input_mount) / 'models/Qwen3-8B-eval-tokenizer'
+    )}
   return _with_fingerprint({
       'manifest_schema_version': EVAL_MANIFEST_SCHEMA_VERSION,
       'manifest_kind': 'run',
       'task': args.task,
       'metric_semantics': task_helpers.METRIC_SEMANTICS,
       'scorers': scorer,
+      **scoring_assets,
       'dataset_identity': _dataset_identity(dataset, args),
       'model_identity': {
           'model_dir': str(Path(model_dir).resolve()),
@@ -142,6 +152,8 @@ def _build_run_manifest(
           'cache_size': args.cache_size,
           'image_size': args.image_size,
           'image_long_edge': args.image_long_edge,
+          **({'processor_max_pixels': args.processor_max_pixels}
+             if getattr(args, 'processor_max_pixels', 0) else {}),
           'decoder_attention_backend': args.decoder_attention_backend,
           'temperature': args.temperature,
           'top_p': args.top_p,
@@ -533,6 +545,11 @@ def _source_fingerprint() -> str:
   )
   if vero_prompts.is_dir():
     paths.extend(path for path in vero_prompts.rglob('*') if path.is_file())
+  paths.extend(
+      mathvision_passk.TASK_ROOT / relative
+      for relative in mathvision_passk.SOURCE_FILES
+      if (mathvision_passk.TASK_ROOT / relative).is_file()
+  )
   return _hash_files(root, paths)
 
 
@@ -931,6 +948,8 @@ def _validate_dataset_schema(dataset, task: str) -> None:
     required = {'image', 'question', 'answer', 'type'}
   elif task == 'chartqa_pro_reasoning':
     required = {'image', 'Question', 'Answer'}
+  elif task == 'mathvision_test_reasoning':
+    required = {'decoded_image', 'question', 'options', 'answer'}
   elif task == 'visual_probe_hard_reasoning':
     required = {'image', 'problem', 'solution', 'doc_id'}
   else:
@@ -946,6 +965,8 @@ def _validate_dataset_schema(dataset, task: str) -> None:
     references = [sample['answer']]
   elif task == 'chartqa_pro_reasoning':
     references = sample['Answer']
+  elif task == 'mathvision_test_reasoning':
+    references = [sample['answer']]
   elif task == 'visual_probe_hard_reasoning':
     references = [sample['solution']]
   else:
@@ -1025,10 +1046,18 @@ def _validate_mounted_inputs(
       raise RuntimeError(f'evaluation input is not a file: {path}.')
 
 
+def _configure_image_processor(processor, max_pixels: int = 0):
+  if max_pixels:
+    processor.image_processor.max_pixels = max_pixels
+    processor.image_processor.size['longest_edge'] = max_pixels
+  return processor
+
+
 def _render_prompt(processor, question: str, task: str = 'chartqa') -> str:
   if task in (
       'chartqa_reasoning',
       'chartqa_pro_reasoning',
+      'mathvision_test_reasoning',
       'visual_probe_hard_reasoning',
   ):
     return processor.apply_chat_template(
@@ -1489,6 +1518,11 @@ def _task_item(item: dict[str, Any], task: str):
   if task == 'visual_probe_hard_reasoning':
     question = str(item['problem']).replace('<image>', '').strip()
     return question, [str(item['solution'])], 'augmented', item['doc_id']
+  if task == 'mathvision_test_reasoning':
+    return (
+        mathvision_passk.render_question(item), [str(item['answer'])],
+        'augmented', item.get('id'),
+    )
   return (
       str(item['question']),
       list(item['answers']),
@@ -1622,7 +1656,8 @@ def _evaluate_document(
         'and scalar lane parallelism are mutually exclusive.'
     )
   question, labels, split, question_id = _task_item(item, task)
-  image = _prepare_image(item['image'], image_size, image_long_edge)
+  image_key = 'decoded_image' if task == 'mathvision_test_reasoning' else 'image'
+  image = _prepare_image(item[image_key], image_size, image_long_edge)
   prompt = _render_prompt(processor, question, task)
   candidates = []
   prompt_token_ids = None
@@ -1755,6 +1790,13 @@ def _evaluate_document(
       candidate['relaxed_score'] = score
       scores.append(score)
     metrics = chartqapro_passk.document_metrics(scores)
+  elif task == 'mathvision_test_reasoning':
+    scores = []
+    for candidate in candidates:
+      score = mathvision_passk.score_completion(candidate['text'], item)
+      candidate['standard_correct'] = score
+      scores.append(score)
+    metrics = mathvision_passk.document_metrics(scores)
   elif task == 'visual_probe_hard_reasoning':
     for candidate in candidates:
       candidate['parsed_answer'] = visualprobe_passk.extract_answer(
@@ -1795,6 +1837,10 @@ def _evaluate_document(
     }
   if question_id is not None:
     result['question_id'] = question_id
+  if task == 'mathvision_test_reasoning':
+    result['scoring_document'] = {
+        key: item[key] for key in ('answer', 'options', 'question')
+    }
   return result
 
 
@@ -1975,6 +2021,19 @@ def _validate_document_result(
         )
       scores.append(score)
     expected_metrics = chartqapro_passk.document_metrics(scores)
+  elif args.task == 'mathvision_test_reasoning':
+    scoring_document = document.get('scoring_document')
+    if not isinstance(scoring_document, Mapping):
+      raise RuntimeError(f'document {doc_id} is missing MathVision scorer inputs.')
+    scores = []
+    for candidate in candidates:
+      score = mathvision_passk.score_completion(
+          candidate['text'], dict(scoring_document)
+      )
+      if candidate.get('standard_correct') is not score:
+        raise RuntimeError(f'document {doc_id} MathVision scoring is stale.')
+      scores.append(score)
+    expected_metrics = mathvision_passk.document_metrics(scores)
   elif args.task == 'visual_probe_hard_reasoning':
     for index, candidate in enumerate(candidates):
       parsed_answer = visualprobe_passk.extract_answer(candidate['text'])
@@ -2370,6 +2429,7 @@ def _parse_args():
           'chartqa',
           'chartqa_reasoning',
           'chartqa_pro_reasoning',
+          'mathvision_test_reasoning',
           'visual_probe_hard_reasoning',
           'docvqa',
       ),
@@ -2418,6 +2478,7 @@ def _parse_args():
   parser.add_argument('--vllm-max-num-batched-tokens', type=int, default=16384)
   parser.add_argument('--max-new-tokens', type=int, default=128)
   parser.add_argument('--prompt-length', type=int, default=768)
+  parser.add_argument('--processor-max-pixels', type=int, default=0)
   parser.add_argument('--cache-size', type=int, default=1536)
   parser.add_argument('--image-size', type=int, default=512)
   parser.add_argument(
@@ -2571,7 +2632,13 @@ def main() -> None:
       args.scalar_rollout_lanes,
   )
   model_dir = resolve_model_dir(args.model_dir)
-  processor = load_processor(model_dir)
+  if args.task == 'mathvision_test_reasoning':
+    tokenizer_dir = input_mount / 'models/Qwen3-8B-eval-tokenizer'
+    _validate_mounted_inputs(mount=input_mount, paths=[tokenizer_dir])
+    mathvision_passk.configure_scorer(tokenizer_dir)
+  processor = _configure_image_processor(
+      load_processor(model_dir), args.processor_max_pixels
+  )
   if args.dataset_files:
     dataset_files = sorted(glob.glob(args.dataset_files))
     if not dataset_files:
@@ -2626,7 +2693,7 @@ def main() -> None:
   base_model_state = nnx.state(model, nnx.Param)
   _block_until_ready(base_model_state)
   lane_processors = [processor] + [
-      load_processor(model_dir)
+      _configure_image_processor(load_processor(model_dir), args.processor_max_pixels)
       for _ in range(args.scalar_rollout_lanes - 1)
   ]
   rollouts, lane_devices = _create_scalar_rollout_lanes(

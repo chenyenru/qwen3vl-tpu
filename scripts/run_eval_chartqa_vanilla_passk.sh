@@ -64,6 +64,17 @@ elif [[ "$EVAL_TASK" == 'chartqa_pro_reasoning' ]]; then
   PROMPT_LENGTH="${PROMPT_LENGTH:-17408}"
   CACHE_SIZE="${CACHE_SIZE:-33792}"
   MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-16384}"
+elif [[ "$EVAL_TASK" == 'mathvision_test_reasoning' ]]; then
+  DATASET_ID="${DATASET_ID:-MathLLMs/MathVision}"
+  DATASET_CONFIG="${DATASET_CONFIG:-}"
+  DATASET_SPLIT="${DATASET_SPLIT:-test}"
+  DATASET_FILES="${DATASET_FILES:-$BUCKET_MOUNT/hf_datasets_cache/MathVision/data/test-*.parquet}"
+  IMAGE_SIZE="${IMAGE_SIZE:-0}"
+  IMAGE_LONG_EDGE="${IMAGE_LONG_EDGE:-0}"
+  PROCESSOR_MAX_PIXELS="${PROCESSOR_MAX_PIXELS:-22000000}"
+  PROMPT_LENGTH="${PROMPT_LENGTH:-22528}"
+  CACHE_SIZE="${CACHE_SIZE:-38912}"
+  MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-16384}"
 elif [[ "$EVAL_TASK" == 'visual_probe_hard_reasoning' ]]; then
   DATASET_ID="${DATASET_ID:-Mini-o3/VisualProbe_Hard}"
   DATASET_CONFIG="${DATASET_CONFIG:-}"
@@ -101,6 +112,7 @@ else
   DECODER_ATTENTION_BACKEND="${DECODER_ATTENTION_BACKEND:-xla}"
 fi
 TOP_P="${TOP_P:-0.95}"
+PROCESSOR_MAX_PIXELS="${PROCESSOR_MAX_PIXELS:-0}"
 CANDIDATE_SEED_STEP="${CANDIDATE_SEED_STEP:-0}"
 ROLLOUT_ENGINE="${ROLLOUT_ENGINE:-vanilla}"
 RUN_NAME="${RUN_NAME:-qwen3vl8b_grpo_${EVAL_TASK}_pass64_$(date -u +%Y%m%dT%H%M%SZ)}"
@@ -228,6 +240,9 @@ tar czf "$LOCAL_TARBALL" -C "$REPO_DIR" \
   scripts/run_eval_chartqa_vanilla_passk.sh \
   scripts/validate_passk_output.py \
   vendor/tpu-vero-eval/lmms_eval/tasks/chartqa_pro/chartqa_pro_prompts_alt \
+  vendor/tpu-vero-eval/lmms_eval/tasks/mathvision \
+  vendor/tpu-vero-eval/lmms_eval/tasks/_task_utils/answer_extraction.py \
+  vendor/tpu-vero-eval/lmms_eval/tasks/_task_utils/response_truncation.py \
   vendor/tunix/tunix
 
 cat >"$LOCAL_REMOTE_SCRIPT" <<EOF
@@ -415,6 +430,7 @@ set +e
   --cache-size '${CACHE_SIZE}' \
   --image-size '${IMAGE_SIZE}' \
   --image-long-edge '${IMAGE_LONG_EDGE}' \
+  --processor-max-pixels '${PROCESSOR_MAX_PIXELS}' \
   --temperature '${TEMPERATURE}' \
   --top-p '${TOP_P}' \
   --decoder-attention-backend '${DECODER_ATTENTION_BACKEND}' \
@@ -643,6 +659,7 @@ for step in ${CHECKPOINT_STEPS//,/ }; do
       --cache-size '$CACHE_SIZE' \
       --image-size '$IMAGE_SIZE' \
       --image-long-edge '$IMAGE_LONG_EDGE' \
+      --processor-max-pixels '$PROCESSOR_MAX_PIXELS' \
       --decoder-attention-backend '$DECODER_ATTENTION_BACKEND' \
       --total-shards '$TOTAL_SHARDS' \
       --shard-stop '$SHARD_STOP' \
