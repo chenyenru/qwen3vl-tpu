@@ -2593,6 +2593,12 @@ def main() -> None:
       args.scalar_rollout_lanes,
       lane_processors=lane_processors,
   )
+  if args.base_model_only:
+    # The base weights were already copied into every scalar lane above.
+    # Retaining the loader model/state and then synchronizing the identical
+    # state again can transiently hold a second 8B copy on lane 0.
+    del base_model_state
+    del model
   rollout_config = _make_rollout_config(args)
   manager = (
       None
@@ -2646,14 +2652,13 @@ def main() -> None:
         continue
       if args.base_model_only:
         logger.info('[step 0] evaluating untouched base-model safetensors')
-        restored_state = base_model_state
       else:
         logger.info('[step %d] restoring vanilla actor params', step)
         assert manager is not None
         restored_state = _restore_model_state(
             manager, step, nnx.state(model, nnx.Param)
         )
-      _sync_scalar_rollout_lanes(rollouts, lane_devices, restored_state)
+        _sync_scalar_rollout_lanes(rollouts, lane_devices, restored_state)
       for shard_id in owned_shards:
         _evaluate_shard(
             args=args,
