@@ -12,6 +12,7 @@ from concurrent import futures
 import dataclasses
 import glob
 import hashlib
+import io
 import itertools
 import json
 import logging
@@ -29,6 +30,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import orbax.checkpoint as ocp
+from PIL import Image
 import tensorstore as ts
 from tunix.rl.rollout import base_rollout
 
@@ -1497,7 +1499,25 @@ def _task_item(item: dict[str, Any], task: str):
 
 def _prepare_image(image, image_size: int, image_long_edge: int = 0):
   """Converts to RGB and optionally preserves aspect ratio at higher res."""
-  image = image.convert('RGB')
+  if isinstance(image, Mapping):
+    image_bytes = image.get('bytes')
+    image_path = image.get('path')
+    if image_bytes is not None:
+      image = image_bytes
+    elif image_path:
+      image = image_path
+    else:
+      raise TypeError('image mapping must contain non-empty bytes or path.')
+  if isinstance(image, (bytes, bytearray, memoryview)):
+    with Image.open(io.BytesIO(bytes(image))) as decoded:
+      image = decoded.convert('RGB')
+  elif isinstance(image, (str, os.PathLike)):
+    with Image.open(image) as decoded:
+      image = decoded.convert('RGB')
+  elif hasattr(image, 'convert'):
+    image = image.convert('RGB')
+  else:
+    raise TypeError(f'unsupported image value: {type(image).__name__}.')
   if image_long_edge > 0:
     width, height = image.size
     scale = image_long_edge / max(width, height)
