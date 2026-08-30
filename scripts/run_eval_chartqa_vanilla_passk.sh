@@ -548,10 +548,15 @@ bash -n "$LOCAL_REMOTE_SCRIPT"
 # Exercise the generated script's worker-id parser. A syntax-only check did
 # not catch a previous heredoc escaping bug that passed literal quote
 # characters to grep and made every worker exit before starting evaluation.
-expected_logical_worker="$((7 + EVAL_WORKER_INDEX_OFFSET))"
-expected_parser_output="[vanilla-eval] worker-id validation host=t1v-n-test-w-7 worker=7 logical_worker=$expected_logical_worker"
+if [[ "$EVAL_WORKER_TARGET" == 'all' ]]; then
+  parser_test_worker=7
+else
+  parser_test_worker="$EVAL_WORKER_TARGET"
+fi
+expected_logical_worker="$((parser_test_worker + EVAL_WORKER_INDEX_OFFSET))"
+expected_parser_output="[vanilla-eval] worker-id validation host=t1v-n-test-w-$parser_test_worker worker=$parser_test_worker logical_worker=$expected_logical_worker"
 parser_output="$({
-  QWEN3VL_EVAL_TEST_HOSTNAME='t1v-n-test-w-7' \
+  QWEN3VL_EVAL_TEST_HOSTNAME="t1v-n-test-w-$parser_test_worker" \
     QWEN3VL_EVAL_VALIDATE_WORKER_ID_ONLY=1 \
     bash "$LOCAL_REMOTE_SCRIPT"
 })"
