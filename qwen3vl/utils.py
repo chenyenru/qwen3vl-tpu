@@ -88,6 +88,11 @@ def load_processor(model_dir: str) -> AutoProcessor:
   if os.path.exists(tok_cfg_path):
     with open(tok_cfg_path) as f:
       chat_template = json.load(f).get('chat_template')
+  # Newer Hugging Face checkpoints may store the template in the standard
+  # sibling ``chat_template.jinja`` file. AutoTokenizer resolves that file,
+  # so use its value when tokenizer_config.json does not embed one.
+  if chat_template is None:
+    chat_template = getattr(tok, 'chat_template', None)
 
   return Qwen2VLProcessor(
       image_processor=img_proc,
