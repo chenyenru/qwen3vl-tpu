@@ -78,7 +78,9 @@ def resolve_model_dir(model_id_or_dir: str) -> str:
   """
   if os.path.isdir(model_id_or_dir):
     return model_id_or_dir
-  print(f'Downloading snapshot for "{model_id_or_dir}" from HuggingFace Hub…')
+  logger.info(
+      'Downloading snapshot for "%s" from HuggingFace Hub…', model_id_or_dir
+  )
   return huggingface_hub.snapshot_download(model_id_or_dir)
 
 
@@ -99,7 +101,6 @@ def _block_until_ready(tree) -> None:
     block_until_ready = getattr(leaf, 'block_until_ready', None)
     if block_until_ready is not None:
       block_until_ready()
-  jax.effects_barrier()
 
 
 def _start_rollout_heartbeat(
@@ -134,31 +135,6 @@ def _start_rollout_heartbeat(
       daemon=True,
   ).start()
   return done.set
-
-
-def _array_shape(value) -> tuple[int, ...] | None:
-  if value is None:
-    return None
-  shape = getattr(value, 'shape', None)
-  return tuple(shape) if shape is not None else None
-
-
-def _tree_shape_summary(tree, *, limit: int = 8) -> str:
-  leaves = jax.tree.leaves(tree)
-  summaries = []
-  for leaf in leaves[:limit]:
-    summaries.append(
-        f'{_array_shape(leaf)}:{getattr(leaf, "dtype", None)}'
-    )
-  suffix = '' if len(leaves) <= limit else f',...(+{len(leaves) - limit})'
-  return f'leaves={len(leaves)} first=[{",".join(summaries)}{suffix}]'
-
-
-def _local_device_ids() -> list[str]:
-  return [
-      str(getattr(device, 'id', getattr(device, 'device_kind', device)))
-      for device in jax.local_devices()
-  ]
 
 
 def _named_mesh_from_tree(tree) -> jax.sharding.Mesh | None:
@@ -497,57 +473,15 @@ class Qwen3VLSampler:
     """Run the prefill pass and initialise the sampling state."""
     prefill_start = time.perf_counter()
     batch_size, seq_len = input_ids.shape
-    inner_idx = 0
-    num_inner_chunks = 1
-    forced_prefill_chunk_size = os.environ.get('QWEN3VL_PREFILL_CHUNK_SIZE')
-    chunked_prefill_disabled = (
-        os.environ.get('QWEN3VL_DISABLE_CHUNKED_PREFILL', '0') == '1'
-    )
-    _log_rollout_stage(
-        'prefill_start',
-        prefill_start,
-        inner=f'{inner_idx + 1}/{num_inner_chunks}',
-        batch=batch_size,
-        seq_len=seq_len,
-        has_pixels=pixel_values is not None,
-        disable_chunked_prefill=chunked_prefill_disabled,
-        forced_prefill_chunk_size=forced_prefill_chunk_size,
-    )
     if batch_size <= 0:
       raise RuntimeError(f'prefill batch size must be positive, got {batch_size}')
 
-    _log_rollout_stage('prefill_inputs_to_device_start', prefill_start)
-    _log_rollout_stage(
-        'vision_prefill_device_put_start',
-        prefill_start,
-        inner=f'{inner_idx + 1}/{num_inner_chunks}',
-        tokens=_array_shape(input_ids),
-        pixels=_array_shape(pixel_values),
-        devices=_local_device_ids(),
-    )
     input_ids_jax = jnp.array(input_ids)
     attn_mask_jax = jnp.array(attention_mask)
 
     pixel_values_jax = None
     if pixel_values is not None and self._config.vision_config is not None:
-      _log_rollout_stage(
-          'vision_pixels_to_device_start',
-          prefill_start,
-          pixel_shape=getattr(pixel_values, 'shape', None),
-      )
       pixel_values_jax = jnp.array(pixel_values).astype(self._dtype)
-      _block_until_ready(pixel_values_jax)
-      _log_rollout_stage('vision_pixels_to_device_done', prefill_start)
-    _block_until_ready((input_ids_jax, attn_mask_jax, positions_3d))
-    _log_rollout_stage('prefill_inputs_to_device_done', prefill_start)
-    _log_rollout_stage(
-        'vision_prefill_device_put_done',
-        prefill_start,
-        inner=f'{inner_idx + 1}/{num_inner_chunks}',
-        tokens=_array_shape(input_ids_jax),
-        positions=_array_shape(positions_3d),
-        pixels=_array_shape(pixel_values_jax),
-    )
 
     pad_id = (
         self._tokenizer.pad_token_id
@@ -565,61 +499,14 @@ class Qwen3VLSampler:
     token_valid_mask[:, :seq_len] = np.asarray(attention_mask, dtype=bool)
     token_valid_mask_jax = jnp.asarray(token_valid_mask, dtype=jnp.bool_)
 
-    _log_rollout_stage(
-        'kv_cache_init_start',
-        prefill_start,
-        cache_size=self._cache_size,
-        dtype=self._dtype,
-    )
     cache = self._model.init_cache(batch_size, self._cache_size, self._dtype)
-    _block_until_ready(cache)
-    _log_rollout_stage('kv_cache_init_done', prefill_start)
 
-    _log_rollout_stage(
-        'vision_prefill_prepare_start',
+    stop_prefill_heartbeat = _start_rollout_heartbeat(
+        'prefill_jit_execute',
         prefill_start,
-        inner=f'{inner_idx + 1}/{num_inner_chunks}',
-        num_inner_chunks=num_inner_chunks,
-        cache=_tree_shape_summary(cache),
-        devices=_local_device_ids(),
-    )
-    grid_cu_seqlens = (
-        np.asarray(vision_grid.cu_seqlens).tolist()
-        if vision_grid is not None
-        else None
-    )
-    _log_rollout_stage(
-        'vision_prefill_prepare_done',
-        prefill_start,
-        inner=f'{inner_idx + 1}/{num_inner_chunks}',
-        tokens=_array_shape(input_ids_jax),
-        positions=_array_shape(positions_3d),
-        pixels=_array_shape(pixel_values_jax),
-        grid_cu_seqlens=grid_cu_seqlens,
-        cache=_tree_shape_summary(cache),
-    )
-    logger.info(
-        '[rollout] proc=%d stage=vision_prefill_model_start '
-        'tokens=%s pixels=%s elapsed_sec=%.2f',
-        jax.process_index(),
-        _array_shape(input_ids_jax),
-        _array_shape(pixel_values_jax),
-        time.perf_counter() - prefill_start,
-    )
-    _log_rollout_stage(
-        'vision_prefill_model_dispatch_start',
-        prefill_start,
-        inner=f'{inner_idx + 1}/{num_inner_chunks}',
-        tokens=_array_shape(input_ids_jax),
-        positions=_array_shape(positions_3d),
-        pixels=_array_shape(pixel_values_jax),
-    )
-    stop_dispatch_heartbeat = _start_rollout_heartbeat(
-        'vision_prefill_model_dispatch',
-        prefill_start,
-        inner=f'{inner_idx + 1}/{num_inner_chunks}',
-        tokens=_array_shape(input_ids_jax),
-        pixels=_array_shape(pixel_values_jax),
+        batch=batch_size,
+        seq_len=seq_len,
+        has_pixels=pixel_values_jax is not None,
     )
     try:
       logits, cache = self._run_compiled_prefill_model(
@@ -631,49 +518,10 @@ class Qwen3VLSampler:
           cache,
           attn_mask_jax.astype(jnp.bool_),
       )
-    finally:
-      stop_dispatch_heartbeat()
-    _log_rollout_stage(
-        'vision_prefill_model_dispatch_returned',
-        prefill_start,
-        inner=f'{inner_idx + 1}/{num_inner_chunks}',
-        logits=_array_shape(logits),
-        cache=_tree_shape_summary(cache),
-    )
-    _log_rollout_stage(
-        'vision_prefill_model_block_start',
-        prefill_start,
-        inner=f'{inner_idx + 1}/{num_inner_chunks}',
-    )
-    stop_block_heartbeat = _start_rollout_heartbeat(
-        'vision_prefill_model_block',
-        prefill_start,
-        inner=f'{inner_idx + 1}/{num_inner_chunks}',
-    )
-    try:
       _block_until_ready((logits, cache))
     finally:
-      stop_block_heartbeat()
-    _log_rollout_stage(
-        'vision_prefill_model_block_done',
-        prefill_start,
-        inner=f'{inner_idx + 1}/{num_inner_chunks}',
-    )
-    _log_rollout_stage(
-        'vision_prefill_cache_update_start',
-        prefill_start,
-        inner=f'{inner_idx + 1}/{num_inner_chunks}',
-        cache=_tree_shape_summary(cache),
-    )
-    _block_until_ready((logits, cache))
-    _log_rollout_stage(
-        'vision_prefill_cache_update_done',
-        prefill_start,
-        inner=f'{inner_idx + 1}/{num_inner_chunks}',
-    )
-    _log_rollout_stage('vision_prefill_model_done', prefill_start)
+      stop_prefill_heartbeat()
 
-    _log_rollout_stage('first_token_sample_start', prefill_start)
     first_token, seed = self._sample_token(
         logits[:, -1:, :],
         sampling_mode,
@@ -684,8 +532,6 @@ class Qwen3VLSampler:
         seed,
         step=0,
     )
-    _block_until_ready(first_token)
-    _log_rollout_stage('first_token_sample_done', prefill_start)
     token_buffer_jax = token_buffer_jax.at[:, seq_len].set(first_token)
     token_valid_mask_jax = token_valid_mask_jax.at[:, seq_len].set(True)
 
@@ -738,8 +584,9 @@ class Qwen3VLSampler:
         top_k=top_k,
         forbidden_token_ids=forbidden_token_ids,
     )
-    _block_until_ready(state.token_buffer)
-    _log_rollout_stage('prefill_done', prefill_start)
+    _log_rollout_stage(
+        'prefill_done', prefill_start, batch=batch_size, seq_len=seq_len
+    )
     return state
 
   # ------------------------------------------------------------------
@@ -998,12 +845,6 @@ class Qwen3VLSampler:
     eos_ids = jnp.array(eos_tokens if eos_tokens else [eos_id])
 
     image_lists = normalize_image_rows(images, len(prompts))
-    _log_rollout_stage(
-        'preprocess_start',
-        generate_start,
-        prompts=len(prompts),
-        has_images=images is not None,
-    )
     encode_kwargs = dict(
         vcfg=self._config.vision_config,
         truncation=False,
@@ -1046,12 +887,6 @@ class Qwen3VLSampler:
           f'{non_padding_lengths}. Increase max_prompt_length instead of '
           'silently dropping prompt tokens.'
       )
-    _log_rollout_stage(
-        'preprocess_done',
-        generate_start,
-        input_shape=getattr(batch.input_tokens, 'shape', None),
-        pixel_shape=getattr(batch.pixel_values, 'shape', None),
-    )
     # Vision SPMD fix: pad the (ragged) vision inputs to fixed shapes so every
     # host compiles the identical vision graph. Without this, an FSDP-sharded
     # rollout deadlocks inside encode_vision -- the vision analogue of the
@@ -1065,24 +900,12 @@ class Qwen3VLSampler:
             'forced_vision_length requires forced_vision_windows and '
             'forced_vision_hw (all three caps must be set together).'
         )
-      _log_rollout_stage(
-          'vision_pad_start',
-          generate_start,
-          target_patches=forced_vision_length,
-          target_windows=forced_vision_windows,
-          target_hw=forced_vision_hw,
-      )
       pixel_values_in, vision_grid_in = pad_vision_inputs(
           pixel_values_in,
           vision_grid_in,
           target_patches=forced_vision_length,
           target_windows=forced_vision_windows,
           target_hw=forced_vision_hw,
-      )
-      _log_rollout_stage(
-          'vision_pad_done',
-          generate_start,
-          pixel_shape=getattr(pixel_values_in, 'shape', None),
       )
 
     seq_len = batch.input_tokens.shape[1]
@@ -1093,12 +916,6 @@ class Qwen3VLSampler:
           f'{total_sampling_steps} exceeds cache_size {self._cache_size}.'
       )
 
-    _log_rollout_stage(
-        'prefill_call_start',
-        generate_start,
-        seq_len=seq_len,
-        total_sampling_steps=total_sampling_steps,
-    )
     state = self._prefill(
         input_ids=batch.input_tokens,
         attention_mask=batch.input_mask,
@@ -1116,9 +933,7 @@ class Qwen3VLSampler:
         include_logits=False,
         include_sampled_logprobs=return_logprobs,
     )
-    _log_rollout_stage('prefill_call_done', generate_start)
 
-    _log_rollout_stage('decode_jit_execute_start', generate_start)
     stop_decode_heartbeat = _start_rollout_heartbeat(
         'decode_jit_execute',
         generate_start,
@@ -1133,32 +948,22 @@ class Qwen3VLSampler:
       _block_until_ready(state.token_buffer)
     finally:
       stop_decode_heartbeat()
-    _log_rollout_stage('decode_jit_execute_done', generate_start)
-
-    _log_rollout_stage('host_transfer_start', generate_start)
-    stop_transfer_heartbeat = _start_rollout_heartbeat(
-        'host_transfer',
-        generate_start,
-        token_shape=getattr(state.token_buffer, 'shape', None),
-    )
-    try:
-      token_buffer_np = np.array(state.token_buffer)
-      sampled_logprobs_buffer_np = (
-          np.array(state.sampled_logprobs_buffer)
-          if state.sampled_logprobs_buffer is not None
-          else None
-      )
-      token_valid_mask_np = np.array(state.token_valid_mask, dtype=bool)
-    finally:
-      stop_transfer_heartbeat()
     _log_rollout_stage(
-        'host_transfer_done',
+        'decode_done',
         generate_start,
-        token_shape=token_buffer_np.shape,
+        seq_len=seq_len,
+        max_new_tokens=max_new_tokens,
     )
+
+    token_buffer_np = np.array(state.token_buffer)
+    sampled_logprobs_buffer_np = (
+        np.array(state.sampled_logprobs_buffer)
+        if state.sampled_logprobs_buffer is not None
+        else None
+    )
+    token_valid_mask_np = np.array(state.token_valid_mask, dtype=bool)
     eos_set = set(np.array(eos_ids).tolist())
 
-    _log_rollout_stage('text_decode_start', generate_start)
     texts: list[str] = []
     completion_tokens: list[np.ndarray] = []
     completion_logprobs: list[np.ndarray] = []
@@ -1180,7 +985,6 @@ class Qwen3VLSampler:
       texts.append(
           self._tokenizer.decode(comp.tolist(), skip_special_tokens=True)
       )
-    _log_rollout_stage('text_decode_done', generate_start)
 
     result = {
         'texts': texts,
