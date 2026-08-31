@@ -468,12 +468,12 @@ class Qwen3VLSampler:
         vision_grid,
         cache,
         attention_mask,
+        last_token_logits_only=True,
     )
     # Rollout needs only the distribution following the final prompt token.
-    # Keep the slice inside the compiled graph so the full [B, L, V] logits
-    # tensor never crosses the JIT boundary and XLA can sink it toward the LM
-    # head when profitable.
-    return logits[:, -1:, :], new_cache
+    # Qwen3VL slices the hidden states before its vocabulary projection, so
+    # prefill never constructs the full [B, L, V] logits tensor.
+    return logits, new_cache
 
   def _run_compiled_prefill_model(self, *args):
     """Execute compiled prefill with the host-local rollout mesh active."""

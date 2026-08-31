@@ -1287,6 +1287,7 @@ class Qwen3VL(BackendMappingMixin, nnx.Module):
       cache: Cache | None,  # (sequence length L')
       padding_mask: jaxtyping.Array | None,  # [B, L]
       output_hidden_states: bool = False,
+      last_token_logits_only: bool = False,
   ) -> tuple[jaxtyping.Array, Cache | None]:
     """Qwen3-VL model.
 
@@ -1300,6 +1301,9 @@ class Qwen3VL(BackendMappingMixin, nnx.Module):
         indicates a real token and 0 indicates padding.  A position-based
         causal mask is built internally from positions[0] and this mask.
       output_hidden_states: whether to output the hidden states.
+      last_token_logits_only: project only the final hidden state through the
+        vocabulary head. Autoregressive prefill needs only this distribution;
+        slicing before the projection avoids materializing ``[B, L, V]``.
 
     Returns:
       predicted_logits, new_cache
@@ -1438,6 +1442,8 @@ class Qwen3VL(BackendMappingMixin, nnx.Module):
     x = self.final_norm(x)
     if output_hidden_states:
       self.sow(nnx.Intermediate, 'all_hidden_states', x)
+    if last_token_logits_only:
+      x = x[:, -1:, :]
     logits = self.decode_logits(x)
 
     return logits, new_cache  # pytype: disable=bad-return-type

@@ -82,8 +82,12 @@ elif [[ "$EVAL_TASK" == 'visual_probe_hard_reasoning' ]]; then
   DATASET_FILES="${DATASET_FILES:-$BUCKET_MOUNT/lmms_eval_inputs/VisualProbe_Hard/test-*.parquet}"
   IMAGE_SIZE="${IMAGE_SIZE:-0}"
   IMAGE_LONG_EDGE="${IMAGE_LONG_EDGE:-0}"
-  PROMPT_LENGTH="${PROMPT_LENGTH:-17408}"
-  CACHE_SIZE="${CACHE_SIZE:-33792}"
+  # The largest VisualProbe Hard image is 7,952 x 4,472. The Qwen3-VL
+  # processor rounds that native input to a 7,936 x 4,480 patch grid (34,720
+  # visual tokens), so retain the full image and leave room for prompt text.
+  PROCESSOR_MAX_PIXELS="${PROCESSOR_MAX_PIXELS:-36000000}"
+  PROMPT_LENGTH="${PROMPT_LENGTH:-36864}"
+  CACHE_SIZE="${CACHE_SIZE:-53248}"
   MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-16384}"
 elif [[ "$EVAL_TASK" == 'chartqa' ]]; then
   DATASET_ID="${DATASET_ID:-HuggingFaceM4/ChartQA}"
