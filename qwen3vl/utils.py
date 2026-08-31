@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from typing import Any, Sequence
 
@@ -32,6 +33,37 @@ from qwen3vl.vision import VisionGridData
 # Special token IDs (constant for all Qwen3-VL checkpoints).
 _VIDEO_TOKEN_ID = 151656
 _VISION_START_TOKEN_ID = 151652
+
+
+def _restore_image_pixel_limits(image_processor, image_config: dict) -> None:
+  """Preserve checkpoint limits across fast-to-slow processor conversion.
+
+  Transformers 4.57.1's slow Qwen2VLImageProcessor constructor overwrites a
+  valid ``size`` with its defaults. Restoring after construction also avoids
+  from_dict/from_pretrained kwargs updating legacy attributes but not size.
+  Non-null legacy min/max_pixels take precedence, matching HF's documented
+  backward-compatibility behavior; null values must not mask saved size keys.
+  """
+  saved_size = image_config.get('size') or {}
+  limits = {}
+  for attribute, size_key in (
+      ('min_pixels', 'shortest_edge'), ('max_pixels', 'longest_edge')
+  ):
+    value = image_config.get(attribute)
+    if value is None:
+      value = saved_size.get(size_key, image_processor.size[size_key])
+    if type(value) is not int or value <= 0:
+      raise ValueError(f'image processor {attribute} must be a positive integer.')
+    limits[attribute] = value
+  if limits['min_pixels'] > limits['max_pixels']:
+    raise ValueError('image processor min_pixels exceeds max_pixels.')
+  image_processor.size = {
+      **image_processor.size,
+      'shortest_edge': limits['min_pixels'],
+      'longest_edge': limits['max_pixels'],
+  }
+  image_processor.min_pixels = limits['min_pixels']
+  image_processor.max_pixels = limits['max_pixels']
 
 
 def load_processor(model_dir: str) -> AutoProcessor:
@@ -79,7 +111,15 @@ def load_processor(model_dir: str) -> AutoProcessor:
   from transformers.models.qwen2_vl.processing_qwen2_vl import Qwen2VLProcessor
 
   tok = AutoTokenizer.from_pretrained(model_dir)
-  img_proc = Qwen2VLImageProcessor.from_pretrained(model_dir)
+  image_config, _ = Qwen2VLImageProcessor.get_image_processor_dict(model_dir)
+  img_proc = Qwen2VLImageProcessor.from_dict(image_config)
+  _restore_image_pixel_limits(img_proc, image_config)
+  logging.getLogger(__name__).info(
+      'Loaded image processor: min_pixels=%d max_pixels=%d patch_size=%d '
+      'merge_size=%d',
+      img_proc.min_pixels, img_proc.max_pixels,
+      img_proc.patch_size, img_proc.merge_size,
+  )
 
   # The chat template lives in tokenizer_config.json; pass it explicitly so
   # that processor.apply_chat_template works correctly.
@@ -88,6 +128,11 @@ def load_processor(model_dir: str) -> AutoProcessor:
   if os.path.exists(tok_cfg_path):
     with open(tok_cfg_path) as f:
       chat_template = json.load(f).get('chat_template')
+  # Newer Hugging Face checkpoints may store the template in the standard
+  # sibling ``chat_template.jinja`` file. AutoTokenizer resolves that file,
+  # so use its value when tokenizer_config.json does not embed one.
+  if chat_template is None:
+    chat_template = getattr(tok, 'chat_template', None)
 
   return Qwen2VLProcessor(
       image_processor=img_proc,

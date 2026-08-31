@@ -44,7 +44,52 @@ if [[ "$EVAL_TASK" == 'docvqa' ]]; then
   PROMPT_LENGTH="${PROMPT_LENGTH:-2048}"
   CACHE_SIZE="${CACHE_SIZE:-2304}"
   MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-128}"
-else
+elif [[ "$EVAL_TASK" == 'chartqa_reasoning' ]]; then
+  DATASET_ID="${DATASET_ID:-lmms-lab/ChartQA}"
+  DATASET_CONFIG="${DATASET_CONFIG:-}"
+  DATASET_SPLIT="${DATASET_SPLIT:-test}"
+  DATASET_FILES="${DATASET_FILES:-$BUCKET_MOUNT/hf_datasets_cache/ChartQA/data/test-*.parquet}"
+  IMAGE_SIZE="${IMAGE_SIZE:-0}"
+  IMAGE_LONG_EDGE="${IMAGE_LONG_EDGE:-0}"
+  PROMPT_LENGTH="${PROMPT_LENGTH:-17408}"
+  CACHE_SIZE="${CACHE_SIZE:-33792}"
+  MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-16384}"
+elif [[ "$EVAL_TASK" == 'chartqa_pro_reasoning' ]]; then
+  DATASET_ID="${DATASET_ID:-ahmed-masry/ChartQAPro}"
+  DATASET_CONFIG="${DATASET_CONFIG:-}"
+  DATASET_SPLIT="${DATASET_SPLIT:-test}"
+  DATASET_FILES="${DATASET_FILES:-$BUCKET_MOUNT/hf_datasets_cache/ChartQAPro/data/test-*.parquet}"
+  IMAGE_SIZE="${IMAGE_SIZE:-0}"
+  IMAGE_LONG_EDGE="${IMAGE_LONG_EDGE:-0}"
+  PROMPT_LENGTH="${PROMPT_LENGTH:-17408}"
+  CACHE_SIZE="${CACHE_SIZE:-33792}"
+  MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-16384}"
+elif [[ "$EVAL_TASK" == 'mathvision_test_reasoning' ]]; then
+  DATASET_ID="${DATASET_ID:-MathLLMs/MathVision}"
+  DATASET_CONFIG="${DATASET_CONFIG:-}"
+  DATASET_SPLIT="${DATASET_SPLIT:-test}"
+  DATASET_FILES="${DATASET_FILES:-$BUCKET_MOUNT/hf_datasets_cache/MathVision/data/test-*.parquet}"
+  IMAGE_SIZE="${IMAGE_SIZE:-0}"
+  IMAGE_LONG_EDGE="${IMAGE_LONG_EDGE:-0}"
+  PROCESSOR_MAX_PIXELS="${PROCESSOR_MAX_PIXELS:-22000000}"
+  PROMPT_LENGTH="${PROMPT_LENGTH:-22528}"
+  CACHE_SIZE="${CACHE_SIZE:-38912}"
+  MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-16384}"
+elif [[ "$EVAL_TASK" == 'visual_probe_hard_reasoning' ]]; then
+  DATASET_ID="${DATASET_ID:-Mini-o3/VisualProbe_Hard}"
+  DATASET_CONFIG="${DATASET_CONFIG:-}"
+  DATASET_SPLIT="${DATASET_SPLIT:-test}"
+  DATASET_FILES="${DATASET_FILES:-$BUCKET_MOUNT/lmms_eval_inputs/VisualProbe_Hard/test-*.parquet}"
+  IMAGE_SIZE="${IMAGE_SIZE:-0}"
+  IMAGE_LONG_EDGE="${IMAGE_LONG_EDGE:-0}"
+  # The largest VisualProbe Hard parquet image is 9,102 x 6,028. The Qwen3-VL
+  # processor rounds that native input to a 9,088 x 6,016 patch grid (53,392
+  # visual tokens), so retain the full image and leave room for prompt text.
+  PROCESSOR_MAX_PIXELS="${PROCESSOR_MAX_PIXELS:-56000000}"
+  PROMPT_LENGTH="${PROMPT_LENGTH:-55296}"
+  CACHE_SIZE="${CACHE_SIZE:-71680}"
+  MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-16384}"
+elif [[ "$EVAL_TASK" == 'chartqa' ]]; then
   DATASET_ID="${DATASET_ID:-HuggingFaceM4/ChartQA}"
   DATASET_CONFIG="${DATASET_CONFIG:-}"
   DATASET_SPLIT="${DATASET_SPLIT:-test}"
@@ -54,12 +99,24 @@ else
   PROMPT_LENGTH="${PROMPT_LENGTH:-768}"
   CACHE_SIZE="${CACHE_SIZE:-1536}"
   MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-128}"
+else
+  echo "[vanilla-eval] unsupported EVAL_TASK=$EVAL_TASK" >&2
+  exit 2
 fi
 TOTAL_SHARDS="${TOTAL_SHARDS:-256}"
 SHARD_STOP="${SHARD_STOP:-$TOTAL_SHARDS}"
 NUM_CANDIDATES="${NUM_CANDIDATES:-64}"
 CANDIDATE_BATCH_SIZE="${CANDIDATE_BATCH_SIZE:-1}"
 SCALAR_ROLLOUT_LANES="${SCALAR_ROLLOUT_LANES:-4}"
+if [[ "$EVAL_TASK" == *_reasoning ]]; then
+  TEMPERATURE="${TEMPERATURE:-0.6}"
+  DECODER_ATTENTION_BACKEND="${DECODER_ATTENTION_BACKEND:-splash}"
+else
+  TEMPERATURE="${TEMPERATURE:-1.0}"
+  DECODER_ATTENTION_BACKEND="${DECODER_ATTENTION_BACKEND:-xla}"
+fi
+TOP_P="${TOP_P:-0.95}"
+PROCESSOR_MAX_PIXELS="${PROCESSOR_MAX_PIXELS:-0}"
 CANDIDATE_SEED_STEP="${CANDIDATE_SEED_STEP:-0}"
 RUN_NAME="${RUN_NAME:-qwen3vl8b_grpo_${EVAL_TASK}_pass64_$(date -u +%Y%m%dT%H%M%SZ)}"
 GCS_OUTPUT="${GCS_OUTPUT:-${GCS_BUCKET%/}/lmms_eval/$RUN_NAME}"
@@ -158,7 +215,7 @@ trap 'rm -f "$LOCAL_TARBALL" "$LOCAL_REMOTE_SCRIPT"' EXIT
 
 echo "[vanilla-eval] task=$EVAL_TASK dataset=$DATASET_ID/$DATASET_CONFIG:$DATASET_SPLIT TPU=$TPU_NAME workers=$NUM_WORKERS target=$EVAL_WORKER_TARGET logical_workers=$EVAL_WORKER_COUNT index_offset=$EVAL_WORKER_INDEX_OFFSET steps=$CHECKPOINT_STEPS base_model=$EVALUATE_BASE_MODEL"
 echo "[vanilla-eval] checkpoints=$CHECKPOINT_DIR"
-echo "[vanilla-eval] engine=vanilla shards=$SHARD_STOP/$TOTAL_SHARDS candidates=$NUM_CANDIDATES candidate_batch_size=$CANDIDATE_BATCH_SIZE scalar_rollout_lanes=$SCALAR_ROLLOUT_LANES image_long_edge=$IMAGE_LONG_EDGE prompt=$PROMPT_LENGTH response=$MAX_NEW_TOKENS cache=$CACHE_SIZE"
+echo "[vanilla-eval] engine=vanilla attention=$DECODER_ATTENTION_BACKEND shards=$SHARD_STOP/$TOTAL_SHARDS candidates=$NUM_CANDIDATES candidate_batch_size=$CANDIDATE_BATCH_SIZE scalar_rollout_lanes=$SCALAR_ROLLOUT_LANES image_long_edge=$IMAGE_LONG_EDGE prompt=$PROMPT_LENGTH response=$MAX_NEW_TOKENS cache=$CACHE_SIZE"
 echo "[vanilla-eval] candidate_seed_step=$CANDIDATE_SEED_STEP source=$SOURCE_REVISION jax_cache=$EVAL_JAX_CACHE_URI"
 echo "[vanilla-eval] GCS=$GCS_OUTPUT"
 echo "[vanilla-eval] guard_attempt=$EVAL_ATTEMPT_ID guard_dir=$EVAL_GUARD_DIR"
@@ -172,6 +229,11 @@ tar czf "$LOCAL_TARBALL" -C "$REPO_DIR" \
   qwen3vl \
   scripts/eval_chartqa_vanilla_passk.py \
   scripts/run_eval_chartqa_vanilla_passk.sh \
+  scripts/validate_passk_output.py \
+  vendor/tpu-vero-eval/lmms_eval/tasks/chartqa_pro/chartqa_pro_prompts_alt \
+  vendor/tpu-vero-eval/lmms_eval/tasks/mathvision \
+  vendor/tpu-vero-eval/lmms_eval/tasks/_task_utils/answer_extraction.py \
+  vendor/tpu-vero-eval/lmms_eval/tasks/_task_utils/response_truncation.py \
   vendor/tunix/tunix
 
 cat >"$LOCAL_REMOTE_SCRIPT" <<EOF
@@ -357,6 +419,10 @@ set +e
   --cache-size '${CACHE_SIZE}' \
   --image-size '${IMAGE_SIZE}' \
   --image-long-edge '${IMAGE_LONG_EDGE}' \
+  --processor-max-pixels '${PROCESSOR_MAX_PIXELS}' \
+  --temperature '${TEMPERATURE}' \
+  --top-p '${TOP_P}' \
+  --decoder-attention-backend '${DECODER_ATTENTION_BACKEND}' \
   \$MERGE_ARG \
   >"\$LOG" 2>&1 &
 EVAL_PID=\$!
@@ -461,10 +527,15 @@ bash -n "$LOCAL_REMOTE_SCRIPT"
 # Exercise the generated script's worker-id parser. A syntax-only check did
 # not catch a previous heredoc escaping bug that passed literal quote
 # characters to grep and made every worker exit before starting evaluation.
-expected_logical_worker="$((7 + EVAL_WORKER_INDEX_OFFSET))"
-expected_parser_output="[vanilla-eval] worker-id validation host=t1v-n-test-w-7 worker=7 logical_worker=$expected_logical_worker"
+if [[ "$EVAL_WORKER_TARGET" == 'all' ]]; then
+  parser_test_worker=7
+else
+  parser_test_worker="$EVAL_WORKER_TARGET"
+fi
+expected_logical_worker="$((parser_test_worker + EVAL_WORKER_INDEX_OFFSET))"
+expected_parser_output="[vanilla-eval] worker-id validation host=t1v-n-test-w-$parser_test_worker worker=$parser_test_worker logical_worker=$expected_logical_worker"
 parser_output="$({
-  QWEN3VL_EVAL_TEST_HOSTNAME='t1v-n-test-w-7' \
+  QWEN3VL_EVAL_TEST_HOSTNAME="t1v-n-test-w-$parser_test_worker" \
     QWEN3VL_EVAL_VALIDATE_WORKER_ID_ONLY=1 \
     bash "$LOCAL_REMOTE_SCRIPT"
 })"
@@ -519,4 +590,43 @@ if [[ "$status" -ne 0 ]]; then
   exit "$status"
 fi
 
+for step in ${CHECKPOINT_STEPS//,/ }; do
+  printf -v step_padded '%04d' "$step"
+  expected_shards_arg=''
+  if [[ "$MERGE_ON_WORKER_ZERO" != "1" ]]; then
+    expected_shards_arg="--expected-shards '$SHARD_STOP'"
+  fi
+  validation_root="$REMOTE_OUTPUT/worker-$EVAL_FINAL_VALIDATION_WORKER"
+  gcloud alpha compute tpus tpu-vm ssh "$TPU_SSH_TARGET" --zone="$ZONE" \
+    --worker="$EVAL_FINAL_VALIDATION_WORKER" \
+    --command="'$VENV_PYTHON' '$REMOTE_ROOT/scripts/validate_passk_output.py' \
+      --gcs-output '$GCS_OUTPUT' \
+      --step '$step' \
+      --task '$EVAL_TASK' \
+      --source-revision '$SOURCE_REVISION' \
+      --expected-run-manifest '$validation_root/eval_manifest.json' \
+      --expected-step-manifest '$validation_root/step_$step_padded/eval_manifest.json' \
+      --dataset '$DATASET_ID' \
+      --dataset-config '$DATASET_CONFIG' \
+      --dataset-split '$DATASET_SPLIT' \
+      --dataset-files '$DATASET_FILES' \
+      --model-dir '$MODEL_PATH' \
+      --checkpoint-dir '$CHECKPOINT_DIR' \
+      --candidate-seed-step '$CANDIDATE_SEED_STEP' \
+      --num-candidates '$NUM_CANDIDATES' \
+      --candidate-batch-size '$CANDIDATE_BATCH_SIZE' \
+      --scalar-rollout-lanes '$SCALAR_ROLLOUT_LANES' \
+      --max-new-tokens '$MAX_NEW_TOKENS' \
+      --prompt-length '$PROMPT_LENGTH' \
+      --cache-size '$CACHE_SIZE' \
+      --image-size '$IMAGE_SIZE' \
+      --image-long-edge '$IMAGE_LONG_EDGE' \
+      --processor-max-pixels '$PROCESSOR_MAX_PIXELS' \
+      --decoder-attention-backend '$DECODER_ATTENTION_BACKEND' \
+      --total-shards '$TOTAL_SHARDS' \
+      --shard-stop '$SHARD_STOP' \
+      --worker-count '$EVAL_WORKER_COUNT' \
+      --tpu-region '$TPU_REGION' \
+      $expected_shards_arg"
+done
 echo "[vanilla-eval] complete: $GCS_OUTPUT"

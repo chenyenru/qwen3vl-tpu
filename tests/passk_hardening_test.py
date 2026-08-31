@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import json
 from pathlib import Path
 import re
@@ -297,6 +298,17 @@ TOTAL: 2 objects, 4 bytes
         launcher.index("mkdir -p '${EVAL_GUARD_DIR}'"),
     )
     self.assertIn('EVAL_FINAL_VALIDATION_WORKER', launcher)
+    self.assertIn('--expected-run-manifest', launcher)
+    self.assertIn('--worker="$EVAL_FINAL_VALIDATION_WORKER"', launcher)
+    self.assertIn(
+        'vendor/tpu-vero-eval/lmms_eval/tasks/chartqa_pro/'
+        'chartqa_pro_prompts_alt',
+        launcher,
+    )
+    self.assertIn(
+        "chartqa_pro_prompts_alt",
+        inspect.getsource(evaluator._source_fingerprint),
+    )
     self.assertIn('REPO_DIR="${REPO_DIR:-$REPO_TOP}"', launcher)
 
 

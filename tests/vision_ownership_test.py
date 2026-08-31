@@ -811,3 +811,49 @@ def test_tied_logits_decoder_matches_embedding_projection_and_rows() -> None:
 
   np.testing.assert_allclose(actual, expected, rtol=0, atol=0)
   np.testing.assert_array_equal(actual, jnp.repeat(actual[:1], 4, axis=0))
+
+
+def test_last_token_logits_only_matches_full_forward_final_row() -> None:
+  qwen = model.Qwen3VL(
+      _text_only_config(use_tied_embedding=False), rngs=nnx.Rngs(0)
+  )
+  tokens = jnp.asarray([[1, 2, 3]], dtype=jnp.int32)
+  positions = jnp.broadcast_to(jnp.arange(3, dtype=jnp.int32), (3, 1, 3))
+  mask = jnp.ones_like(tokens, dtype=jnp.bool_)
+
+  full, _ = qwen(tokens, positions, None, None, None, mask)
+  final, _ = qwen(
+      tokens, positions, None, None, None, mask,
+      last_token_logits_only=True,
+  )
+
+  assert full.shape == (1, 3, 16)
+  assert final.shape == (1, 1, 16)
+  np.testing.assert_array_equal(final, full[:, -1:, :])
+
+
+def test_stable_parity_math_full_forward_preserves_identical_rows() -> None:
+  config = _text_only_config(use_tied_embedding=False)
+  config.param_dtype = jnp.bfloat16
+  config.stable_parity_math = True
+  config.vision_config = _config()
+  qwen = model.Qwen3VL(config, rngs=nnx.Rngs(0))
+  tokens = jnp.asarray([[1, 2, 3], [1, 2, 3]], dtype=jnp.int32)
+  positions = jnp.broadcast_to(
+      jnp.arange(3, dtype=jnp.int32),
+      (3, 2, 3),
+  )
+
+  logits, cache = qwen(
+      tokens,
+      positions,
+      None,
+      None,
+      None,
+      jnp.ones_like(tokens, dtype=jnp.bool_),
+  )
+
+  assert cache is None
+  assert logits.dtype == jnp.float32
+  assert np.isfinite(np.asarray(logits)).all()
+  np.testing.assert_array_equal(logits[0], logits[1])

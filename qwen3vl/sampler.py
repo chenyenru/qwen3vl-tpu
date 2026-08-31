@@ -162,12 +162,28 @@ def _local_device_ids() -> list[str]:
 
 
 def _named_mesh_from_tree(tree) -> jax.sharding.Mesh | None:
-  """Return the first concrete NamedSharding mesh carried by ``tree``."""
+  """Return the parameter mesh, including a one-device rollout mesh."""
+  single_device = None
   for leaf in jax.tree.leaves(tree):
-    mesh = getattr(getattr(leaf, 'sharding', None), 'mesh', None)
+    sharding = getattr(leaf, 'sharding', None)
+    mesh = getattr(sharding, 'mesh', None)
     if mesh is not None and not mesh.empty:
       return mesh
-  return None
+    device_set = getattr(sharding, 'device_set', ())
+    if len(device_set) == 1:
+      device = next(iter(device_set))
+      if single_device is None:
+        single_device = device
+      elif single_device != device:
+        return None
+  if single_device is None:
+    return None
+  # jax.set_mesh exposes this device to the nested vision/decoder Splash
+  # shard_map calls. Without it a scalar lane on TPU 1/2/3 defaults those
+  # kernels to TPU 0 and JIT rejects the mixed device sets.
+  return jax.sharding.Mesh(
+      np.asarray([single_device], dtype=object), ('rollout',)
+  )
 
 
 def _categorical_per_row(
@@ -443,12 +459,12 @@ class Qwen3VLSampler:
         vision_grid,
         cache,
         attention_mask,
+        last_token_logits_only=True,
     )
     # Rollout needs only the distribution following the final prompt token.
-    # Keep the slice inside the compiled graph so the full [B, L, V] logits
-    # tensor never crosses the JIT boundary and XLA can sink it toward the LM
-    # head when profitable.
-    return logits[:, -1:, :], new_cache
+    # Qwen3VL slices the hidden states before its vocabulary projection, so
+    # prefill never constructs the full [B, L, V] logits tensor.
+    return logits, new_cache
 
   def _run_compiled_prefill_model(self, *args):
     """Execute compiled prefill with the host-local rollout mesh active."""

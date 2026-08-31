@@ -30,6 +30,7 @@ class _TinyPrefillModel(nnx.Module):
       vision_precomputed,
       cache,
       padding_mask,
+      last_token_logits_only=False,
   ):
     del pixel_values, vision_precomputed, padding_mask
     _PREFILL_MODEL_TRACES.append(None)
@@ -37,6 +38,8 @@ class _TinyPrefillModel(nnx.Module):
         input_tokens.astype(jnp.float32)[..., None] * self.scale[...]
         + positions[0, ..., None].astype(jnp.float32)
     )
+    if last_token_logits_only:
+      logits = logits[:, -1:, :]
     return logits, cache
 
 
@@ -82,6 +85,8 @@ def test_prefill_model_jit_is_reused_for_fixed_shapes() -> None:
   second_logits, _ = run(5)
 
   assert len(_PREFILL_MODEL_TRACES) == 1
+  assert first_logits.shape == (1, 1, 1)
+  assert second_logits.shape == (1, 1, 1)
   np.testing.assert_array_equal(first_logits, 6.0)
   np.testing.assert_array_equal(second_logits, 10.0)
 

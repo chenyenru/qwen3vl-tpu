@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 from pathlib import Path
 import types
 import unittest
 
 import numpy as np
+from PIL import Image
 
 from qwen3vl import docvqa_passk
 from qwen3vl.rollout import qwen3vl_vanilla_rollout
@@ -64,6 +66,19 @@ class DocVQAPassKTest(unittest.TestCase):
     prepared = evaluator._prepare_image(image, 512, image_long_edge=1280)
     self.assertIs(prepared, image)
     self.assertEqual(image.size, (1280, 992))
+
+  def test_prepare_image_decodes_bytes_and_huggingface_image_records(self):
+    encoded = io.BytesIO()
+    Image.new('RGBA', (13, 7), (10, 20, 30, 40)).save(encoded, format='PNG')
+    payload = encoded.getvalue()
+    for value in (payload, memoryview(payload), {'bytes': payload, 'path': None}):
+      prepared = evaluator._prepare_image(value, 0)
+      self.assertEqual(prepared.mode, 'RGB')
+      self.assertEqual(prepared.size, (13, 7))
+
+  def test_prepare_image_rejects_empty_huggingface_image_record(self):
+    with self.assertRaisesRegex(TypeError, 'bytes or path'):
+      evaluator._prepare_image({'bytes': None, 'path': None}, 0)
 
   def test_official_anls_normalization_threshold_and_tags(self):
     self.assertEqual(
