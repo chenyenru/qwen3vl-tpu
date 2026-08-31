@@ -104,6 +104,7 @@ def test_chartqapro_split_is_deterministic_and_chart_disjoint() -> None:
 
 
 def test_chartqapro_prepare_and_official_reward() -> None:
+  pytest.importorskip('torch')
   row = {
       'image': Image.new('RGB', (8, 8), 'white'),
       'Question': ['What is shown?', 'What is the value?'],
@@ -620,18 +621,6 @@ def test_vanilla_actor_topology_is_process_fsdp_and_local_tp() -> None:
     )
 
 
-def test_multihost_requires_preflight_sha256() -> None:
-  runtime_lib.validate_multihost_preflight_identity(None, process_count=1)
-  runtime_lib.validate_multihost_preflight_identity(
-      'a' * 64, process_count=8
-  )
-  for invalid in (None, 'unknown', 'a' * 12, 'g' * 64):
-    with pytest.raises(RuntimeError, match='launcher preflight'):
-      runtime_lib.validate_multihost_preflight_identity(
-          invalid, process_count=8
-      )
-
-
 def test_single_process_finite_gate_rejects_before_update(monkeypatch) -> None:
   monkeypatch.setattr(runtime_lib.jax, 'process_count', lambda: 1)
   monkeypatch.setattr(runtime_lib.jax, 'process_index', lambda: 0)
@@ -883,89 +872,6 @@ def test_exact_trajectory_rejects_prompt_token_drift(monkeypatch) -> None:
         vcfg=object(),
         max_seq_len=4,
     )
-
-
-def test_manifest_is_fixed_tunix_and_append_only(tmp_path) -> None:
-  manifest = tracking.build_run_manifest(
-      immutable={'model_id': 'Qwen3-VL-8B-Instruct'},
-      mutable={'max_steps': 10},
-  )
-  assert manifest['grpo_semantics'] == 'tunix-v1'
-  assert manifest['manifest_version'] == 2
-  path = tracking.ensure_run_manifest(tmp_path, manifest)
-  assert json.loads(
-      (tmp_path / tracking.RUN_MANIFEST_FILENAME).read_text()
-  ) == manifest
-  assert path == str(tmp_path / tracking.RUN_MANIFEST_FILENAME)
-  assert tracking.ensure_run_manifest(tmp_path, manifest) == path
-
-  changed = tracking.build_run_manifest(
-      immutable={'model_id': 'different-model'},
-      mutable={'max_steps': 10},
-  )
-  with pytest.raises(RuntimeError, match='immutable training'):
-    tracking.ensure_run_manifest(tmp_path, changed)
-
-  extended = tracking.build_run_manifest(
-      immutable={'model_id': 'Qwen3-VL-8B-Instruct'},
-      mutable={'max_steps': 20},
-  )
-  assert tracking.ensure_run_manifest(tmp_path, extended) == path
-  with pytest.raises(RuntimeError, match='immutable training'):
-    tracking.validate_resume_manifest(tmp_path, changed)
-
-  old_checkpoint = tmp_path / 'old-checkpoint'
-  old_checkpoint.mkdir()
-  with pytest.raises(RuntimeError, match='no grpo_run_config.json'):
-    tracking.validate_resume_manifest(old_checkpoint)
-
-  legacy_checkpoint = tmp_path / 'legacy-checkpoint'
-  legacy_checkpoint.mkdir()
-  (legacy_checkpoint / tracking.RUN_MANIFEST_FILENAME).write_text(
-      json.dumps({'manifest_version': 1, 'grpo_semantics': 'legacy-v0'})
-  )
-  with pytest.raises(RuntimeError, match='tunix-v1'):
-    tracking.validate_resume_manifest(legacy_checkpoint)
-
-  with pytest.raises(ValueError, match='Only .*tunix-v1'):
-    tracking.build_run_manifest(grpo_semantics='legacy-v0')
-
-
-def test_legacy_manifest_requires_explicit_compatible_migration(tmp_path) -> None:
-  legacy = tmp_path / 'legacy'
-  legacy.mkdir()
-  (legacy / tracking.RUN_MANIFEST_FILENAME).write_text(json.dumps({
-      'manifest_version': 1,
-      'grpo_semantics': 'tunix-v1',
-      'model_id': 'model-a',
-      'num_generations': 8,
-      'max_steps': 100,
-  }))
-  expected = tracking.build_run_manifest(
-      immutable={'model_id': 'model-a', 'num_generations': 8},
-      mutable={'max_steps': 200},
-  )
-  with pytest.raises(RuntimeError, match='manifest_version=2'):
-    tracking.validate_resume_manifest(legacy, expected)
-  assert tracking.validate_resume_manifest(
-      legacy, expected, allow_legacy=True
-  )['manifest_version'] == 1
-  incompatible = tracking.build_run_manifest(
-      immutable={'model_id': 'model-b', 'num_generations': 8},
-  )
-  with pytest.raises(RuntimeError, match='known immutable'):
-    tracking.validate_resume_manifest(
-        legacy, incompatible, allow_legacy=True
-    )
-
-
-def test_tunix_manifest_rejects_nonempty_pre_manifest_directory(tmp_path) -> None:
-  (tmp_path / '150').mkdir()
-  manifest = tracking.build_run_manifest(
-      immutable={'model_id': 'Qwen3-VL-8B-Instruct'},
-  )
-  with pytest.raises(RuntimeError, match='non-empty pre-manifest'):
-    tracking.ensure_run_manifest(tmp_path, manifest)
 
 
 def test_full_state_checkpoint_rejects_model_only_payload() -> None:

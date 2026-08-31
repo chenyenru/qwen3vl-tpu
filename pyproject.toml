@@ -1,8 +1,37 @@
 [project]
 name = "qwen3vl-tpu"
 version = "0.1.0"
+description = "Qwen3-VL training and evaluation on Cloud TPUs"
 requires-python = ">=3.11"
-dependencies = []
+license = "Apache-2.0"
+readme = "README.md"
+dependencies = [
+  "absl-py",
+  "datasets==4.8.5",
+  "flax==0.12.4",
+  "gcsfs",
+  "google-tunix==0.1.7",
+  "grain",
+  "huggingface-hub",
+  "jax==0.9.2",
+  "jaxtyping",
+  "loguru",
+  "math-verify==0.9.0",
+  "numpy",
+  "optax",
+  "orbax-checkpoint",
+  "pillow",
+  "pytz",
+  "sacrebleu",
+  "safetensors",
+  "sympy",
+  "tensorstore",
+  "transformers<=4.57.1",
+  "wandb==0.28.0",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
 
 [tool.setuptools.packages.find]
 include = ["qwen3vl*"]
@@ -11,5 +40,5 @@ include = ["qwen3vl*"]
 testpaths = ["tests"]
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"

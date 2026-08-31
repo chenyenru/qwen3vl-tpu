@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from flax import nnx
-import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
@@ -96,51 +95,3 @@ def test_weighted_completion_microbatches_match_unsplit_optimizer_update() -> No
       rtol=1e-6,
       atol=1e-6,
   )
-
-
-def test_diagnostic_optimizer_update_matches_standard_update() -> None:
-  standard_model = _TinyPolicy()
-  diagnostic_model = _TinyPolicy()
-  standard_optimizer = nnx.Optimizer(
-      standard_model, optax.adamw(0.01), wrt=nnx.Param
-  )
-  diagnostic_optimizer = nnx.Optimizer(
-      diagnostic_model, optax.adamw(0.01), wrt=nnx.Param
-  )
-  _, _, standard_grads = training.completion_grad_step(
-      standard_model,
-      **_inputs(),
-      clip_eps_low=0.2,
-      clip_eps_high=0.2,
-      kl_coeff=0.0,
-      loss_agg_mode='sequence-mean-token-mean',
-  )
-  _, _, diagnostic_grads = training.completion_grad_step(
-      diagnostic_model,
-      **_inputs(),
-      clip_eps_low=0.2,
-      clip_eps_high=0.2,
-      kl_coeff=0.0,
-      loss_agg_mode='sequence-mean-token-mean',
-  )
-
-  standard_norm = training.apply_completion_grads(
-      standard_model, standard_optimizer, standard_grads
-  )
-  diagnostic_norm, update_norm, parameter_norm = (
-      training.apply_completion_grads_with_diagnostics(
-          diagnostic_model, diagnostic_optimizer, diagnostic_grads
-      )
-  )
-
-  np.testing.assert_allclose(standard_norm, diagnostic_norm)
-  assert float(update_norm) > 0
-  assert float(parameter_norm) > 0
-  np.testing.assert_allclose(
-      np.asarray(standard_model.kernel),
-      np.asarray(diagnostic_model.kernel),
-      rtol=1e-6,
-      atol=1e-6,
-  )
-  assert int(standard_optimizer.step[...]) == 1
-  assert int(diagnostic_optimizer.step[...]) == 1

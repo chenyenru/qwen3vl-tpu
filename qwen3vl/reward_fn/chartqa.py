@@ -29,8 +29,6 @@ unit-suffixed answers (`38%`, `$1,234.5`).
 
 import re
 from typing import Callable, List, Sequence
-from absl import logging
-
 ExpectedSignature = Callable[..., List[float]]
 
 solution_start = "<answer>"

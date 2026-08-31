@@ -1,31 +1,7 @@
-"""Tunix-v1 GRPO runner for Qwen3-VL on ChartQA.
-
-Standalone training loop modeled on ``train_example.py`` (SFT). Bypasses
-``rl_cluster`` / ``PeftTrainer`` because their model-call signatures
-assume the text-only Qwen3 interface; here we call Qwen3VL with its
-native ``(input_tokens, positions_3d, pixel_values, vision_grid, cache,
-padding_mask)`` signature.
-
-Flow per rollout step:
-  1. Sample ``NUM_PROMPTS`` prompts (image + question + label).
-  2. Tile to G generations per prompt.
-  3. Roll out completions through the vanilla engine.
-  4. Score completions and optionally add token-count DAPO overlong shaping.
-  5. Compute group-relative advantages.
-  6. Reconstruct multimodal prompt metadata and append the exact raw rollout
-     tokens with a generated-token-only loss mask.
-  7. Apply the clipped core-GRPO objective with optional reference KL.
-
-Usage::
-
-    python -m qwen3vl.grpo
-"""
-
 from __future__ import annotations
 
 import itertools
 import logging
-import math
 import os
 import time
 from typing import Any
@@ -35,10 +11,8 @@ import jax
 import jax.numpy as jnp
 from jax.experimental import multihost_utils
 import numpy as np
-from PIL import Image
 from qwen3vl import model as model_lib
 from qwen3vl import decoder_attention
-from qwen3vl import vision as vision_lib
 from qwen3vl.grpo import config as config_lib
 from qwen3vl.grpo import data as data_lib
 from qwen3vl.grpo import runtime as runtime_lib
@@ -58,7 +32,6 @@ logger = logging.getLogger(__name__)
 CONFIG = config_lib.TrainerConfig.from_env()
 MODEL_ID = CONFIG.model_id
 MODEL_SIZE = CONFIG.model_size
-GRPO_SEMANTICS = CONFIG.semantics
 ROLLOUT_ENGINE = CONFIG.rollout_engine
 NUM_PROMPTS = CONFIG.num_prompts
 NUM_GENERATIONS = CONFIG.num_generations
@@ -66,10 +39,6 @@ NUM_ITERATIONS = CONFIG.num_iterations
 MAX_NEW_TOKENS = CONFIG.max_new_tokens
 MAX_SEQ_LEN = CONFIG.max_seq_len
 TRAIN_SEQ_LEN_BUCKETS = CONFIG.train_seq_len_buckets
-COMPLETION_GRAD_MEMORY_PROBE = CONFIG.completion_grad_memory_probe
-MEMORY_PROBE_EXAMPLE_ID = os.environ.get(
-    'QWEN3VL_MEMORY_PROBE_EXAMPLE_ID', ''
-).strip()
 ROLLOUT_PROMPT_LEN = CONFIG.rollout_prompt_len
 GRAD_CLIP = CONFIG.grad_clip
 CLIP_EPS_LOW = CONFIG.clip_eps_low
@@ -99,8 +68,6 @@ RESUME_FROM_STEP = CONFIG.resume_from_step
 OVERFIT = CONFIG.overfit
 MESH_SHAPE = CONFIG.mesh_shape
 SYSTEM_PROMPT = CONFIG.system_prompt
-GRADIENT_DIAGNOSTICS_DIR = CONFIG.gradient_diagnostics_dir
-GRADIENT_DIAGNOSTICS_ENABLED = CONFIG.gradient_diagnostics_enabled
 
 
 # ---------------------------------------------------------------------------
@@ -151,7 +118,6 @@ def _global_actor_loss_inputs(
     encoded: Any,
     advantages: Any,
 ) -> dict[str, jax.Array]:
-  """Build globally owned per-row tensors consumed by the GRPO objective."""
   return {
       'completion_mask': runtime_lib.make_process_global_array(
           mesh, encoded.completion_mask, batch_axis=0, dtype=np.bool_
@@ -161,318 +127,6 @@ def _global_actor_loss_inputs(
       ),
   }
 
-
-def _run_completion_grad_memory_probe(
-    *,
-    model: Any,
-    optimizer: nnx.Optimizer,
-    rollout: Any,
-    rollout_config: Any,
-    processor: Any,
-    mesh: jax.sharding.Mesh,
-    example: dict[str, Any],
-    model_config: model_lib.ModelConfig,
-) -> None:
-  """Faithfully reproduce the production long-sequence backward HBM boundary.
-
-  This diagnostic keeps the actor, AdamW state, vanilla rollout copy, rollout
-  executables, old-logprob executables, and smaller gradient executables
-  resident before trying the requested long buckets. It never clears JAX
-  caches. One warm optimizer call loads the production apply executable; the
-  process exits after the diagnostic and saves no model or optimizer state.
-  """
-  if ROLLOUT_ENGINE != 'vanilla':
-    raise ValueError(
-        'QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE currently requires the '
-        'vanilla rollout engine and its resident rollout-model copy.'
-    )
-  if KL_COEFF != 0:
-    raise ValueError(
-        'QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE requires QWEN3VL_KL_COEFF=0.'
-    )
-  if model.config.remat_config != model_lib.RematConfig.BLOCK:
-    raise RuntimeError(
-        'Completion-gradient memory probe requires actor BLOCK remat.'
-    )
-  if rollout.model_config.remat_config != model_lib.RematConfig.NONE:
-    raise RuntimeError(
-        'Completion-gradient memory probe requires rollout remat NONE.'
-    )
-
-  question = str(example['question'])
-  image = example['image']
-  if os.environ.get('QWEN3VL_MEMORY_PROBE_MAX_IMAGE', '0') == '1':
-    image_side = min(
-        CONFIG.max_image_size, math.isqrt(CONFIG.max_image_pixels)
-    )
-    image = Image.new('RGB', (image_side, image_side), color=(127, 127, 127))
-    logger.info(
-        '[grad-memory-probe] using synthetic max-area image size=%dx%d '
-        'pixels=%d cap=%d',
-        image_side,
-        image_side,
-        image_side * image_side,
-        CONFIG.max_image_pixels,
-    )
-  prompt_text = data_lib.apply_chat_template(
-      processor, question, SYSTEM_PROMPT
-  )
-  rollout_config.seed = 1
-  logger.info(
-      '[grad-memory-probe] loading production vanilla rollout executables '
-      'proc=%d/%d',
-      jax.process_index(),
-      jax.process_count(),
-  )
-  rollout_out = runtime_lib.generate_in_chunks(
-      rollout,
-      [prompt_text],
-      [image],
-      rollout_config,
-      num_splits=1,
-      step=0,
-      host_config=CONFIG,
-  )
-  runtime_lib.block_until_ready({
-      'tokens': rollout_out.tokens,
-      'prompt_tokens': rollout_out.left_padded_prompt_tokens,
-  })
-  runtime_lib.post_rollout_barrier(CONFIG, 0)
-  prompt_tokens = np.asarray(rollout_out.left_padded_prompt_tokens)
-  if prompt_tokens.shape != (1, ROLLOUT_PROMPT_LEN):
-    raise RuntimeError(
-        'Completion-gradient memory probe expected one rollout prompt with '
-        f'shape (1, {ROLLOUT_PROMPT_LEN}); got {prompt_tokens.shape}.'
-    )
-
-  stop_ids = set(runtime_lib.qwen_stop_token_ids(processor))
-  candidates = processor.tokenizer.encode('0', add_special_tokens=False)
-  completion_token_id = next(
-      (int(token_id) for token_id in candidates if token_id not in stop_ids),
-      None,
-  )
-  if completion_token_id is None:
-    raise RuntimeError(
-        'Could not find a non-stop tokenizer ID for the memory probe.'
-    )
-
-  probe_buckets = COMPLETION_GRAD_MEMORY_PROBE
-  probe_vision_target = (
-      CONFIG.forced_vision_length,
-      CONFIG.forced_vision_windows,
-      CONFIG.forced_vision_hw,
-  )
-  if any(value is None for value in probe_vision_target):
-    raise ValueError(
-        'Completion-gradient memory probe requires all forced vision caps.'
-    )
-  first_probe = probe_buckets[0]
-  warm_buckets = tuple(
-      bucket for bucket in TRAIN_SEQ_LEN_BUCKETS if bucket < first_probe
-  )
-  logger.info(
-      '[grad-memory-probe] warm_buckets=%s probe_buckets=%s '
-      'actor_remat=%s rollout_remat=%s',
-      warm_buckets,
-      probe_buckets,
-      model.config.remat_config.name,
-      rollout.model_config.remat_config.name,
-  )
-  runtime_lib.block_until_ready(nnx.state(optimizer))
-  show_hbm_usage()
-
-  def build_trajectory(bucket: int):
-    completion_length = bucket - ROLLOUT_PROMPT_LEN
-    if completion_length < 1:
-      raise ValueError(
-          f'Memory-probe bucket {bucket} must exceed prompt length '
-          f'{ROLLOUT_PROMPT_LEN}.'
-      )
-    completion = np.full(
-        (completion_length,), completion_token_id, dtype=np.int32
-    )
-    return data_lib.build_exact_trajectory(
-        processor,
-        [prompt_text],
-        [image],
-        prompt_tokens,
-        [completion],
-        vcfg=model_config.vision_config,
-        max_seq_len=bucket,
-    )
-
-  # Trajectory/image preprocessing is variable-duration host work. Build and
-  # drain every shape before any process enters make_process_global_array()
-  # below; otherwise a fast host can dispatch the first global actor
-  # collective while a peer is still preprocessing a longer bucket. Reuse
-  # the same host-backed trajectories for the warm and step-two passes.
-  all_trajectory_buckets = (*warm_buckets, *probe_buckets)
-  prebuilt_trajectories = {
-      bucket: build_trajectory(bucket) for bucket in all_trajectory_buckets
-  }
-  runtime_lib.block_until_ready(tuple(prebuilt_trajectories.values()))
-  logger.info(
-      '[grad-memory-probe] host trajectories ready buckets=%s proc=%d/%d',
-      all_trajectory_buckets,
-      jax.process_index(),
-      jax.process_count(),
-  )
-  runtime_lib.host_barrier(
-      CONFIG, 'grad_memory_probe_trajectories_ready_before_actor_collectives'
-  )
-
-  def prepare_old_logps(buckets: tuple[int, ...]):
-    prepared = []
-    with mesh:
-      for bucket in buckets:
-        encoded = prebuilt_trajectories[bucket]
-        model_inputs = _global_actor_model_inputs(
-            mesh, encoded, probe_vision_target
-        )
-        old_logps = training.logps_step(model, **model_inputs)
-        runtime_lib.block_until_ready(old_logps)
-        expected_input_shape = (jax.process_count(), bucket)
-        expected_logps_shape = (jax.process_count(), bucket - 1)
-        if model_inputs['input_tokens'].shape != expected_input_shape:
-          raise RuntimeError(
-              'Completion-gradient memory probe built the wrong global '
-              f'input shape at bucket={bucket}: '
-              f'{model_inputs["input_tokens"].shape} versus '
-              f'{expected_input_shape}.'
-          )
-        if old_logps.shape != expected_logps_shape:
-          raise RuntimeError(
-              'Completion-gradient memory probe built the wrong global '
-              f'old-logprob shape at bucket={bucket}: '
-              f'{old_logps.shape} versus {expected_logps_shape}.'
-          )
-        prepared.append((bucket, encoded, old_logps))
-        logger.info(
-            '[grad-memory-probe] old_logps ready bucket=%d shape=%s '
-            'proc=%d/%d',
-            bucket,
-            old_logps.shape,
-            jax.process_index(),
-            jax.process_count(),
-        )
-    return prepared
-
-  def run_gradients(prepared, accumulated_grads):
-    with mesh:
-      for bucket, encoded, old_logps in prepared:
-        common_kwargs = {
-            **_global_actor_model_inputs(
-                mesh, encoded, probe_vision_target
-            ),
-            **_global_actor_loss_inputs(
-                mesh, encoded, np.ones((1,), dtype=np.float32)
-            ),
-        }
-        started = time.perf_counter()
-        loss, _, accumulated_grads = (
-            training.completion_grad_accumulate_step(
-                model,
-                accumulated_grads,
-                loss_scale=1.0,
-                **common_kwargs,
-                old_per_token_logps=old_logps,
-                ref_per_token_logps=None,
-                clip_eps_low=CLIP_EPS_LOW,
-                clip_eps_high=CLIP_EPS_HIGH,
-                clip_ratio_c=CLIP_RATIO_C,
-                kl_coeff=KL_COEFF,
-                loss_agg_mode=LOSS_AGG_MODE,
-                log_metrics=True,
-            )
-        )
-        grad_norm = training.gradient_norm(accumulated_grads)
-        runtime_lib.block_until_ready({
-            'loss': loss,
-            'accumulated_grads': accumulated_grads,
-            'grad_norm': grad_norm,
-        })
-        loss_host = float(loss)
-        grad_norm_host = float(grad_norm)
-        if not np.isfinite(loss_host) or not np.isfinite(grad_norm_host):
-          raise RuntimeError(
-              'Non-finite completion-gradient memory probe result at '
-              f'bucket={bucket}: loss={loss_host}, '
-              f'grad_norm={grad_norm_host}.'
-          )
-        logger.info(
-            '[grad-memory-probe] PASS bucket=%d loss=%.6g grad_norm=%.6g '
-            'elapsed_sec=%.2f proc=%d/%d',
-            bucket,
-            loss_host,
-            grad_norm_host,
-            time.perf_counter() - started,
-            jax.process_index(),
-            jax.process_count(),
-        )
-    return accumulated_grads
-
-  accumulated_grads = None
-  if warm_buckets:
-    warm_prepared = prepare_old_logps(warm_buckets)
-    accumulated_grads = run_gradients(warm_prepared, accumulated_grads)
-    with mesh:
-      apply_grad_norm = training.apply_completion_grads(
-          model, optimizer, accumulated_grads
-      )
-    runtime_lib.block_until_ready(apply_grad_norm)
-    logger.info(
-        '[grad-memory-probe] optimizer apply executable warmed '
-        'grad_norm=%.6g proc=%d/%d',
-        float(apply_grad_norm),
-        jax.process_index(),
-        jax.process_count(),
-    )
-    del warm_prepared
-    del accumulated_grads
-    accumulated_grads = None
-
-    # Match the production outer-step boundary: after AdamW, the updated
-    # global actor is copied into the host-local vanilla rollout mesh before
-    # the next rollout and its training work. This also warms the real
-    # actor-to-rollout reshard/copy path without retaining a second rollout.
-    actor_params = nnx.state(model, nnx.Param)
-    runtime_lib.block_until_ready(actor_params)
-    rollout.sync_from_actor(actor_params)
-    runtime_lib.block_until_ready(rollout.parameter_state())
-    logger.info(
-        '[grad-memory-probe] actor-to-rollout synchronization warmed '
-        'proc=%d/%d',
-        jax.process_index(),
-        jax.process_count(),
-    )
-    released_rollout_bytes = rollout.release_parameter_buffers()
-    logger.info(
-        '[grad-memory-probe] rollout parameter buffers released bytes=%d '
-        'proc=%d/%d',
-        released_rollout_bytes,
-        jax.process_index(),
-        jax.process_count(),
-    )
-
-  runtime_lib.host_barrier(CONFIG, 'grad_memory_probe_before_targets')
-  # Recreate the step-2 live state: behavior log-probabilities for every
-  # observed shape remain referenced while small-bucket gradients accumulate
-  # ahead of the first 6,144-token target.
-  step_two_buckets = all_trajectory_buckets
-  step_two_prepared = prepare_old_logps(step_two_buckets)
-  accumulated_grads = run_gradients(
-      step_two_prepared, accumulated_grads
-  )
-  runtime_lib.block_until_ready(accumulated_grads)
-  runtime_lib.host_barrier(CONFIG, 'grad_memory_probe_complete')
-  logger.info(
-      'GRPO completion-grad memory probe complete buckets=%s proc=%d/%d',
-      probe_buckets,
-      jax.process_index(),
-      jax.process_count(),
-  )
-
-
 def main():
   # Multi-host vanilla may use a persistent cache only when every process has
   # a verified process-specific directory. Sharing process 0's executable with
@@ -480,10 +134,6 @@ def main():
   # initialize_jax validates the directory/process mapping fail closed.
   runtime_lib.initialize_jax(rollout_engine=ROLLOUT_ENGINE)
   if ROLLOUT_ENGINE == 'vanilla':
-    runtime_lib.validate_multihost_preflight_identity(
-        os.environ.get('QWEN3VL_SOURCE_MANIFEST_HASH'),
-        process_count=jax.process_count(),
-    )
     runtime_lib.validate_vanilla_actor_topology(
         MESH_SHAPE,
         process_count=jax.process_count(),
@@ -509,16 +159,6 @@ def main():
   completion_micro_batch_size = batching.completion_micro_batch_size
   num_splits = batching.logical_splits
   optimizer_updates_per_outer_step = batching.optimizer_updates_per_rollout
-  if (
-      GRADIENT_DIAGNOSTICS_ENABLED
-      and NUM_GENERATIONS % completion_micro_batch_size
-  ):
-    raise ValueError(
-        'Prompt gradient diagnostics require QWEN3VL_NUM_GENERATIONS '
-        'to be divisible by '
-        'QWEN3VL_ACTOR_TRAIN_COMPLETION_MICRO_BATCH_SIZE; received '
-        f'{NUM_GENERATIONS} and {completion_micro_batch_size}.'
-    )
   logger.info(
       '[minibatch] semantics=tunix-v1 global_prompts=%d '
       'train_micro_batch_global=%d train_micro_batch_local=%d '
@@ -556,50 +196,19 @@ def main():
 
   # --- Mesh + model ---
   config = getattr(model_lib.ModelConfig, f'qwen3vl_{MODEL_SIZE}')()
-  config.stable_parity_math = os.environ.get(
-      'QWEN3VL_STABLE_PARITY_MATH', '0'
-  ).strip().lower() not in ('0', 'false', 'no', 'off')
   config.decoder_attention_backend = os.environ.get(
       'QWEN3VL_DECODER_ATTENTION_BACKEND',
       decoder_attention.DECODER_ATTENTION_BACKEND_XLA,
   ).strip().lower()
-  if config.decoder_attention_backend not in (
-      decoder_attention.DECODER_ATTENTION_BACKEND_XLA,
-      decoder_attention.DECODER_ATTENTION_BACKEND_SPLASH,
-  ):
-    raise ValueError(
-        'QWEN3VL_DECODER_ATTENTION_BACKEND must be one of '
-        f'{decoder_attention.DECODER_ATTENTION_BACKEND_XLA!r} or '
-        f'{decoder_attention.DECODER_ATTENTION_BACKEND_SPLASH!r}; got '
-        f'{config.decoder_attention_backend!r}.'
-    )
-  if (
-      config.decoder_attention_backend
-      == decoder_attention.DECODER_ATTENTION_BACKEND_SPLASH
-      and config.stable_parity_math
-  ):
-    raise ValueError(
-        'Decoder Splash attention cannot be combined with '
-        'QWEN3VL_STABLE_PARITY_MATH=1.'
-    )
+
+
   logger.info('[model] size=%s (from QWEN3VL_MODEL_SIZE)', MODEL_SIZE)
-  logger.info(
-      '[model] stable_parity_math=%s', config.stable_parity_math
-  )
   logger.info(
       '[model] decoder_attention_backend=%s semantics=%s',
       config.decoder_attention_backend,
       decoder_attention.DECODER_ATTENTION_SEMANTICS,
   )
-  # Training and vanilla rollout use separate model/config instances. Keep
-  # block rematerialization enabled for the actor backward pass; the rollout
-  # factory gives its sampler copy a remat-disabled config because nnx.remat
-  # cannot be nested inside the sampler's jax.lax.while_loop. Splash's
-  # shard-map also cannot be nested inside remat on JAX 0.9.2, so Attention
-  # uses Splash's memory-bounded custom VJP without the outer block wrapper;
-  # every actor MLP remains rematerialized. The old smoke-era behavior
-  # disabled remat for both copies and made a 6,144-token 8B
-  # completion-gradient executable request 73.37 GiB per v5p chip.
+
   config.remat_config = model_lib.RematConfig.BLOCK
   logger.info('[model] actor_remat=%s', config.remat_config.name)
   if (
@@ -611,10 +220,6 @@ def main():
         decoder_attention.DECODER_ATTENTION_REMAT_POLICY,
     )
 
-  # Keep every process in the same initialization phase. In particular,
-  # create_model_from_safe_tensors() internally enters multihost assertions;
-  # if one process is still resolving/downloading files while another enters
-  # those assertions, the latter can wait indefinitely.
   runtime_lib.host_barrier(CONFIG, 'model_load_00_before_resolve')
   model_dir = resolve_model_dir(MODEL_ID)
   logger.info(
@@ -674,133 +279,6 @@ def main():
           'global_prompt_batch='
           f'{sampling_manifest["prompt_dataset_target_global_batch"]}.'
       )
-  run_manifest = tracking.build_run_manifest(
-      immutable={
-          'source_manifest_hash': os.environ.get(
-              'QWEN3VL_SOURCE_MANIFEST_HASH', 'unverified'
-          ),
-          'source_git_commit': os.environ.get(
-              'QWEN3VL_SOURCE_GIT_COMMIT', 'unverified'
-          ),
-          'model_id': MODEL_ID,
-          'resolved_model_dir': (
-              model_dir if '://' in model_dir else os.path.abspath(model_dir)
-          ),
-          'model_size': MODEL_SIZE,
-          'dataset_id': CONFIG.dataset_id,
-          'dataset_split': CONFIG.dataset_split,
-          'dataset_task': CONFIG.dataset_task,
-          'chartqapro_partition': CONFIG.chartqapro_partition,
-          'chartqapro_train_fraction': CONFIG.chartqapro_train_fraction,
-          'chartqapro_split_seed': CONFIG.chartqapro_split_seed,
-          'system_prompt': SYSTEM_PROMPT,
-          'rollout_engine': ROLLOUT_ENGINE,
-          'process_count': jax.process_count(),
-          'local_device_count': jax.local_device_count(),
-          'mesh_shape': list(MESH_SHAPE),
-          'num_prompts_per_process': NUM_PROMPTS,
-          'num_generations': NUM_GENERATIONS,
-          'num_iterations': NUM_ITERATIONS,
-          'global_prompt_batch': batching.global_prompt_batch,
-          'loss_agg_mode': LOSS_AGG_MODE,
-          'beta': KL_COEFF,
-          'epsilon': CLIP_EPS_LOW,
-          'epsilon_high': CLIP_EPS_HIGH,
-          'clip_ratio_c': CLIP_RATIO_C,
-          'advantage_epsilon': ADVANTAGE_EPSILON,
-          'global_prompt_train_micro_batch': train_micro_batch_global,
-          'local_prompt_train_micro_batch': train_micro_batch_local,
-          'logical_train_splits': num_splits,
-          'optimizer_updates_per_rollout': (
-              optimizer_updates_per_outer_step
-          ),
-          'completion_micro_batch_size': completion_micro_batch_size,
-          'data_shuffle_seed': DATA_SHUFFLE_SEED,
-          'rollout_batch_size': ROLLOUT_BATCH_SIZE,
-          'rollout_num_splits': rollout_num_splits,
-          'rollout_fsdp': CONFIG.rollout_fsdp,
-          'replicate_prompts': CONFIG.replicate_prompts,
-          'overfit': OVERFIT,
-          **sampling_manifest,
-          'max_new_tokens': MAX_NEW_TOKENS,
-          'max_seq_len': MAX_SEQ_LEN,
-          'rollout_cache_size': CONFIG.rollout_cache_size,
-          'rollout_prompt_len': ROLLOUT_PROMPT_LEN,
-          'train_seq_len_buckets': list(TRAIN_SEQ_LEN_BUCKETS),
-          'max_image_size': CONFIG.max_image_size,
-          'max_image_pixels': CONFIG.max_image_pixels,
-          'forced_vision_length': CONFIG.forced_vision_length,
-          'forced_vision_windows': CONFIG.forced_vision_windows,
-          'forced_vision_hw': CONFIG.forced_vision_hw,
-          'vision_attention_semantics': (
-              vision_lib.VISION_ATTENTION_SEMANTICS
-          ),
-          'decoder_attention_backend': (
-              config.decoder_attention_backend
-          ),
-          'decoder_attention_semantics': (
-              decoder_attention.DECODER_ATTENTION_SEMANTICS
-          ),
-          'decoder_attention_remat_policy': (
-              decoder_attention.DECODER_ATTENTION_REMAT_POLICY
-              if config.decoder_attention_backend
-              == decoder_attention.DECODER_ATTENTION_BACKEND_SPLASH
-              else config.remat_config.name
-          ),
-          'actor_vision_padding_semantics': (
-              runtime_lib.ACTOR_VISION_PADDING_SEMANTICS
-          ),
-          'actor_vision_patch_buckets': list(
-              runtime_lib.ACTOR_VISION_PATCH_BUCKETS
-          ),
-          'temperature': CONFIG.temperature,
-          'top_p': CONFIG.top_p,
-          'top_k': CONFIG.top_k,
-          'stable_parity_math': config.stable_parity_math,
-          'actor_remat': config.remat_config.name,
-          'learning_rate': CONFIG.learning_rate,
-          'weight_decay': CONFIG.weight_decay,
-          'grad_clip': CONFIG.grad_clip,
-          'lr_warmup_steps': CONFIG.lr_warmup_steps,
-          'lr_schedule_updates_per_step': (
-              CONFIG.lr_schedule_updates_per_step
-          ),
-          'lr_warmup_unit': 'scheduler-steps',
-          'reward_alpha': REWARD_ALPHA,
-          'answer_reward_weight': 1.0 - REWARD_ALPHA,
-          'format_reward_weight': REWARD_ALPHA,
-          'dapo_overlong_buffer_length': DAPO_OVERLONG_BUFFER_LENGTH,
-          'dapo_overlong_buffer_penalty': DAPO_OVERLONG_BUFFER_PENALTY,
-          'dapo_overlong_max_response_length': (
-              DAPO_OVERLONG_MAX_RESPONSE_LENGTH
-          ),
-          'dapo_overlong_length_unit': 'generated_tokens',
-          'step_interpretation': 'optimizer-updates',
-      },
-      mutable={
-          'max_steps': MAX_STEPS,
-          'checkpoint_every_n_steps': CKPT_EVERY_N_STEPS,
-          'checkpoint_max_to_keep': CONFIG.ckpt_max_to_keep,
-          'checkpoints_disabled': DISABLE_CHECKPOINTS,
-          'sample_dump_enabled': CONFIG.sample_dump_enabled,
-          'gradient_diagnostics_enabled': (
-              CONFIG.gradient_diagnostics_enabled
-          ),
-      },
-  )
-  if RESUME_FROM:
-    tracking.validate_resume_manifest(
-        RESUME_FROM,
-        run_manifest,
-        allow_legacy=os.environ.get(
-            'QWEN3VL_ALLOW_LEGACY_MANIFEST', '0'
-        ).strip().lower() in ('1', 'true', 'yes', 'on'),
-    )
-  manifest_path = os.path.join(CKPT_DIR, tracking.RUN_MANIFEST_FILENAME)
-  if is_primary:
-    manifest_path = tracking.ensure_run_manifest(CKPT_DIR, run_manifest)
-  logger.info('[semantics] mode=%s manifest=%s', GRPO_SEMANTICS, manifest_path)
-  runtime_lib.host_barrier(CONFIG, 'run_manifest_ready')
   logger.info(
       '[preload] proc=%d local_devices=%s',
       jax.process_index(),
@@ -876,33 +354,6 @@ def main():
 
   # --- Dataset ---
   data_iter = iter(data_lib.create_dataset(CONFIG))
-  if COMPLETION_GRAD_MEMORY_PROBE:
-    if MEMORY_PROBE_EXAMPLE_ID:
-      if CONFIG.dataset_task != 'vero_chart_ocr':
-        raise ValueError(
-            'QWEN3VL_MEMORY_PROBE_EXAMPLE_ID requires '
-            'QWEN3VL_DATASET_TASK=vero_chart_ocr.'
-        )
-      probe_example = data_lib.load_vero_chart_ocr_example_by_id(
-          CONFIG.dataset_id, CONFIG.dataset_split, MEMORY_PROBE_EXAMPLE_ID
-      )
-      logger.info(
-          '[memory-probe] selected audited VERO example id=%s',
-          MEMORY_PROBE_EXAMPLE_ID,
-      )
-    else:
-      probe_example = next(data_iter)
-    _run_completion_grad_memory_probe(
-        model=model,
-        optimizer=optimizer,
-        rollout=rollout,
-        rollout_config=rollout_config,
-        processor=processor,
-        mesh=mesh,
-        example=probe_example,
-        model_config=config,
-    )
-    return
   fixed_batch: list[dict[str, Any]] | None = None
   if OVERFIT:
     fixed_batch = [next(data_iter) for _ in range(NUM_PROMPTS)]
@@ -921,30 +372,23 @@ def main():
       next(data_iter)
 
   # --- Checkpoint manager (process-0 writes; others participate in collective save) ---
-  # Smoke gates can disable model/optimizer checkpoints entirely while still
-  # retaining the small run manifest in CKPT_DIR for semantic evidence.
   ckpt_mgr = tracking.create_checkpoint_manager(CONFIG)
   if ckpt_mgr is None:
     logger.info('[checkpoint] disabled for this run')
 
-  # Resolve identity only after the full checkpoint has restored and its
-  # counter has been validated. Process zero owns the W&B client; every host
-  # waits on a host-only status gate so an init failure cannot strand peers in
-  # rollout or in the next TPU collective.
   wandb = None
-  wandb_spec = None
   wandb_init_error = None
   if WANDB_ENABLED and is_primary:
     try:
-      wandb_spec = tracking.resolve_wandb_run_spec(
-          CONFIG, restored_step=total_updates
-      )
       wandb = tracking.initialize_wandb(
           CONFIG,
           is_primary=True,
-          run_spec=wandb_spec,
-          optimizer_updates_per_rollout=optimizer_updates_per_outer_step,
-          dataset_sampling_manifest=sampling_manifest,
+          extra_config={
+              'optimizer_updates_per_rollout': (
+                  optimizer_updates_per_outer_step
+              ),
+              **sampling_manifest,
+          },
       )
     except Exception as error:  # Propagate through the coordination service.
       wandb_init_error = error
@@ -953,11 +397,12 @@ def main():
         CONFIG, f'wandb_init_step_{total_updates}', wandb_init_error
     )
   if wandb is not None:
-    logger.info('[wandb] logging to project=%s name=%s id=%s resume=%s',
-                wandb_spec.project,
-                wandb.run.name,
-                wandb.run.id,
-                wandb_spec.resume or wandb_spec.resume_from)
+    logger.info(
+        '[wandb] logging to project=%s name=%s id=%s',
+        CONFIG.wandb_project,
+        wandb.name,
+        wandb.id,
+    )
   # Continue the optimizer and rollout counters from the full checkpoint.
   if start_step:
     logger.info(
@@ -1341,22 +786,10 @@ def main():
       chunks.append({'micro_chunks': micro_chunks})
 
     if CONFIG.dataset_task == 'vero_chart_ocr':
-      vision_caps = (
-          CONFIG.forced_vision_length,
-          CONFIG.forced_vision_windows,
-          CONFIG.forced_vision_hw,
-      )
-      if any(value is None for value in vision_caps):
-        raise RuntimeError(
-            'VERO actor training requires all QWEN3VL_FORCED_VISION_* '
-            'values as hard caps for synchronized vision bucketing.'
-        )
       flat_micros = [
           micro for chunk in chunks for micro in chunk['micro_chunks']
       ]
-      # Trajectory/image preprocessing is variable-duration host work. Do not
-      # let a fast process enter the global shape collective while a peer is
-      # still finishing or draining it (the same race class as rollout).
+      # Barrier to prevent race.
       runtime_lib.block_until_ready([
           micro['encoded'].positions for micro in flat_micros
       ])
@@ -1412,32 +845,6 @@ def main():
       )
       for micro, loss_scale in zip(micro_chunks, scales):
         micro['loss_scale'] = jnp.asarray(loss_scale, dtype=jnp.float32)
-      if GRADIENT_DIAGNOSTICS_ENABLED:
-        # A memory micro-batch may contain only part of one prompt's G
-        # completions. Keep the training scale above (relative to the whole
-        # logical batch), and separately normalize each prompt's pieces so
-        # diagnostics still report one exact gradient norm per prompt.
-        for _, prompt_micro_group in itertools.groupby(
-            micro_chunks, key=lambda micro: micro['prompt_index']
-        ):
-          prompt_micro_chunks = list(prompt_micro_group)
-          prompt_scales = training.completion_microbatch_loss_scales(
-              [
-                  micro['encoded'].completion_mask
-                  for micro in prompt_micro_chunks
-              ],
-              LOSS_AGG_MODE,
-          )
-          for group_idx, (micro, prompt_scale) in enumerate(
-              zip(prompt_micro_chunks, prompt_scales)
-          ):
-            micro['prompt_loss_scale'] = jnp.asarray(
-                prompt_scale, dtype=jnp.float32
-            )
-            micro['prompt_group_complete'] = (
-                group_idx == len(prompt_micro_chunks) - 1
-            )
-
     # 6b. Use the exact sampled behavior logps for every update. Reference
     # logps are evaluated once before any update from this rollout.
     needs_old_logps = True
@@ -1522,10 +929,6 @@ def main():
         logical_loss = jnp.asarray(0.0, dtype=jnp.float32)
         logical_aux = None
         logical_grads = None
-        prompt_gradient_records = []
-        prompt_grad_accumulator = None
-        prompt_global_loss_scale = 0.0
-        prompt_completion_token_count = 0
         for micro in c['micro_chunks']:
           e = micro['encoded']
           common_kwargs = {
@@ -1562,115 +965,28 @@ def main():
                 np.asarray(e.completion_mask).shape[0]
             )
           loss_scale = micro['loss_scale']
-          if GRADIENT_DIAGNOSTICS_ENABLED:
-            micro_loss, micro_aux, micro_grads = (
-                training.completion_grad_step(
-                    model,
-                    **common_kwargs,
-                    old_per_token_logps=micro.get('old_logps'),
-                    ref_per_token_logps=micro.get('ref_logps'),
-                    clip_eps_low=CLIP_EPS_LOW,
-                    clip_eps_high=CLIP_EPS_HIGH,
-                    clip_ratio_c=CLIP_RATIO_C,
-                    kl_coeff=KL_COEFF,
-                    loss_agg_mode=LOSS_AGG_MODE,
-                    log_metrics=(
-                        WANDB_ENABLED or ROLLOUT_ENGINE == 'vanilla'
-                    ),
-                )
-            )
-            scaled_grads = jax.tree.map(
-                lambda gradient: gradient * loss_scale, micro_grads
-            )
-            prompt_index = int(micro['prompt_index'])
-            prompt_scaled_grads = jax.tree.map(
-                lambda gradient: gradient * micro['prompt_loss_scale'],
-                micro_grads,
-            )
-            prompt_grad_accumulator = (
-                prompt_scaled_grads
-                if prompt_grad_accumulator is None
-                else jax.tree.map(
-                    lambda accumulated, current: accumulated + current,
-                    prompt_grad_accumulator,
-                    prompt_scaled_grads,
-                )
-            )
-            prompt_global_loss_scale += float(loss_scale)
-            prompt_completion_token_count += int(
-                np.sum(np.asarray(e.completion_mask))
-            )
-            if micro['prompt_group_complete']:
-              prompt_grad_norm = training.gradient_norm(
-                  prompt_grad_accumulator
+          micro_loss, micro_aux, logical_grads = (
+              training.completion_grad_accumulate_step(
+                  model,
+                  logical_grads,
+                  loss_scale=loss_scale,
+                  **common_kwargs,
+                  old_per_token_logps=micro.get('old_logps'),
+                  ref_per_token_logps=micro.get('ref_logps'),
+                  clip_eps_low=CLIP_EPS_LOW,
+                  clip_eps_high=CLIP_EPS_HIGH,
+                  clip_ratio_c=CLIP_RATIO_C,
+                  kl_coeff=KL_COEFF,
+                  loss_agg_mode=LOSS_AGG_MODE,
+                  log_metrics=(WANDB_ENABLED or ROLLOUT_ENGINE == 'vanilla'),
               )
-              prompt_gradient_records.append({
-                  'prompt_index': prompt_index,
-                  'question': str(batch[prompt_index]['question']),
-                  'label': list(batch[prompt_index]['label']),
-                  'reward_mean': float(np.mean(grouped[prompt_index])),
-                  'reward_std': float(np.std(
-                      grouped[prompt_index], ddof=1
-                  )),
-                  'advantage_l2': float(np.linalg.norm(
-                      advantages_np[
-                          prompt_index * NUM_GENERATIONS:
-                          (prompt_index + 1) * NUM_GENERATIONS
-                      ]
-                  )),
-                  'completion_token_count': prompt_completion_token_count,
-                  'prompt_grad_norm': prompt_grad_norm,
-                  'prompt_contribution_grad_norm': (
-                      prompt_grad_norm * prompt_global_loss_scale
-                  ),
-                  'loss_scale': prompt_global_loss_scale,
-              })
-              prompt_grad_accumulator = None
-              prompt_global_loss_scale = 0.0
-              prompt_completion_token_count = 0
-            logical_grads = (
-                scaled_grads
-                if logical_grads is None
-                else jax.tree.map(
-                    lambda accumulated, current: accumulated + current,
-                    logical_grads,
-                    scaled_grads,
-                )
-            )
-          else:
-            micro_loss, micro_aux, logical_grads = (
-                training.completion_grad_accumulate_step(
-                    model,
-                    logical_grads,
-                    loss_scale=loss_scale,
-                    **common_kwargs,
-                    old_per_token_logps=micro.get('old_logps'),
-                    ref_per_token_logps=micro.get('ref_logps'),
-                    clip_eps_low=CLIP_EPS_LOW,
-                    clip_eps_high=CLIP_EPS_HIGH,
-                    clip_ratio_c=CLIP_RATIO_C,
-                    kl_coeff=KL_COEFF,
-                    loss_agg_mode=LOSS_AGG_MODE,
-                    # The vanilla finite-update gate consumes ratio extrema
-                    # even when W&B is disabled.
-                    log_metrics=(
-                        WANDB_ENABLED or ROLLOUT_ENGINE == 'vanilla'
-                    ),
-                )
-            )
+          )
           logical_loss = logical_loss + micro_loss * loss_scale
           logical_aux = tracking.merge_objective_aux(
               logical_aux, micro_aux, loss_scale
           )
-        if GRADIENT_DIAGNOSTICS_ENABLED and prompt_grad_accumulator is not None:
-          raise RuntimeError(
-              'A prompt gradient diagnostic group ended before all of its '
-              'completion micro-batches were accumulated.'
-          )
         last_loss = logical_loss
         aux = logical_aux
-        update_norm = None
-        param_norm = None
         if ROLLOUT_ENGINE == 'vanilla':
           preapply_grad_norm = training.gradient_norm(logical_grads)
           runtime_lib.block_until_ready({
@@ -1692,16 +1008,7 @@ def main():
                   'ratio_max': float(aux['metric_ratio_max']),
               },
           )
-        if GRADIENT_DIAGNOSTICS_ENABLED:
-          gnorm, update_norm, param_norm = (
-              training.apply_completion_grads_with_diagnostics(
-                  model, optimizer, logical_grads
-              )
-          )
-        else:
-          gnorm = training.apply_completion_grads(
-              model, optimizer, logical_grads
-          )
+        gnorm = training.apply_completion_grads(model, optimizer, logical_grads)
         # The AdamW transformation uses the LR at the current update count.
         last_lr = float(lr_fn(total_updates))
         total_updates += 1
@@ -1715,55 +1022,6 @@ def main():
             chunk_idx + 1,
             len(chunks),
         )
-        if GRADIENT_DIAGNOSTICS_ENABLED:
-          grad_norm_h = float(gnorm)
-          update_norm_h = float(update_norm)
-          param_norm_h = float(param_norm)
-          diag_records = []
-          for prompt_record in prompt_gradient_records:
-            prompt_grad_norm_h = float(prompt_record.pop('prompt_grad_norm'))
-            contribution_norm_h = float(
-                prompt_record.pop('prompt_contribution_grad_norm')
-            )
-            diag_records.append({
-                'run_id': CONFIG.run_id,
-                'rollout_step': step,
-                'optimizer_step': total_updates,
-                'iteration': iteration_idx + 1,
-                'logical_prompt_chunk': chunk_idx + 1,
-                'process_index': jax.process_index(),
-                'process_count': jax.process_count(),
-                **prompt_record,
-                'prompt_grad_norm': prompt_grad_norm_h,
-                'prompt_contribution_grad_norm': contribution_norm_h,
-                'prompt_contribution_to_batch_norm_ratio': (
-                    contribution_norm_h / max(grad_norm_h, 1e-30)
-                ),
-                'batch_grad_norm': grad_norm_h,
-                'optimizer_update_norm': update_norm_h,
-                'parameter_norm_before_update': param_norm_h,
-                'relative_optimizer_update_norm': (
-                    update_norm_h / max(param_norm_h, 1e-30)
-                ),
-                'learning_rate': last_lr,
-            })
-          diag_path = tracking.append_gradient_diagnostics(
-              GRADIENT_DIAGNOSTICS_DIR,
-              jax.process_index(),
-              diag_records,
-          )
-          if is_primary:
-            logger.info(
-                '[grad-diag] optimizer_step=%d batch_grad_norm=%.6g '
-                'optimizer_update_norm=%.6g relative_update_norm=%.6g '
-                'prompt_grad_norms=%s path=%s',
-                total_updates,
-                grad_norm_h,
-                update_norm_h,
-                update_norm_h / max(param_norm_h, 1e-30),
-                [round(row['prompt_grad_norm'], 6) for row in diag_records],
-                diag_path,
-            )
         if WANDB_ENABLED:
           aux_h = {key: float(value) for key, value in aux.items()}
           token_count = aux_h['metric_token_count']
@@ -1875,7 +1133,6 @@ def main():
         total_updates,
         float(last_loss),
     )
-    wandb_watermark_error = None
     if WANDB_ENABLED and is_primary and wandb is not None:
       rollout_metrics = tracking.aggregate_rollout_metrics(
           rewards=np.asarray(gathered_metrics['rewards']).reshape(-1),
@@ -1976,30 +1233,6 @@ def main():
               'policy/entropy_sampled/completion_count', 0
           )),
       )
-      try:
-        watermark_written = tracking.persist_wandb_logged_until(
-            CKPT_DIR,
-            wandb_step,
-            checkpoints_disabled=DISABLE_CHECKPOINTS,
-        )
-        if not watermark_written:
-          logger.info(
-              '[wandb] checkpointing disabled; not persisting logged-step '
-              'watermark'
-          )
-      except Exception as error:  # Publish the fatal I/O error to every host.
-        wandb_watermark_error = error
-
-    # A missing production watermark makes append-only W&B recovery unsafe.
-    # Coordinate the outcome before any host enters the collective checkpoint
-    # save, so process-0 filesystem failures cannot strand its peers.
-    if WANDB_ENABLED and not DISABLE_CHECKPOINTS:
-      runtime_lib.coordinate_primary_initialization(
-          CONFIG,
-          f'wandb_watermark_step_{total_updates}',
-          wandb_watermark_error,
-      )
-
     # 7b. Characterize peak HBM after step 1 (rollout + train step both
     # done) so we know our margin to OOM. Cheap; one-shot.
     if step == 1:
@@ -2039,9 +1272,6 @@ def main():
   if wandb is not None:
     wandb.finish()
   if DISABLE_CHECKPOINTS:
-    logger.info(
-        'GRPO smoke complete. Checkpointing disabled; run metadata in %s',
-        CKPT_DIR,
-    )
+    logger.info('GRPO smoke complete. Checkpointing disabled.')
   else:
     logger.info('GRPO smoke complete. Checkpoints in %s', CKPT_DIR)

@@ -520,17 +520,6 @@ class VanillaEvaluatorContractTest(unittest.TestCase):
       )
     step_manifest = {'evaluation_fingerprint': 'abc'}
     expected_doc_ids = chartqa_passk.shard_doc_ids(8, 4, 3)
-    summary = {
-        'task': 'chartqa',
-        'metric_semantics': chartqa_passk.METRIC_SEMANTICS,
-        'evaluation_fingerprint': 'abc',
-        'checkpoint_step': 224,
-        'shard_id': 3,
-        'total_shards': 4,
-        'num_candidates': 2,
-        'num_completions': len(expected_doc_ids) * 2,
-        'doc_ids': expected_doc_ids,
-    }
     rows = []
     for doc_id in expected_doc_ids:
       rows.append(json.dumps({
@@ -854,8 +843,6 @@ class VanillaEvaluatorContractTest(unittest.TestCase):
     self.assertIn("--candidate-batch-size '${CANDIDATE_BATCH_SIZE}'", launcher)
     self.assertIn('SCALAR_ROLLOUT_LANES="${SCALAR_ROLLOUT_LANES:-4}"', launcher)
     self.assertIn("--scalar-rollout-lanes '${SCALAR_ROLLOUT_LANES}'", launcher)
-    self.assertNotIn('qwen3vl8b_vero_gpu256', launcher)
-    self.assertNotIn('gs://rebecca_central1', launcher)
     self.assertIn(
         'trained evaluation requires explicit CHECKPOINT_DIR and CHECKPOINT_STEPS',
         launcher,

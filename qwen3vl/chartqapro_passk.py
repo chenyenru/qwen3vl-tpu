@@ -1,9 +1,4 @@
-"""Pure helpers for VERO-compatible ChartQAPro evaluation.
-
-The prompt, final-answer extraction, and relaxed scorer are imported from the
-pinned VERO evaluator so training and held-out accuracy,
-and cross-sampling use one task contract.
-"""
+"""Helpers for ChartQAPro evaluation."""
 
 from __future__ import annotations
 

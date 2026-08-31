@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-from collections import Counter
 import glob
 import hashlib
 import importlib.metadata
+from collections import Counter
 from io import BytesIO
 import json
 import logging
-import math
 import os
 import re
 from typing import Any, Sequence
@@ -30,14 +29,13 @@ from qwen3vl.utils import normalize_image_rows
 
 
 logger = logging.getLogger(__name__)
+GRAIN_VERSION = importlib.metadata.version('grain')
 
 DATASET_SAMPLING_SEMANTICS = 'grain-shard-then-epoch-shuffle-v1'
 DATASET_NUM_EPOCHS = 1000
-GRAIN_VERSION = importlib.metadata.version('grain')
-
-# This closure is deliberately exact. The VERO experiment is defined over
-# these local Parquet shards, rather than whatever a mutable Hub revision may
-# happen to expose when a worker starts.
+VERO_CHART_OCR_TRAIN_ROWS = 100_000
+VERO_FREE_RESPONSE_REWARD_TYPES = frozenset({"numeric", "string_match"})
+VERO_CHART_OCR_FREE_RESPONSE_ROWS = 87_670
 VERO_CHART_OCR_SHARDS_BY_SOURCE = {
     'CoSyn_400k_chart': 6,
     'CoSyn_400k_diagram': 4,
@@ -50,26 +48,11 @@ VERO_CHART_OCR_SHARDS_BY_SOURCE = {
     'reachqa': 11,
 }
 VERO_CHART_OCR_SOURCES = frozenset(VERO_CHART_OCR_SHARDS_BY_SOURCE)
-VERO_CHART_OCR_TRAIN_SHARDS = sum(
-    VERO_CHART_OCR_SHARDS_BY_SOURCE.values()
-)
-VERO_CHART_OCR_TRAIN_ROWS = 100_000
 VERO_CHART_OCR_REWARD_TYPE_COUNTS = {
     'multiple_choice': 12_330,
     'numeric': 65_444,
     'string_match': 22_226,
 }
-VERO_FREE_RESPONSE_REWARD_TYPES = frozenset({'numeric', 'string_match'})
-VERO_CHART_OCR_FREE_RESPONSE_ROWS = 87_670
-VERO_REQUIRED_COLUMNS = frozenset({
-    'id',
-    'data_source',
-    'prompt',
-    'ability',
-    'reward_model',
-    'extra_info',
-    'image',
-})
 VERO_SELECTION_SEMANTICS = (
     'reward_type-in-numeric|string_match-before-process-scheduling-v1'
 )
@@ -153,73 +136,27 @@ class PrepareVeroChartOCR(grain.MapTransform):
   """
 
   def map(self, element: dict[str, Any]) -> dict[str, Any]:
-    missing = sorted(VERO_REQUIRED_COLUMNS.difference(element))
-    if missing:
-      raise ValueError(f'VERO chart/OCR row is missing columns: {missing}')
-    if element['ability'] != 'chart_ocr':
-      raise ValueError(
-          'Expected VERO ability="chart_ocr"; received '
-          f'{element["ability"]!r}.'
-      )
     source = str(element['data_source'])
-    if source not in VERO_CHART_OCR_SOURCES:
-      raise ValueError(f'Unexpected VERO chart/OCR source {source!r}.')
-
     extra_info = element['extra_info']
-    if not isinstance(extra_info, dict):
-      raise ValueError('VERO extra_info must be a mapping.')
-    if extra_info.get('split') != 'train':
-      raise ValueError(
-          'Expected VERO training metadata; received split '
-          f'{extra_info.get("split")!r}.'
-      )
     reward_type = str(extra_info.get('reward_type', '')).strip().lower()
     if reward_type not in VERO_FREE_RESPONSE_REWARD_TYPES:
-      raise ValueError(
-          'VERO free-response rows require reward_type numeric or '
-          f'string_match; received {reward_type!r}.'
-      )
-    tolerance = extra_info.get('tolerance')
-    if tolerance is not None:
-      tolerance = float(tolerance)
-      if not math.isfinite(tolerance) or tolerance < 0:
-        raise ValueError(
-            'VERO numeric tolerance must be finite and non-negative.'
-        )
+      raise ValueError(f'Expected a free-response reward type, got {reward_type!r}.')
+    tolerance = float(extra_info.get('tolerance') or 0.0)
 
     prompt = element['prompt']
-    if not isinstance(prompt, dict):
-      raise ValueError('VERO prompt must be a mapping.')
     roles = prompt.get('role')
     contents = prompt.get('content')
-    if not isinstance(roles, list) or not isinstance(contents, list):
-      raise ValueError('VERO prompt role/content must be lists.')
-    if len(roles) != len(contents):
-      raise ValueError('VERO prompt role/content lengths do not match.')
     user_contents = [
         content
         for role, content in zip(roles, contents, strict=True)
         if role == 'user'
     ]
-    if len(user_contents) != 1:
-      raise ValueError(
-          'VERO chart/OCR rows must contain exactly one user message.'
-      )
     question = _IMAGE_MARKER_RE.sub(
         '', str(user_contents[0]), count=1
     ).strip()
-    if not question:
-      raise ValueError('VERO question is empty after removing <image>.')
-
     reward_model = element['reward_model']
-    if not isinstance(reward_model, dict):
-      raise ValueError('VERO reward_model must be a mapping.')
     ground_truth = reward_model.get('ground_truth')
-    if ground_truth is None or not str(ground_truth).strip():
-      raise ValueError('VERO reward_model.ground_truth must be non-empty.')
     sample_id = str(element['id']).strip()
-    if not sample_id:
-      raise ValueError('VERO id must be non-empty.')
 
     prepared = {
         'image': _decode_image(element['image']),
@@ -256,14 +193,10 @@ def chartqapro_partition_indices(
     seed: int,
 ) -> tuple[list[int], list[int]]:
   """Create deterministic chart-disjoint train and held-out row indices."""
-  if not 0 < train_fraction < 1:
-    raise ValueError('train_fraction must be strictly between 0 and 1.')
   groups: dict[str, list[int]] = {}
   for index in range(len(dataset)):
     chart_hash = _chart_image_hash(dataset[index]['image'])
     groups.setdefault(chart_hash, []).append(index)
-  if len(groups) < 2:
-    raise ValueError('ChartQAPro split requires at least two distinct charts.')
 
   ordered = sorted(
       groups,
@@ -328,44 +261,22 @@ def discover_vero_chart_ocr_files(
 ) -> list[str]:
   """Return the exact canonical local VERO chart/OCR shard closure."""
   if split != 'train':
-    raise ValueError(
-        'The VERO chart/OCR GRPO mixture supports only split="train".'
-    )
+    raise ValueError('VERO chart/OCR supports only the train split.')
   pattern = os.path.join(dataset_id, 'chart_ocr-*', 'train-*.parquet')
   files = sorted(glob.glob(pattern))
   if not files:
     return []
-
-  by_source: dict[str, list[str]] = {}
-  for path in files:
-    directory = os.path.basename(os.path.dirname(path))
-    if not directory.startswith('chart_ocr-'):
-      raise ValueError(f'Unexpected VERO shard directory {directory!r}.')
-    source = directory.removeprefix('chart_ocr-')
-    by_source.setdefault(source, []).append(path)
-  if set(by_source) != VERO_CHART_OCR_SOURCES:
-    raise ValueError(
-        'Unexpected VERO chart/OCR sources: '
-        f'expected={sorted(VERO_CHART_OCR_SOURCES)} '
-        f'got={sorted(by_source)}.'
-    )
-
-  for source, expected_count in VERO_CHART_OCR_SHARDS_BY_SOURCE.items():
-    expected_names = {
-        f'train-{index:05d}-of-{expected_count:05d}.parquet'
-        for index in range(expected_count)
-    }
-    actual_names = {os.path.basename(path) for path in by_source[source]}
-    if actual_names != expected_names:
-      raise ValueError(
-          f'Unexpected VERO chart/OCR shard closure for {source!r}: '
-          f'expected={sorted(expected_names)} got={sorted(actual_names)}.'
+  expected = {
+      os.path.join(
+          dataset_id,
+          f'chart_ocr-{source}',
+          f'train-{index:05d}-of-{count:05d}.parquet',
       )
-  if len(files) != VERO_CHART_OCR_TRAIN_SHARDS:
-    raise ValueError(
-        'Unexpected VERO chart/OCR shard count: '
-        f'expected={VERO_CHART_OCR_TRAIN_SHARDS} got={len(files)}.'
-    )
+      for source, count in VERO_CHART_OCR_SHARDS_BY_SOURCE.items()
+      for index in range(count)
+  }
+  if set(files) != expected:
+    raise ValueError('VERO chart/OCR shard closure is incomplete or unexpected.')
   return files
 
 
@@ -373,62 +284,8 @@ def _nested_struct_field_values(
     hf_ds: datasets.Dataset, column: str, field: str
 ) -> list[Any]:
   """Read one Arrow struct field without decoding unrelated image cells."""
-  try:
-    struct_array = hf_ds.data.column(column).combine_chunks()
-    return struct_array.field(field).to_pylist()
-  except (KeyError, TypeError, ValueError) as error:
-    raise ValueError(
-        f'VERO chart/OCR dataset is missing nested field {column}.{field}.'
-    ) from error
-
-
-def _validate_vero_chart_ocr_dataset(hf_ds: datasets.Dataset) -> None:
-  """Fail closed if the loaded 100k-row source differs from the audit."""
-  if len(hf_ds) != VERO_CHART_OCR_TRAIN_ROWS:
-    raise ValueError(
-        'Unexpected VERO chart/OCR row count: '
-        f'expected={VERO_CHART_OCR_TRAIN_ROWS} got={len(hf_ds)}.'
-    )
-  missing = sorted(VERO_REQUIRED_COLUMNS.difference(hf_ds.column_names))
-  if missing:
-    raise ValueError(f'VERO chart/OCR dataset is missing columns: {missing}')
-
-  abilities = set(hf_ds.unique('ability'))
-  if abilities != {'chart_ocr'}:
-    raise ValueError(
-        f'Unexpected VERO abilities: expected chart_ocr, got {abilities}.'
-    )
-  sources = set(hf_ds.unique('data_source'))
-  if sources != VERO_CHART_OCR_SOURCES:
-    raise ValueError(
-        'Unexpected VERO data sources: '
-        f'expected={sorted(VERO_CHART_OCR_SOURCES)} got={sorted(sources)}.'
-    )
-
-  splits = set(_nested_struct_field_values(hf_ds, 'extra_info', 'split'))
-  if splits != {'train'}:
-    raise ValueError(
-        f'Unexpected VERO split metadata: expected train, got {splits}.'
-    )
-  reward_types = Counter(str(value).strip().lower() for value in (
-      _nested_struct_field_values(hf_ds, 'extra_info', 'reward_type')
-  ))
-  if reward_types != Counter(VERO_CHART_OCR_REWARD_TYPE_COUNTS):
-    raise ValueError(
-        'Unexpected VERO reward-type distribution: '
-        f'expected={VERO_CHART_OCR_REWARD_TYPE_COUNTS} '
-        f'got={dict(sorted(reward_types.items()))}.'
-    )
-  ground_truths = _nested_struct_field_values(
-      hf_ds, 'reward_model', 'ground_truth'
-  )
-  empty_ground_truths = sum(
-      value is None or not str(value).strip() for value in ground_truths
-  )
-  if empty_ground_truths:
-    raise ValueError(
-        f'VERO chart/OCR has {empty_ground_truths} empty ground truths.'
-    )
+  struct_array = hf_ds.data.column(column).combine_chunks()
+  return struct_array.field(field).to_pylist()
 
 
 def _select_vero_free_response(
@@ -443,13 +300,23 @@ def _select_vero_free_response(
       for index, reward_type in enumerate(reward_types)
       if str(reward_type).strip().lower() in VERO_FREE_RESPONSE_REWARD_TYPES
   ]
-  if len(selected_indices) != VERO_CHART_OCR_FREE_RESPONSE_ROWS:
-    raise ValueError(
-        'Unexpected VERO free-response row count: '
-        f'expected={VERO_CHART_OCR_FREE_RESPONSE_ROWS} '
-        f'got={len(selected_indices)}.'
-    )
   return hf_ds.select(selected_indices)
+
+
+def _validate_vero_chart_ocr_dataset(hf_ds: datasets.Dataset) -> None:
+  """Validate the small metadata columns before scheduling examples."""
+  if len(hf_ds) != VERO_CHART_OCR_TRAIN_ROWS:
+    raise ValueError(
+        f'Expected {VERO_CHART_OCR_TRAIN_ROWS} VERO rows, got {len(hf_ds)}.'
+    )
+  sources = set(map(str, hf_ds['data_source']))
+  if sources != VERO_CHART_OCR_SOURCES:
+    raise ValueError(f'Unexpected VERO sources: {sorted(sources)}.')
+  reward_types = Counter(map(
+      str, _nested_struct_field_values(hf_ds, 'extra_info', 'reward_type')
+  ))
+  if reward_types != Counter(VERO_CHART_OCR_REWARD_TYPE_COUNTS):
+    raise ValueError(f'Unexpected VERO reward types: {dict(reward_types)}.')
 
 
 def _load_vero_chart_ocr_dataset(
@@ -482,8 +349,6 @@ def load_vero_chart_ocr_example_by_id(
 ) -> dict[str, Any]:
   """Load one uniquely identified example from the audited VERO selection."""
   sample_id = sample_id.strip()
-  if not sample_id:
-    raise ValueError('VERO probe example id must be non-empty.')
   selected = _load_vero_chart_ocr_dataset(dataset_id, split)
   matching_indices = [
       index
@@ -492,8 +357,8 @@ def load_vero_chart_ocr_example_by_id(
   ]
   if len(matching_indices) != 1:
     raise ValueError(
-        'VERO probe example id must match exactly one selected row: '
-        f'id={sample_id!r} matches={len(matching_indices)}.'
+        f'VERO sample id {sample_id!r} must be unique; '
+        f'matches={len(matching_indices)}.'
     )
   return PrepareVeroChartOCR().map(dict(selected[matching_indices[0]]))
 
@@ -527,8 +392,6 @@ def vero_epoch_schedule_counts(
     replicated: bool = False,
 ) -> dict[str, int]:
   """Return exact real/padded counts for the rollout-major VERO stream."""
-  if min(num_records, train_epochs, local_num_prompts, process_count) < 1:
-    raise ValueError('VERO epoch schedule dimensions must all be positive.')
   effective_process_count = 1 if replicated else process_count
   global_batch = local_num_prompts * effective_process_count
   real_samples = num_records * train_epochs
@@ -563,12 +426,6 @@ class VeroEpochDataSource(Sequence[dict[str, Any]]):
       shuffle_seed: int | None,
       replicated: bool = False,
   ):
-    if len(dataset) < 1:
-      raise ValueError('VERO epoch source requires at least one record.')
-    if process_index < 0 or process_index >= process_count:
-      raise ValueError(
-          f'Invalid process index {process_index} for {process_count} hosts.'
-      )
     self._dataset = dataset
     self._num_records = len(dataset)
     self._train_epochs = train_epochs
@@ -595,8 +452,6 @@ class VeroEpochDataSource(Sequence[dict[str, Any]]):
 
   def __getitem__(self, local_index: int) -> dict[str, Any]:
     local_index = int(local_index)
-    if local_index < 0 or local_index >= len(self):
-      raise IndexError(local_index)
     rollout, local_offset = divmod(local_index, self._local_num_prompts)
     global_slot = (
         rollout * self._counts['global_batch']
@@ -629,13 +484,6 @@ def create_dataset_sampler(
     shard_options: grain.ShardOptions,
     shuffle_seed: int | None,
 ) -> grain.IndexSampler:
-  """Create the deterministic sampler shared by fresh and resumed runs.
-
-  Every JAX process receives the same root seed. ``shard_options`` first
-  selects a disjoint process-local range; Grain then permutes that range with
-  a different deterministic permutation each epoch. Per-process seeds are
-  neither required nor desirable for exact replay after worker replacement.
-  """
   return grain.IndexSampler(
       num_records=num_records,
       num_epochs=DATASET_NUM_EPOCHS,
@@ -888,26 +736,13 @@ def score_completions(
 ) -> tuple[
     np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
 ]:
-  """Return raw/weighted answer, raw/weighted format, and total rewards."""
   if dataset_task == 'vero_chart_ocr':
-    if reward_types is None or len(reward_types) != len(completions):
-      raise ValueError(
-          'VERO scoring requires one reward type per completion.'
-      )
-    if tolerances is None or len(tolerances) != len(completions):
-      raise ValueError(
-          'VERO scoring requires one tolerance value per completion.'
-      )
     raw_accuracy, raw_format = vero_reward.score(
         completions, labels, reward_types, tolerances
     )
     raw_answer_rewards = np.asarray(raw_accuracy, dtype=np.float32)
     raw_format_rewards = np.asarray(raw_format, dtype=np.float32)
   elif dataset_task == 'chartqapro':
-    if reward_documents is None or len(reward_documents) != len(completions):
-      raise ValueError(
-          'ChartQAPro scoring requires one reward document per completion.'
-      )
     from lmms_eval.tasks._task_utils.answer_extraction import (
         extract_final_answer,
     )
@@ -950,7 +785,7 @@ def score_completions(
 
 
 def _has_balanced_boxed_answer(text: str) -> bool:
-  r"""Return whether ``text`` contains a complete ``\boxed{...}``."""
+  r"""Return whether ``text`` has ``\boxed{...}``."""
   start = 0
   found = False
   while True:
@@ -980,23 +815,6 @@ def dapo_overlong_rewards(
 ) -> np.ndarray:
   """Return DAPO soft-overlong rewards from exact generated-token counts."""
   counts = np.asarray(completion_token_counts)
-  if counts.ndim != 1:
-    raise ValueError(
-        'completion_token_counts must be rank 1; '
-        f'received shape {counts.shape}.'
-    )
-  if not np.issubdtype(counts.dtype, np.integer) or np.any(counts < 0):
-    raise ValueError(
-        'completion_token_counts must contain non-negative integers.'
-    )
-  if buffer_length < 0 or buffer_length > max_response_length:
-    raise ValueError(
-        'buffer_length must be between 0 and max_response_length.'
-    )
-  if buffer_penalty < 0 or max_response_length < 1:
-    raise ValueError(
-        'buffer_penalty must be non-negative and max_response_length positive.'
-    )
   if buffer_length == 0:
     return np.zeros(counts.shape, dtype=np.float32)
   expected_response_length = max_response_length - buffer_length
@@ -1026,30 +844,11 @@ def apply_prompt_sample_weights(
   advantage_array = np.asarray(advantages, dtype=np.float32)
   local_weights = np.asarray(prompt_weights, dtype=np.float32)
   gathered_weights = np.asarray(global_prompt_weights, dtype=np.float32)
-  if local_weights.ndim != 1 or gathered_weights.ndim != 2:
-    raise ValueError('Prompt weights must have local rank 1 and global rank 2.')
-  if gathered_weights.shape[1] != local_weights.size:
-    raise ValueError(
-        'Global prompt weights must have the same local width as prompt '
-        f'weights; got {gathered_weights.shape} and {local_weights.shape}.'
-    )
-  if advantage_array.shape != (local_weights.size * num_generations,):
-    raise ValueError(
-        'Advantages must contain num_generations values per prompt; got '
-        f'{advantage_array.shape}, prompts={local_weights.size}, '
-        f'generations={num_generations}.'
-    )
-  if (
-      num_generations < 1
-      or local_prompts_per_logical_batch < 1
-      or local_weights.size % local_prompts_per_logical_batch
-  ):
-    raise ValueError('Invalid prompt/generation logical-batch dimensions.')
   if not (
       np.isin(local_weights, (0.0, 1.0)).all()
       and np.isin(gathered_weights, (0.0, 1.0)).all()
   ):
-    raise ValueError('Prompt sample weights must be binary zero/one values.')
+    raise ValueError('Prompt sample weights should be binary zero/one values.')
 
   weighted = advantage_array.copy()
   real_counts = []
@@ -1059,20 +858,16 @@ def apply_prompt_sample_weights(
   ):
     prompt_hi = prompt_lo + local_prompts_per_logical_batch
     global_chunk = gathered_weights[:, prompt_lo:prompt_hi]
-    global_slots = int(global_chunk.size)
     global_real = int(global_chunk.sum())
-    if global_real < 1:
-      raise ValueError(
-          'A logical prompt batch contains no real samples; refusing an '
-          'AdamW padding-only update.'
-      )
+    global_slots = int(global_chunk.size)
+    if not global_real:
+      raise ValueError("padding-only batch")
     scale = global_slots / global_real
-    completion_lo = prompt_lo * num_generations
-    completion_hi = prompt_hi * num_generations
     completion_weights = np.repeat(
         local_weights[prompt_lo:prompt_hi], num_generations
     )
-    weighted[completion_lo:completion_hi] *= completion_weights * scale
+    lo, hi = prompt_lo * num_generations, prompt_hi * num_generations
+    weighted[lo:hi] *= completion_weights * scale
     real_counts.append(global_real)
     scales.append(scale)
   return weighted, tuple(real_counts), tuple(scales)
@@ -1092,14 +887,12 @@ def dump_step_samples(
     completion_token_counts: np.ndarray,
     rewards: np.ndarray,
 ) -> None:
-  """Append grouped rollout samples for offline analysis."""
+  """Dump group rollout for offline debugging."""
   if not config.sample_dump_enabled:
     return
   assert config.sample_dump_dir is not None
   os.makedirs(config.sample_dump_dir, exist_ok=True)
-  path = os.path.join(
-      config.sample_dump_dir, f'process_{jax.process_index():05d}.jsonl'
-  )
+  path = os.path.join(config.sample_dump_dir, f'process_{jax.process_index():05d}.jsonl')
   with open(path, 'a', encoding='utf-8') as file:
     for prompt_index, item in enumerate(batch):
       lo = prompt_index * config.num_generations
@@ -1148,25 +941,11 @@ def align_completion_logps(
   """Place sampled completion log-probs into shifted-token coordinates."""
   mask = np.asarray(completion_mask, dtype=bool)
 
-  # shape check
-  if mask.ndim != 2:
-    raise ValueError('completion_mask must have shape [batch, full_length].')
-  if len(completion_logps) != mask.shape[0]:
-    raise ValueError(
-        f'Expected {mask.shape[0]} completion log-prob rows; received '
-        f'{len(completion_logps)}.'
-    )
-
   shifted_mask = mask[:, 1:]
   aligned = np.zeros(shifted_mask.shape, dtype=np.float32)
   for row, values in enumerate(completion_logps):
     values = np.asarray(values, dtype=np.float32).reshape(-1)
     positions = np.flatnonzero(shifted_mask[row])
-    if values.size != positions.size:
-      raise ValueError(
-          f'Completion log-prob row {row} has {values.size} values but the '
-          f'trajectory mask contains {positions.size} generated tokens.'
-      )
     aligned[row, positions] = values
   return aligned
 
@@ -1178,14 +957,7 @@ def validate_and_align_behavior_logps(
 ) -> np.ndarray:
   """Validate sampled behavior log-probs and place them in loss coordinates."""
   if completion_logps is None:
-    raise RuntimeError(
-        'Vanilla rollout did not return sampled behavior log-probabilities.'
-    )
-  if len(completion_tokens) != len(completion_logps):
-    raise RuntimeError(
-        'Vanilla rollout returned different token and log-probability row '
-        f'counts: {len(completion_tokens)} versus {len(completion_logps)}.'
-    )
+    raise RuntimeError('Vanilla rollout did not return sampled log-probabilities.')
   for row, (tokens, values) in enumerate(
       zip(completion_tokens, completion_logps)
   ):

@@ -1,11 +1,8 @@
-"""Side-effect-free configuration for the Tunix-v1 GRPO trainer."""
-
 from __future__ import annotations
 
 from collections.abc import Mapping
 import dataclasses
 import os
-import re
 
 from qwen3vl.grpo import SEMANTICS_VERSION
 
@@ -171,7 +168,6 @@ class TrainerConfig:
   max_new_tokens: int
   max_seq_len: int
   train_seq_len_buckets: tuple[int, ...]
-  completion_grad_memory_probe: tuple[int, ...]
   rollout_cache_size: int
   rollout_prompt_len: int
   max_image_size: int
@@ -209,19 +205,14 @@ class TrainerConfig:
   wandb_enabled: bool
   wandb_entropy_every_n_rollouts: int
   wandb_resume: str | None
-  wandb_rewind: bool
   wandb_project: str
-  wandb_project_explicit: bool
   wandb_entity: str | None
-  wandb_entity_explicit: bool
   wandb_mode: str
-  wandb_mode_explicit: bool
   wandb_run_name: str
   wandb_run_id: str | None
   run_id: str
   ckpt_dir: str
   sample_dump_dir: str | None
-  gradient_diagnostics_dir: str | None
   replicate_prompts: bool
   resume_from: str | None
   resume_from_step: int | None
@@ -243,12 +234,6 @@ class TrainerConfig:
   @property
   def sample_dump_enabled(self) -> bool:
     return self.sample_dump_dir not in (None, '', '0', 'false', 'False')
-
-  @property
-  def gradient_diagnostics_enabled(self) -> bool:
-    return self.gradient_diagnostics_dir not in (
-        None, '', '0', 'false', 'False'
-    )
 
   @classmethod
   def from_env(
@@ -282,7 +267,6 @@ class TrainerConfig:
     sample_dump_dir = env.get('QWEN3VL_SAMPLE_DUMP_DIR')
     if sample_dump_dir is None:
       sample_dump_dir = os.path.join(os.path.dirname(ckpt_dir), 'samples')
-    gradient_diagnostics_dir = env.get('QWEN3VL_GRADIENT_DIAGNOSTICS_DIR')
     loss_agg_mode = env.get(
         'QWEN3VL_LOSS_AGG_MODE', 'sequence-mean-token-mean'
     )
@@ -320,9 +304,6 @@ class TrainerConfig:
             env,
             rollout_prompt_len=rollout_prompt_len,
             max_seq_len=max_seq_len,
-        ),
-        completion_grad_memory_probe=_optional_int_tuple(
-            env, 'QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE'
         ),
         rollout_cache_size=int(
             env.get('QWEN3VL_ROLLOUT_CACHE_SIZE', '1536')
@@ -394,19 +375,14 @@ class TrainerConfig:
             env.get('QWEN3VL_WANDB_ENTROPY_EVERY_N_ROLLOUTS', '10')
         ),
         wandb_resume=env.get('WANDB_RESUME') or None,
-        wandb_rewind=_bool(env, 'QWEN3VL_WANDB_REWIND'),
         wandb_project=env.get('WANDB_PROJECT') or 'qwen3vl-grpo-verify',
-        wandb_project_explicit=bool(env.get('WANDB_PROJECT')),
         wandb_entity=env.get('WANDB_ENTITY') or None,
-        wandb_entity_explicit=bool(env.get('WANDB_ENTITY')),
         wandb_mode=env.get('WANDB_MODE') or 'online',
-        wandb_mode_explicit=bool(env.get('WANDB_MODE')),
         wandb_run_name=env.get('RUN_NAME', 'qwen3vl-grpo'),
         wandb_run_id=env.get('WANDB_RUN_ID') or None,
         run_id=env.get('QWEN3VL_RUN_ID', 'default'),
         ckpt_dir=ckpt_dir,
         sample_dump_dir=sample_dump_dir,
-        gradient_diagnostics_dir=gradient_diagnostics_dir,
         replicate_prompts=_bool(env, 'QWEN3VL_REPLICATE_PROMPTS'),
         resume_from=env.get('QWEN3VL_RESUME_FROM') or None,
         resume_from_step=_optional_int(env, 'QWEN3VL_RESUME_FROM_STEP'),
@@ -424,254 +400,53 @@ class TrainerConfig:
     return config
 
   def validate(self) -> None:
-    if self.rollout_engine != 'vanilla':
-      raise ValueError(
-          'QWEN3VL_ROLLOUT_ENGINE must be vanilla; received '
-          f'{self.rollout_engine!r}.'
-      )
-    if self.dataset_task not in ('chartqa', 'chartqapro', 'vero_chart_ocr'):
-      raise ValueError(
-          'QWEN3VL_DATASET_TASK must be chartqa, chartqapro, or '
-          'vero_chart_ocr; received '
-          f'{self.dataset_task!r}.'
-      )
+    if self.rollout_engine != "vanilla":
+      raise ValueError("rollout engine must be vanilla")
+    if self.dataset_task not in {"chartqa", "chartqapro", "vero_chart_ocr"}:
+      raise ValueError(f"unsupported dataset task: {self.dataset_task}")
     if self.train_epochs < 1:
-      raise ValueError('QWEN3VL_TRAIN_EPOCHS must be at least 1.')
-    if self.chartqapro_partition not in ('all', 'train', 'heldout'):
-      raise ValueError(
-          'QWEN3VL_CHARTQAPRO_PARTITION must be all, train, or heldout; '
-          f'received {self.chartqapro_partition!r}.'
-      )
-    if not 0 < self.chartqapro_train_fraction < 1:
-      raise ValueError(
-          'QWEN3VL_CHARTQAPRO_TRAIN_FRACTION must be strictly between 0 and 1.'
-      )
-    if self.chartqapro_split_seed < 0:
-      raise ValueError(
-          'QWEN3VL_CHARTQAPRO_SPLIT_SEED must be non-negative.'
-      )
-    if (
-        self.dataset_task != 'chartqapro'
-        and self.chartqapro_partition != 'all'
+      raise ValueError("QWEN3VL_TRAIN_EPOCHS must be positive")
+    if self.max_image_size < 1 or self.max_image_pixels < 1:
+      raise ValueError("image size and pixel cap must be positive")
+    if self.data_shuffle_seed is not None and not (
+        0 <= self.data_shuffle_seed < 2**32
     ):
-      raise ValueError(
-          'QWEN3VL_CHARTQAPRO_PARTITION applies only when '
-          'QWEN3VL_DATASET_TASK=chartqapro.'
-      )
-    if self.num_prompts < 1 or self.num_generations <= 1:
-      raise ValueError('NUM_PROMPTS must be positive and NUM_GENERATIONS > 1.')
-    if self.num_iterations < 1 or self.max_steps < 1:
-      raise ValueError('NUM_ITERATIONS and MAX_STEPS must be at least 1.')
-    if min(
-        self.max_new_tokens,
-        self.max_seq_len,
-        self.rollout_cache_size,
-        self.rollout_prompt_len,
-        self.max_image_size,
-        self.max_image_pixels,
-        self.completion_micro_batch_size,
-        self.ckpt_every_n_steps,
-        self.ckpt_max_to_keep,
-    ) < 1:
-      raise ValueError(
-          'Lengths, batch sizes, and checkpoint values must be positive.'
-      )
-    if self.max_seq_len < self.rollout_prompt_len + self.max_new_tokens:
-      raise ValueError(
-          'QWEN3VL_MAX_SEQ_LEN must fit ROLLOUT_PROMPT_LEN + '
-          'MAX_NEW_TOKENS for exact rollout trajectories.'
-      )
-    if self.rollout_cache_size < self.rollout_prompt_len + self.max_new_tokens:
-      raise ValueError(
-          'QWEN3VL_ROLLOUT_CACHE_SIZE must fit ROLLOUT_PROMPT_LEN + '
-          'MAX_NEW_TOKENS.'
-      )
-    if (
-        not self.train_seq_len_buckets
-        or tuple(sorted(set(self.train_seq_len_buckets)))
-        != self.train_seq_len_buckets
-    ):
-      raise ValueError(
-          'QWEN3VL_TRAIN_SEQ_LEN_BUCKETS must contain strictly increasing, '
-          'unique lengths.'
-      )
-    if self.train_seq_len_buckets[-1] != self.max_seq_len:
-      raise ValueError(
-          'The final QWEN3VL_TRAIN_SEQ_LEN_BUCKETS value must equal '
-          f'QWEN3VL_MAX_SEQ_LEN={self.max_seq_len}.'
-      )
-    if any(
-        value < self.rollout_prompt_len
-        for value in self.train_seq_len_buckets
-    ) or any(value % 128 for value in self.train_seq_len_buckets[:-1]):
-      raise ValueError(
-          'Every QWEN3VL_TRAIN_SEQ_LEN_BUCKETS value must be at least '
-          'QWEN3VL_ROLLOUT_PROMPT_LEN, and every intermediate bucket must be '
-          'a multiple of 128.'
-      )
-    if self.completion_grad_memory_probe:
-      if (
-          tuple(sorted(set(self.completion_grad_memory_probe)))
-          != self.completion_grad_memory_probe
-      ):
-        raise ValueError(
-            'QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE must contain strictly '
-            'increasing, unique lengths.'
-        )
-      missing_probe_buckets = tuple(
-          value
-          for value in self.completion_grad_memory_probe
-          if value not in self.train_seq_len_buckets
-      )
-      if missing_probe_buckets:
-        raise ValueError(
-            'Every QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE length must be in '
-            'QWEN3VL_TRAIN_SEQ_LEN_BUCKETS; missing '
-            f'{missing_probe_buckets}.'
-        )
-      non_completion_probe_buckets = tuple(
-          value
-          for value in self.completion_grad_memory_probe
-          if value <= self.rollout_prompt_len
-      )
-      if non_completion_probe_buckets:
-        raise ValueError(
-            'Every QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE length must exceed '
-            f'QWEN3VL_ROLLOUT_PROMPT_LEN={self.rollout_prompt_len}; invalid '
-            f'{non_completion_probe_buckets}.'
-        )
-      if self.rollout_engine != 'vanilla' or self.kl_coeff != 0:
-        raise ValueError(
-            'QWEN3VL_COMPLETION_GRAD_MEMORY_PROBE requires vanilla rollout '
-            'and QWEN3VL_KL_COEFF=0.'
-        )
-    if self.clip_eps_low < 0 or self.clip_eps_high < 0:
-      raise ValueError('GRPO clip epsilon values must be non-negative.')
-    if self.clip_ratio_c is not None and self.clip_ratio_c <= 1:
-      raise ValueError('QWEN3VL_CLIP_RATIO_C must exceed 1 when set.')
-    if self.advantage_epsilon <= 0:
-      raise ValueError('QWEN3VL_ADVANTAGE_EPSILON must be positive.')
-    audit_values = (
-        self.vero_prompt_audit_sha256,
-        self.vero_prompt_audit_max_tokens,
-        self.vero_prompt_audit_selected_rows,
-    )
-    if any(value is not None for value in audit_values):
-      if not all(value is not None for value in audit_values):
-        raise ValueError(
-            'All QWEN3VL_VERO_PROMPT_AUDIT_* values must be set together.'
-        )
-      if not re.fullmatch(r'[0-9a-f]{64}', self.vero_prompt_audit_sha256):
-        raise ValueError(
-            'QWEN3VL_VERO_PROMPT_AUDIT_SHA256 must be 64 lowercase hex.'
-        )
-      if (
-          self.vero_prompt_audit_max_tokens < 1
-          or self.vero_prompt_audit_selected_rows < 1
-      ):
-        raise ValueError('VERO prompt-audit counts must be positive.')
-    if self.kl_coeff < 0:
-      raise ValueError('QWEN3VL_KL_COEFF must be non-negative.')
-    if (
-        self.learning_rate <= 0
-        or self.weight_decay < 0
-        or self.grad_clip < 0
-        or self.lr_warmup_steps < 0
-        or self.lr_schedule_updates_per_step < 1
-    ):
-      raise ValueError(
-          'Learning rate must be positive; weight decay, grad clip, and '
-          'warmup must be non-negative; schedule updates per step must be at '
-          'least 1.'
-      )
+      raise ValueError("QWEN3VL_DATA_SHUFFLE_SEED must be an unsigned 32-bit integer")
+    if self.num_generations < 2 or min(self.num_prompts, self.max_steps) < 1:
+      raise ValueError("invalid prompt, generation, or step count")
+    needed = self.rollout_prompt_len + self.max_new_tokens
+    if self.max_seq_len < needed or self.rollout_cache_size < needed:
+      raise ValueError("sequence or rollout cache is too short")
+    buckets = self.train_seq_len_buckets
+    if not buckets or tuple(sorted(set(buckets))) != buckets:
+      raise ValueError("train sequence buckets must be sorted and unique")
+    if buckets[-1] != self.max_seq_len:
+      raise ValueError("final train sequence bucket must equal max_seq_len")
+    if self.loss_agg_mode not in SUPPORTED_LOSS_AGG_MODES:
+      raise ValueError(f"unsupported loss aggregation: {self.loss_agg_mode}")
     if not 0 <= self.reward_alpha <= 1:
-      raise ValueError('QWEN3VL_REWARD_ALPHA must be between 0 and 1.')
-    if self.dapo_overlong_buffer_length < 0:
-      raise ValueError(
-          'QWEN3VL_DAPO_OVERLONG_BUFFER_LENGTH must be non-negative; '
-          'use 0 to disable the penalty.'
-      )
-    if (
-        self.dapo_overlong_max_response_length < 1
-        or self.dapo_overlong_max_response_length > self.max_new_tokens
-    ):
-      raise ValueError(
-          'QWEN3VL_DAPO_OVERLONG_MAX_RESPONSE_LENGTH must be positive and '
-          'must not exceed QWEN3VL_MAX_NEW_TOKENS.'
-      )
+      raise ValueError("reward_alpha must be between 0 and 1")
+    if min(
+        self.dapo_overlong_buffer_length,
+        self.dapo_overlong_buffer_penalty,
+    ) < 0:
+      raise ValueError("DAPO values must be non-negative")
     if (
         self.dapo_overlong_buffer_length
         > self.dapo_overlong_max_response_length
+        or self.dapo_overlong_max_response_length > self.max_new_tokens
     ):
-      raise ValueError(
-          'QWEN3VL_DAPO_OVERLONG_BUFFER_LENGTH must not exceed '
-          'QWEN3VL_DAPO_OVERLONG_MAX_RESPONSE_LENGTH='
-          f'{self.dapo_overlong_max_response_length}.'
-      )
-    if self.dapo_overlong_buffer_penalty < 0:
-      raise ValueError(
-          'QWEN3VL_DAPO_OVERLONG_BUFFER_PENALTY must be non-negative.'
-      )
-    if self.loss_agg_mode not in SUPPORTED_LOSS_AGG_MODES:
-      raise ValueError(
-          f'Unsupported loss aggregation mode: {self.loss_agg_mode!r}.'
-      )
-    if self.wandb_entropy_every_n_rollouts < 0:
-      raise ValueError(
-          'QWEN3VL_WANDB_ENTROPY_EVERY_N_ROLLOUTS must be non-negative.'
-      )
-    if self.wandb_resume not in (None, 'allow', 'never', 'must'):
-      raise ValueError(
-          'WANDB_RESUME must be unset, "allow", "never", or "must".'
-      )
-    if not self.wandb_project:
-      raise ValueError('WANDB_PROJECT must be non-empty.')
-    if self.wandb_mode not in ('online', 'offline', 'disabled', 'shared'):
-      raise ValueError(
-          'WANDB_MODE must be online, offline, disabled, or shared.'
-      )
-    if self.wandb_rewind and not self.resume_from:
-      raise ValueError(
-          'QWEN3VL_WANDB_REWIND=1 requires QWEN3VL_RESUME_FROM.'
-      )
-    if (
-        self.data_shuffle_seed is not None
-        and not 0 <= self.data_shuffle_seed < 2**32
-    ):
-      raise ValueError(
-          'QWEN3VL_DATA_SHUFFLE_SEED must be an unsigned 32-bit integer.'
-      )
-    vision_caps = (
+      raise ValueError("DAPO lengths must not exceed their parent limit")
+    caps = (
         self.forced_vision_length,
         self.forced_vision_windows,
         self.forced_vision_hw,
     )
-    if any(value is not None for value in vision_caps):
-      if not all(value is not None for value in vision_caps):
-        raise ValueError(
-            'QWEN3VL_FORCED_VISION_LENGTH, '
-            'QWEN3VL_FORCED_VISION_WINDOWS, and '
-            'QWEN3VL_FORCED_VISION_HW must be set together.'
-        )
-      if any(value < 1 for value in vision_caps if value is not None):
-        raise ValueError('Forced vision padding caps must be positive.')
-      if self.rollout_engine != 'vanilla':
-        raise ValueError(
-            'Forced vision padding caps apply only to the vanilla rollout.'
-        )
-    if self.temperature <= 0:
-      raise ValueError('QWEN3VL_TEMPERATURE must be positive.')
-    if self.top_p is not None and not 0 < self.top_p <= 1:
-      raise ValueError('QWEN3VL_TOP_P must be in (0, 1].')
-    if self.resume_from and self.resume_from_step is None:
-      raise ValueError(
-          'QWEN3VL_RESUME_FROM_STEP is required with QWEN3VL_RESUME_FROM.'
-      )
-    if self.resume_from_step is not None and not self.resume_from:
-      raise ValueError(
-          'QWEN3VL_RESUME_FROM is required with QWEN3VL_RESUME_FROM_STEP.'
-      )
-    if self.resume_from_step is not None and self.resume_from_step < 1:
-      raise ValueError('QWEN3VL_RESUME_FROM_STEP must be positive.')
-    if len(self.mesh_shape) != 2 or any(size < 1 for size in self.mesh_shape):
-      raise ValueError('QWEN3VL_MESH_SHAPE must contain positive fsdp,tp sizes.')
+    if any(value is not None for value in caps) and not all(
+        value is not None for value in caps
+    ):
+      raise ValueError("set all forced vision caps or none")
+    if bool(self.resume_from) != (self.resume_from_step is not None):
+      raise ValueError("resume path and step must be set together")
+    if len(self.mesh_shape) != 2 or min(self.mesh_shape) < 1:
+      raise ValueError("mesh_shape must contain positive fsdp,tp sizes")

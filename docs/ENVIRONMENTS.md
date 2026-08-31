@@ -28,10 +28,8 @@ gcloud alpha compute tpus tpu-vm ssh "$TPU_NAME" \
   --command "$VENV/bin/python -c 'import jax,tunix,qwen3vl; print(jax.__version__)'"
 ```
 
-The production preflight also records the interpreter, import paths, package
-versions, and source hashes on every worker.
+The production preflight compares interpreter versions and import paths on
+every worker.
 
 Do not upgrade or repair a proven environment in place. Build a fresh
 environment and rerun the multihost smoke gate.
-
-Legacy freezes under `env/` are provenance only.

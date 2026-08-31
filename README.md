@@ -1,6 +1,6 @@
 # qwen3vl-tpu
 
-Minimal multi-host Qwen3-VL multimodal training and evaluation on TPUs.
+Multi-host Qwen3-VL multimodal training and evaluation on Cloud TPUs.
 
 ## Supported workflows
 
@@ -30,6 +30,9 @@ bash scripts/run_rl_vanilla.sh
 Before a production run, complete the multihost checks in
 [`docs/00-prerequisites.md`](docs/00-prerequisites.md). Make sure TPU workers have unique home names, and TPU and GCS regions match.
 
+The optional `configs` submodule contains private machine-specific launch
+recipes and is intentionally not initialized by the quickstart.
+
 ## Guides
 
 - [Prerequisites and multihost safety](docs/00-prerequisites.md)
@@ -45,5 +48,10 @@ qwen3vl/   trainer, model, vanilla rollout, scoring
 scripts/   setup, launch, preflight, evaluation
 tests/     CPU contract and safety tests
 vendor/    pinned framework submodules
-docs/      operational guides and archived notes
+docs/      operational guides
+configs/   optional private launch recipes (submodule)
 ```
+
+## License
+
+Apache 2.0. See [LICENSE](LICENSE).

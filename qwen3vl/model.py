@@ -105,7 +105,6 @@ class ModelConfig:
   shd_config: ShardingConfig = ShardingConfig.get_default_sharding()
   remat_config: RematConfig = RematConfig.NONE
   param_dtype: jnp.dtype = jnp.bfloat16
-  stable_parity_math: bool = False
   decoder_attention_backend: str = (
       decoder_attention.DECODER_ATTENTION_BACKEND_XLA
   )
@@ -703,7 +702,6 @@ class Attention(nnx.Module):
         value_proj,
         cache,
         attn_mask,
-        input_dtype=x.dtype,
     )
 
   def project_qkv(
@@ -784,8 +782,6 @@ class Attention(nnx.Module):
           | decoder_attention.DecoderAttentionMask
           | None
       ),
-      *,
-      input_dtype: jnp.dtype,
   ) -> tuple[LayerCache | None, jaxtyping.Array]:
     """Apply attention and the output projection to prepared Q/K/V."""
     seq_len = query_proj.shape[1]
@@ -824,11 +820,6 @@ class Attention(nnx.Module):
         == decoder_attention.DECODER_ATTENTION_BACKEND_SPLASH
         and seq_len > 1
     ):
-      if self.config.stable_parity_math:
-        raise RuntimeError(
-            'Decoder Splash attention is incompatible with '
-            'stable_parity_math.'
-        )
       if not isinstance(attn_mask, decoder_attention.DecoderAttentionMask):
         raise TypeError(
             'Decoder Splash attention requires DecoderAttentionMask; got '
@@ -860,24 +851,6 @@ class Attention(nnx.Module):
           attn_mask,
           scale=self.scale,
       )
-    elif self.config.stable_parity_math:
-      mask = (
-          jnp.expand_dims(attn_mask, -3)
-          if attn_mask is not None
-          else None
-      )
-      # The TPU XLA attention path returns BF16 after its probability/value
-      # contraction.  Its rounding depends on the global FSDP batch shape
-      # even when every q/k/v row is bit-exact.  Keep only the attention
-      # reduction in FP32; cache storage and the residual boundary remain
-      # BF16, so this does not inflate the persistent decode state.
-      qkv = jax.nn.dot_product_attention(
-          query_proj.astype(jnp.float32),
-          key_proj.astype(jnp.float32),
-          value_proj.astype(jnp.float32),
-          mask=mask,
-          scale=self.scale,
-      )
     else:
       mask = (
           jnp.expand_dims(attn_mask, -3)
@@ -888,27 +861,14 @@ class Attention(nnx.Module):
           query_proj, key_proj, value_proj, mask=mask, scale=self.scale
       )
 
-    if self.config.stable_parity_math:
-      outputs = self.o_proj(
-          qkv,
-          weight_sharding=(
-              self.shd_config.o_weight_nhd[0],
-              None,
-              None,
-          ),
-          precision=jax.lax.Precision.HIGHEST,
-          preferred_element_type=jnp.float32,
-          output_dtype=input_dtype,
-      )
-    else:
-      outputs = self.o_proj(
-          qkv,
-          weight_sharding=(
-              self.shd_config.o_weight_nhd[0],
-              None,
-              None,
-          ),
-      )
+    outputs = self.o_proj(
+        qkv,
+        weight_sharding=(
+            self.shd_config.o_weight_nhd[0],
+            None,
+            None,
+        ),
+    )
     outputs = shard(outputs, (batch_axis, None, None))
     outputs = shard(outputs, self.shd_config.act_btd)
 
@@ -974,7 +934,6 @@ class MLP(nnx.Module):
   ):
     self.config = config
     self.shd_config = config.shd_config
-    self.stable_parity_math = config.stable_parity_math
     kernel_init_fn = nnx.initializers.zeros_init()
     self.gate_proj = CanonicalLinear(
         in_features=config.embed_dim,
@@ -1016,49 +975,23 @@ class MLP(nnx.Module):
     # gather their contracted/output dimensions only for the projection.
     batch_axis = self.shd_config.act_btd[0]
     x = shard(x, (batch_axis, None, None))
-    if self.stable_parity_math:
-      gate = self.gate_proj.project(
-          x,
-          einsum_str='BTD,DF->BTF',
-          weight_sharding=(None, self.shd_config.ffw_weight_df[1]),
-          precision=jax.lax.Precision.HIGHEST,
-          preferred_element_type=jnp.float32,
-      )
-      up = self.up_proj.project(
-          x,
-          einsum_str='BTD,DF->BTF',
-          weight_sharding=(None, self.shd_config.ffw_weight_df[1]),
-          precision=jax.lax.Precision.HIGHEST,
-          preferred_element_type=jnp.float32,
-      )
-    else:
-      gate = self.gate_proj.project(
-          x,
-          einsum_str='BTD,DF->BTF',
-          weight_sharding=(None, self.shd_config.ffw_weight_df[1]),
-      )
-      up = self.up_proj.project(
-          x,
-          einsum_str='BTD,DF->BTF',
-          weight_sharding=(None, self.shd_config.ffw_weight_df[1]),
-      )
+    gate = self.gate_proj.project(
+        x,
+        einsum_str='BTD,DF->BTF',
+        weight_sharding=(None, self.shd_config.ffw_weight_df[1]),
+    )
+    up = self.up_proj.project(
+        x,
+        einsum_str='BTD,DF->BTF',
+        weight_sharding=(None, self.shd_config.ffw_weight_df[1]),
+    )
     activations = nnx.silu(gate) * up
     activations = shard(activations, self.shd_config.act_btf)
-    if self.stable_parity_math:
-      outputs = self.down_proj.project(
-          activations,
-          einsum_str='BTF,FD->BTD',
-          weight_sharding=(self.shd_config.ffw_weight_fd[0], None),
-          precision=jax.lax.Precision.HIGHEST,
-          preferred_element_type=jnp.float32,
-          output_dtype=x.dtype,
-      )
-    else:
-      outputs = self.down_proj.project(
-          activations,
-          einsum_str='BTF,FD->BTD',
-          weight_sharding=(self.shd_config.ffw_weight_fd[0], None),
-      )
+    outputs = self.down_proj.project(
+        activations,
+        einsum_str='BTF,FD->BTD',
+        weight_sharding=(self.shd_config.ffw_weight_fd[0], None),
+    )
     outputs = shard(outputs, (batch_axis, None, None))
     return shard(outputs, self.shd_config.act_btd)
 
@@ -1148,7 +1081,6 @@ class DecoderLayer(nnx.Module):
           value,
           cache,
           attn_mask,
-          input_dtype=x.dtype,
       )
     else:
       inputs_normalized = self.input_layernorm(x)
@@ -1251,29 +1183,11 @@ class Qwen3VL(BackendMappingMixin, nnx.Module):
       embedding = shard(
           self.embedder.input_embedding, (vocab_axis, None)
       )
-      if self.config.stable_parity_math:
-        logits = jnp.einsum(
-            'BTD,VD->BTV',
-            x,
-            embedding,
-            precision=jax.lax.Precision.HIGHEST,
-            preferred_element_type=jnp.float32,
-        )
-      else:
-        logits = jnp.einsum('BTD,VD->BTV', x, embedding)
+      logits = jnp.einsum('BTD,VD->BTV', x, embedding)
     else:
       vocab_axis = self.config.shd_config.emb_dv[1]
       lm_head_weight = shard(self.lm_head.w, (None, vocab_axis))
-      if self.config.stable_parity_math:
-        logits = jnp.einsum(
-            'BTD,DV->BTV',
-            x,
-            lm_head_weight,
-            precision=jax.lax.Precision.HIGHEST,
-            preferred_element_type=jnp.float32,
-        )
-      else:
-        logits = jnp.einsum('BTD,DV->BTV', x, lm_head_weight)
+      logits = jnp.einsum('BTD,DV->BTV', x, lm_head_weight)
     return shard(logits, (batch_axis, None, vocab_axis))
 
   def __call__(

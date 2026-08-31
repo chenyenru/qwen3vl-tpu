@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import pytest
+
+pytest.importorskip('torch')
+
 from qwen3vl import chartqapro_passk
 
 

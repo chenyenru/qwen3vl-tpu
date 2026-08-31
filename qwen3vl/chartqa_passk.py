@@ -1,10 +1,4 @@
-"""Pure helpers for resumable vanilla ChartQA pass@k evaluation.
-
-The hardware evaluator lives in ``scripts/eval_chartqa_vanilla_passk.py``.
-This module intentionally contains only deterministic, CPU-testable logic:
-shard ownership, candidate seeds, answer scoring, token trimming, and metric
-aggregation.
-"""
+"""Helpers for resumable vanilla ChartQA pass@k evaluation."""
 
 from __future__ import annotations
 
