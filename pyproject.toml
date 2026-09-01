@@ -22,6 +22,7 @@ dependencies = [
   "orbax-checkpoint",
   "pillow",
   "pytz",
+  "PyYAML",
   "sacrebleu",
   "safetensors",
   "sympy",

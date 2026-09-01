@@ -6,36 +6,26 @@
 # Fans the trainer (qwen3vl.grpo) out to ALL workers with pure-JAX
 # multi-host (no Ray). Default mesh = (fsdp=NUM_WORKERS, tp=CHIPS_PER_HOST).
 #
-# Common vanilla overrides:
-#   QWEN3VL_MODEL_SIZE=$MODEL_SIZE     QWEN3VL_ROLLOUT_ENGINE=vanilla
-#   QWEN3VL_NUM_PROMPTS=2              QWEN3VL_NUM_GENERATIONS=4   (G >= 2)
-#   QWEN3VL_NUM_ITERATIONS=1           QWEN3VL_LOSS_AGG_MODE=sequence-mean-token-mean
-#   QWEN3VL_TRAIN_MICRO_BATCH_SIZE=<global prompts>
-#   QWEN3VL_ACTOR_TRAIN_COMPLETION_MICRO_BATCH_SIZE=<local completions>
-#   QWEN3VL_DATA_SHUFFLE_SEED=<uint32>  (prompt epochs + logical train chunks)
-#   QWEN3VL_TRAIN_SEQ_LEN_BUCKETS=auto|1024,1536,...,<MAX_SEQ_LEN>
-#   QWEN3VL_MAX_STEPS=4               QWEN3VL_LR=1e-6
-#   QWEN3VL_WEIGHT_DECAY=1e-4         QWEN3VL_GRAD_CLIP=0
-#   QWEN3VL_CLIP_RATIO_C=<optional>    QWEN3VL_ADVANTAGE_EPSILON=1e-4
-#   QWEN3VL_REWARD_ALPHA=0.2          (answer=1-alpha, format=alpha)
-#   QWEN3VL_DAPO_OVERLONG_BUFFER_LENGTH=0  (generated tokens; 0 disables)
-#   QWEN3VL_DAPO_OVERLONG_BUFFER_PENALTY=1.0
-#   QWEN3VL_DAPO_OVERLONG_MAX_RESPONSE_LENGTH=<MAX_NEW_TOKENS>
-#   QWEN3VL_DISABLE_CHECKPOINTS=0      (smoke wrapper forces this to 1)
-#   QWEN3VL_WANDB_ENTROPY_EVERY_N_ROLLOUTS=10  (0 disables sampled entropy)
-#   QWEN3VL_OVERFIT=0                 QWEN3VL_MAX_NEW_TOKENS=128  QWEN3VL_MAX_IMAGE_SIZE=512
-#   QWEN3VL_MAX_IMAGE_PIXELS=<side^2> (smart-resize area cap; Vero uses 16777216)
-#   QWEN3VL_FORCED_VISION_LENGTH=<patches> QWEN3VL_FORCED_VISION_WINDOWS=<cu cap>
-#   QWEN3VL_FORCED_VISION_HW=<positional entries>  (vanilla; set all three)
-#   QWEN3VL_TEMPERATURE=1.0           QWEN3VL_TOP_P=0.95          QWEN3VL_TOP_K=-1
-#   QWEN3VL_MESH_SHAPE=<NUM_WORKERS,CHIPS_PER_HOST>
-#   QWEN3VL_PERSISTENT_COMPILATION_CACHE=1 (process-isolated bucket cache)
-#   RUN_NAME=qwen3vl_<size>_chartqa_grpo
-#   QWEN3VL_RESUME_FROM=<ckpt mgr dir>  QWEN3VL_RESUME_FROM_STEP=<int>
+# Trainer settings come from typed YAML:
+#   bash scripts/run_rl_vanilla.sh --config config/grpo/base.yaml
+#   bash scripts/run_rl_vanilla.sh --config experiment.yaml \
+#     --set training.max_steps=100
+# Cloud infrastructure settings continue to come from config.sh.
 # ============================================================================
 set -euo pipefail
 DEFAULT_CONFIG="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/config.sh"
 source "${QWEN3VL_CONFIG_FILE:-$DEFAULT_CONFIG}"
+
+# The remote launcher still transports settings as environment variables.
+# Resolve YAML once on the controller, then feed that compatibility transport;
+# the trainer itself never needs to parse dozens of launcher variables.
+if [ "$#" -gt 0 ]; then
+  TRAINER_CONFIG_EXPORTS="$(
+    "$VENV_PYTHON" -m qwen3vl.grpo.config "$@"
+  )"
+  eval "$TRAINER_CONFIG_EXPORTS"
+  unset TRAINER_CONFIG_EXPORTS
+fi
 
 # Do this before the first subprocess. W&B runs only on process 0 and reads
 # that worker's ~/.netrc; no gcloud, preflight, monitor, or trainer command

@@ -14,23 +14,30 @@ Supported GRPO uses the pure-JAX vanilla rollout.
 ```bash
 source ./config.sh
 
-# Small smoke.
-bash scripts/run_rl_vanilla.sh
+# Small smoke using the checked-in trainer configuration. Cloud runs require
+# a staged model, the physical mesh, and a shared checkpoint directory.
+bash scripts/run_rl_vanilla.sh \
+  --config config/grpo/base.yaml \
+  --set model.path="$MODEL_DIR" \
+  --set runtime.mesh_shape="[$NUM_WORKERS, $CHIPS_PER_HOST]" \
+  --set checkpoint.directory="$BUCKET_MOUNT/tunix_runs/grpo-smoke/checkpoints"
 
 # Longer run; choose values validated for your topology.
-export RUN_NAME=my-vanilla-run
-export QWEN3VL_CKPT_DIR="$BUCKET_MOUNT/tunix_runs/$RUN_NAME/checkpoints"
-export QWEN3VL_MAX_STEPS=100
-export QWEN3VL_WANDB=1
-export WANDB_PROJECT=qwen3vl-grpo
-bash scripts/run_rl_vanilla.sh
+bash scripts/run_rl_vanilla.sh \
+  --config config/grpo/base.yaml \
+  --set model.path="$MODEL_DIR" \
+  --set runtime.mesh_shape="[$NUM_WORKERS, $CHIPS_PER_HOST]" \
+  --set checkpoint.directory="$BUCKET_MOUNT/tunix_runs/grpo-long/checkpoints" \
+  --set training.max_steps=100 \
+  --set logging.wandb_enabled=true \
+  --set logging.wandb_project=qwen3vl-grpo
 ```
 
 The launcher fans `python -m qwen3vl.grpo` out to every worker and runs the
 preflight before model loading.
 
-[Launcher defaults](../scripts/grpo_launch.sh) and the
-[configuration contract](../qwen3vl/grpo/config.py) are the source of truth.
+The [YAML configuration guide](CONFIGURATION.md) and the
+[checked-in baseline](../config/grpo/base.yaml) are the source of truth.
 
 The former semantics switch, completion-count mini-batch alias, `MultiSteps`
 gradient-accumulation knob, and partial-resume controls have been removed;

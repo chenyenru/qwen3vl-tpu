@@ -3,8 +3,9 @@ from __future__ import annotations
 import itertools
 import logging
 import os
+from pathlib import Path
 import time
-from typing import Any
+from typing import Any, Sequence
 
 from flax import nnx
 import jax
@@ -24,51 +25,6 @@ from tunix.sft.utils import show_hbm_usage
 logging.basicConfig(level=logging.INFO)
 logging.getLogger().setLevel(logging.INFO)
 logger = logging.getLogger(__name__)
-
-# ---------------------------------------------------------------------------
-# Hyperparameters (env-overridable)
-# ---------------------------------------------------------------------------
-
-CONFIG = config_lib.TrainerConfig.from_env()
-MODEL_ID = CONFIG.model_id
-MODEL_SIZE = CONFIG.model_size
-ROLLOUT_ENGINE = CONFIG.rollout_engine
-NUM_PROMPTS = CONFIG.num_prompts
-NUM_GENERATIONS = CONFIG.num_generations
-NUM_ITERATIONS = CONFIG.num_iterations
-MAX_NEW_TOKENS = CONFIG.max_new_tokens
-MAX_SEQ_LEN = CONFIG.max_seq_len
-TRAIN_SEQ_LEN_BUCKETS = CONFIG.train_seq_len_buckets
-ROLLOUT_PROMPT_LEN = CONFIG.rollout_prompt_len
-GRAD_CLIP = CONFIG.grad_clip
-CLIP_EPS_LOW = CONFIG.clip_eps_low
-CLIP_EPS_HIGH = CONFIG.clip_eps_high
-CLIP_RATIO_C = CONFIG.clip_ratio_c
-ADVANTAGE_EPSILON = CONFIG.advantage_epsilon
-KL_COEFF = CONFIG.kl_coeff
-LOSS_AGG_MODE = CONFIG.loss_agg_mode
-REWARD_ALPHA = CONFIG.reward_alpha
-DAPO_OVERLONG_BUFFER_LENGTH = CONFIG.dapo_overlong_buffer_length
-DAPO_OVERLONG_BUFFER_PENALTY = CONFIG.dapo_overlong_buffer_penalty
-DAPO_OVERLONG_MAX_RESPONSE_LENGTH = (
-    CONFIG.dapo_overlong_max_response_length
-)
-TRAIN_MICRO_BATCH_SIZE = CONFIG.train_micro_batch_size
-COMPLETION_MICRO_BATCH_SIZE = CONFIG.completion_micro_batch_size
-DATA_SHUFFLE_SEED = CONFIG.data_shuffle_seed
-ROLLOUT_BATCH_SIZE = CONFIG.rollout_batch_size
-MAX_STEPS = CONFIG.max_steps
-CKPT_EVERY_N_STEPS = CONFIG.ckpt_every_n_steps
-DISABLE_CHECKPOINTS = CONFIG.disable_checkpoints
-WANDB_ENABLED = CONFIG.wandb_enabled
-WANDB_ENTROPY_EVERY_N_ROLLOUTS = CONFIG.wandb_entropy_every_n_rollouts
-CKPT_DIR = CONFIG.ckpt_dir
-RESUME_FROM = CONFIG.resume_from
-RESUME_FROM_STEP = CONFIG.resume_from_step
-OVERFIT = CONFIG.overfit
-MESH_SHAPE = CONFIG.mesh_shape
-SYSTEM_PROMPT = CONFIG.system_prompt
-
 
 # ---------------------------------------------------------------------------
 # Dataset
@@ -127,7 +83,48 @@ def _global_actor_loss_inputs(
       ),
   }
 
-def main():
+def main(argv: Sequence[str] | None = None):
+  # Parse at execution time so importing this module has no config side effects.
+  CONFIG = config_lib.load_config(argv)
+  MODEL_ID = CONFIG.model_id
+  MODEL_SIZE = CONFIG.model_size
+  ROLLOUT_ENGINE = CONFIG.rollout_engine
+  NUM_PROMPTS = CONFIG.num_prompts
+  NUM_GENERATIONS = CONFIG.num_generations
+  NUM_ITERATIONS = CONFIG.num_iterations
+  MAX_NEW_TOKENS = CONFIG.max_new_tokens
+  MAX_SEQ_LEN = CONFIG.max_seq_len
+  TRAIN_SEQ_LEN_BUCKETS = CONFIG.train_seq_len_buckets
+  ROLLOUT_PROMPT_LEN = CONFIG.rollout_prompt_len
+  GRAD_CLIP = CONFIG.grad_clip
+  CLIP_EPS_LOW = CONFIG.clip_eps_low
+  CLIP_EPS_HIGH = CONFIG.clip_eps_high
+  CLIP_RATIO_C = CONFIG.clip_ratio_c
+  ADVANTAGE_EPSILON = CONFIG.advantage_epsilon
+  KL_COEFF = CONFIG.kl_coeff
+  LOSS_AGG_MODE = CONFIG.loss_agg_mode
+  REWARD_ALPHA = CONFIG.reward_alpha
+  DAPO_OVERLONG_BUFFER_LENGTH = CONFIG.dapo_overlong_buffer_length
+  DAPO_OVERLONG_BUFFER_PENALTY = CONFIG.dapo_overlong_buffer_penalty
+  DAPO_OVERLONG_MAX_RESPONSE_LENGTH = (
+      CONFIG.dapo_overlong_max_response_length
+  )
+  TRAIN_MICRO_BATCH_SIZE = CONFIG.train_micro_batch_size
+  COMPLETION_MICRO_BATCH_SIZE = CONFIG.completion_micro_batch_size
+  DATA_SHUFFLE_SEED = CONFIG.data_shuffle_seed
+  ROLLOUT_BATCH_SIZE = CONFIG.rollout_batch_size
+  MAX_STEPS = CONFIG.max_steps
+  CKPT_EVERY_N_STEPS = CONFIG.ckpt_every_n_steps
+  DISABLE_CHECKPOINTS = CONFIG.disable_checkpoints
+  WANDB_ENABLED = CONFIG.wandb_enabled
+  WANDB_ENTROPY_EVERY_N_ROLLOUTS = CONFIG.wandb_entropy_every_n_rollouts
+  CKPT_DIR = CONFIG.ckpt_dir
+  RESUME_FROM = CONFIG.resume_from
+  RESUME_FROM_STEP = CONFIG.resume_from_step
+  OVERFIT = CONFIG.overfit
+  MESH_SHAPE = CONFIG.mesh_shape
+  SYSTEM_PROMPT = CONFIG.system_prompt
+
   # Multi-host vanilla may use a persistent cache only when every process has
   # a verified process-specific directory. Sharing process 0's executable with
   # a non-zero-base host-local TPU subset can crash (JAX issue #38004).
@@ -143,6 +140,9 @@ def main():
   is_primary = jax.process_index() == 0
   if is_primary:
     os.makedirs(CKPT_DIR, exist_ok=True)
+    resolved_config_path = Path(CKPT_DIR).parent / 'resolved_config.yaml'
+    CONFIG.write_yaml(resolved_config_path)
+    logger.info('[config] wrote resolved config to %s', resolved_config_path)
 
   # --- Tunix prompt-count batching and optimizer-update accounting.
   local_batch_size = NUM_PROMPTS * NUM_GENERATIONS
@@ -196,13 +196,9 @@ def main():
 
   # --- Mesh + model ---
   config = getattr(model_lib.ModelConfig, f'qwen3vl_{MODEL_SIZE}')()
-  config.decoder_attention_backend = os.environ.get(
-      'QWEN3VL_DECODER_ATTENTION_BACKEND',
-      decoder_attention.DECODER_ATTENTION_BACKEND_XLA,
-  ).strip().lower()
+  config.decoder_attention_backend = CONFIG.decoder_attention_backend
 
-
-  logger.info('[model] size=%s (from QWEN3VL_MODEL_SIZE)', MODEL_SIZE)
+  logger.info('[model] size=%s', MODEL_SIZE)
   logger.info(
       '[model] decoder_attention_backend=%s semantics=%s',
       config.decoder_attention_backend,
@@ -387,6 +383,7 @@ def main():
               'optimizer_updates_per_rollout': (
                   optimizer_updates_per_outer_step
               ),
+              'resolved_config': CONFIG.to_dict(),
               **sampling_manifest,
           },
       )

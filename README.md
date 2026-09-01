@@ -24,7 +24,11 @@ bash scripts/00_download_model.sh
 bash scripts/01_stage_model.sh
 
 # Small vanilla GRPO run.
-bash scripts/run_rl_vanilla.sh
+bash scripts/run_rl_vanilla.sh \
+  --config config/grpo/base.yaml \
+  --set model.path="$MODEL_DIR" \
+  --set runtime.mesh_shape="[$NUM_WORKERS, $CHIPS_PER_HOST]" \
+  --set checkpoint.directory="$BUCKET_MOUNT/tunix_runs/grpo-smoke/checkpoints"
 ```
 
 Before a production run, complete the multihost checks in
@@ -35,6 +39,7 @@ recipes and is intentionally not initialized by the quickstart.
 
 ## Guides
 
+- [Trainer configuration](docs/CONFIGURATION.md)
 - [Prerequisites and multihost safety](docs/00-prerequisites.md)
 - [Vanilla GRPO](docs/03-rl-vanilla.md)
 - [Vanilla pass@k](docs/05-passk-eval.md)

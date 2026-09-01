@@ -99,3 +99,86 @@ def test_sequence_length_buckets_parse_auto_and_explicit() -> None:
       'QWEN3VL_TRAIN_SEQ_LEN_BUCKETS': '1024,4096,17152',
   })
   assert explicit.train_seq_len_buckets == (1024, 4096, 17152)
+
+
+def test_yaml_is_nested_typed_and_supports_flat_compatibility(tmp_path) -> None:
+  config_path = tmp_path / 'trainer.yaml'
+  config_path.write_text(
+      '''
+model:
+  path: ${TEST_MODEL_ROOT}/model
+rollout:
+  max_new_tokens: 256
+  cache_size: 2048
+training:
+  max_sequence_length: 2048
+  sequence_buckets: auto
+checkpoint:
+  directory: /tmp/example/checkpoints
+'''
+  )
+  config = config_lib.TrainerConfig.from_yaml(
+      config_path,
+      overrides=('training.max_steps=9', 'rollout.top_p=null'),
+  )
+  assert config.model.path.endswith('/model')
+  assert config.training.max_steps == 9
+  assert config.max_steps == 9
+  assert config.rollout.top_p is None
+  assert config.train_seq_len_buckets == (1024, 1536, 2048)
+  assert config.sample_dump_dir == '/tmp/example/samples'
+
+
+@pytest.mark.parametrize(
+    'text, message',
+    (
+        ('unknown: {}', 'Unknown trainer configuration groups'),
+        ('training:\n  typo: 1', 'Unknown training configuration keys'),
+        ('training:\n  max_steps: "8"', 'training.max_steps must be an integer'),
+    ),
+)
+def test_yaml_rejects_unknown_or_mistyped_values(
+    tmp_path, text: str, message: str
+) -> None:
+  config_path = tmp_path / 'invalid.yaml'
+  config_path.write_text(text)
+  with pytest.raises(ValueError, match=message):
+    config_lib.TrainerConfig.from_yaml(config_path)
+
+
+def test_resolved_yaml_round_trip(tmp_path) -> None:
+  config = config_lib.TrainerConfig.from_env({})
+  resolved_path = config.write_yaml(tmp_path / 'resolved.yaml')
+  assert config_lib.TrainerConfig.from_yaml(resolved_path) == config
+
+
+def test_legacy_launcher_transport_round_trip() -> None:
+  config = config_lib.TrainerConfig.from_dict({
+      'runtime': {'mesh_shape': [2, 4], 'overfit': True},
+      'rollout': {'top_p': None, 'top_k': None},
+  })
+  assert config_lib.TrainerConfig.from_env(config.to_legacy_env()) == config
+
+
+def test_load_config_uses_yaml_and_dotted_overrides(tmp_path) -> None:
+  config_path = tmp_path / 'trainer.yaml'
+  config_path.write_text('training:\n  max_steps: 7\n')
+  config = config_lib.load_config([
+      '--config',
+      str(config_path),
+      '--set',
+      'runtime.mesh_shape=[2, 4]',
+  ])
+  assert config.max_steps == 7
+  assert config.mesh_shape == (2, 4)
+
+
+def test_decoder_attention_backend_uses_model_config() -> None:
+  config = config_lib.TrainerConfig.from_dict({
+      'model': {'decoder_attention': 'splash-position-gqa-v1'},
+  })
+  assert config.decoder_attention_backend == 'splash-position-gqa-v1'
+  with pytest.raises(ValueError, match='model.decoder_attention'):
+    config_lib.TrainerConfig.from_dict({
+        'model': {'decoder_attention': 'unknown'},
+    })
