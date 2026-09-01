@@ -267,7 +267,6 @@ def test_objective_matches_tunix_core_math(mode: str) -> None:
   mask = jnp.array([[1, 1, 1, 0], [1, 1, 0, 0]], dtype=jnp.float32)
   advantages = jnp.array([0.75, -0.4])
   config = training.CoreGRPOConfig(
-      num_generations=2,
       beta=0.04,
       epsilon=0.2,
       epsilon_high=0.28,
@@ -305,7 +304,6 @@ def test_single_iteration_stop_gradient_has_value_one_ratio_and_gradient() -> No
   mask = jnp.ones_like(current)
   advantages = jnp.array([1.0, -0.5])
   config = training.CoreGRPOConfig(
-      num_generations=2,
       beta=0.0,
       epsilon=0.2,
   )
@@ -338,7 +336,6 @@ def test_vero_dual_clip_caps_negative_advantage_loss() -> None:
       old_per_token_logps=old,
       ref_per_token_logps=None,
       config=training.CoreGRPOConfig(
-          num_generations=2,
           beta=0,
           epsilon=0.0003,
           epsilon_high=0.0004,
@@ -359,7 +356,6 @@ def test_vero_log_ratio_clamp_is_finite_at_extreme_deltas() -> None:
       old_per_token_logps=old,
       ref_per_token_logps=None,
       config=training.CoreGRPOConfig(
-          num_generations=2,
           beta=0,
           epsilon=0.0003,
           epsilon_high=0.0004,
@@ -403,7 +399,7 @@ def test_selected_token_logps_matches_log_softmax_value_and_gradient() -> None:
 def test_kl_is_applied_without_nondefault_clipping() -> None:
   current = jnp.array([[-1.0, -1.2]])
   reference = jnp.array([[-1.5, -0.9]])
-  config = training.CoreGRPOConfig(num_generations=2, beta=0.3)
+  config = training.CoreGRPOConfig(beta=0.3)
   loss, aux = training.grpo_objective(
       current,
       jnp.ones_like(current),
@@ -576,7 +572,7 @@ def test_global_token_scales_match_unsplit_objective_with_unequal_hosts(
       jnp.asarray([0.25, -1.25]),
   ]
   config = training.CoreGRPOConfig(
-      num_generations=2, beta=0.0, loss_agg_mode='token-mean'
+      beta=0.0, loss_agg_mode='token-mean'
   )
   micro_losses = [
       training.grpo_objective(
@@ -697,7 +693,7 @@ def test_completion_microbatch_gradients_match_unsplit(mode: str) -> None:
   ], dtype=jnp.float32)
   advantages = jnp.array([1.0, -0.5, 0.25, -1.25])
   config = training.CoreGRPOConfig(
-      num_generations=2, beta=0.0, loss_agg_mode=mode
+      beta=0.0, loss_agg_mode=mode
   )
 
   def objective(logps, old_logps, chunk_mask, chunk_advantages):
@@ -730,7 +726,7 @@ def test_sequence_padding_length_does_not_change_masked_objective() -> None:
   ref = jnp.array([[-1.2, -1.3, -1.3], [-0.8, -0.7, 0.0]])
   mask = jnp.array([[1, 1, 1], [1, 1, 0]], dtype=jnp.float32)
   advantages = jnp.array([1.0, -0.5])
-  config = training.CoreGRPOConfig(num_generations=2)
+  config = training.CoreGRPOConfig()
 
   compact_loss, compact_aux = training.grpo_objective(
       current,

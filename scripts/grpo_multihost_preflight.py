@@ -323,8 +323,8 @@ def compare_reports(path: Path, expected_workers: int) -> None:
 def collective_probe(expected_processes: int, expected_local_devices: int) -> None:
   os.environ.setdefault('TUNIX_JAX_DISTRIBUTED_AUTO_INIT', '1')
   os.environ.setdefault('TUNIX_JAX_DISTRIBUTED_INIT_TIMEOUT_SECONDS', '180')
-  from qwen3vl.train_example import _maybe_initialize_jax_distributed
-  _maybe_initialize_jax_distributed()
+  from qwen3vl.runtime import initialize_jax_distributed
+  initialize_jax_distributed()
   import jax
   import jax.numpy as jnp
   from jax.experimental import multihost_utils

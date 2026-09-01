@@ -21,8 +21,6 @@ from qwen3vl.grpo.config import SUPPORTED_LOSS_AGG_MODES, TrainerConfig
 class CoreGRPOConfig:
   """Scalar configuration for the deterministic Tunix objective."""
 
-  num_generations: int
-  num_iterations: int = 1
   beta: float = 0.04
   epsilon: float = 0.2
   epsilon_high: float | None = None
@@ -30,10 +28,6 @@ class CoreGRPOConfig:
   loss_agg_mode: str = 'sequence-mean-token-mean'
 
   def __post_init__(self) -> None:
-    if self.num_generations <= 1:
-      raise ValueError('num_generations must be greater than 1.')
-    if self.num_iterations < 1:
-      raise ValueError('num_iterations must be at least 1.')
     if self.beta < 0 or self.epsilon < 0:
       raise ValueError('beta and epsilon must be non-negative.')
     if self.resolved_epsilon_high < 0:
@@ -258,7 +252,6 @@ def grpo_loss_fn(
       old_per_token_logps=old_per_token_logps,
       ref_per_token_logps=ref_per_token_logps,
       config=CoreGRPOConfig(
-          num_generations=2,
           beta=kl_coeff,
           epsilon=clip_eps_low,
           epsilon_high=clip_eps_high,

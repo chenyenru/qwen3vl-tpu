@@ -18,7 +18,7 @@ from qwen3vl.grpo import data as data_lib
 from qwen3vl.grpo import runtime as runtime_lib
 from qwen3vl.grpo import tracking
 from qwen3vl.grpo import training
-from qwen3vl.train_example import resolve_model_dir
+from qwen3vl.utils import resolve_model_dir
 from tunix.sft.utils import show_hbm_usage
 
 logging.basicConfig(level=logging.INFO)

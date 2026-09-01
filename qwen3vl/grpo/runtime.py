@@ -27,7 +27,7 @@ from qwen3vl import params as params_lib
 from qwen3vl import vision as vision_lib
 from qwen3vl.grpo.config import TrainerConfig
 from qwen3vl.rollout import qwen3vl_vanilla_rollout
-from qwen3vl.train_example import _maybe_initialize_jax_distributed
+from qwen3vl.runtime import initialize_jax_distributed
 from qwen3vl.utils import load_processor
 
 
@@ -102,7 +102,7 @@ def validate_compilation_cache_safety(
 
 def initialize_jax(*, rollout_engine: str) -> None:
   """Initialize distributed JAX and configure the compilation-cache path."""
-  _maybe_initialize_jax_distributed()
+  initialize_jax_distributed()
   jax.config.update(
       'jax_compilation_cache_dir',
       os.environ.get('JAX_COMPILATION_CACHE_DIR', '/tmp/jax_cache'),

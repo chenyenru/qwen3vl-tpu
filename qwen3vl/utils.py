@@ -22,6 +22,7 @@ import os
 from typing import Any, Sequence
 
 from flax import struct
+import huggingface_hub
 import jax.numpy as jnp
 import numpy as np
 from transformers import AutoProcessor
@@ -33,6 +34,16 @@ from qwen3vl.vision import VisionGridData
 # Special token IDs (constant for all Qwen3-VL checkpoints).
 _VIDEO_TOKEN_ID = 151656
 _VISION_START_TOKEN_ID = 151652
+
+
+def resolve_model_dir(model_id_or_dir: str) -> str:
+  """Return a local model directory, downloading a Hub snapshot if needed."""
+  if os.path.isdir(model_id_or_dir):
+    return model_id_or_dir
+  logging.getLogger(__name__).info(
+      'Downloading snapshot for "%s" from Hugging Face Hub.', model_id_or_dir
+  )
+  return huggingface_hub.snapshot_download(model_id_or_dir)
 
 
 def _restore_image_pixel_limits(image_processor, image_config: dict) -> None:

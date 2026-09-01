@@ -43,8 +43,8 @@ from qwen3vl import visualprobe_passk
 from qwen3vl import model as model_lib
 from qwen3vl import params as params_lib
 from qwen3vl.rollout import qwen3vl_vanilla_rollout
-from qwen3vl.train_example import resolve_model_dir
 from qwen3vl.utils import load_processor
+from qwen3vl.utils import resolve_model_dir
 
 
 logging.basicConfig(level=logging.INFO)

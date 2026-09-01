@@ -69,7 +69,7 @@ def test_clip_regions_distinguish_out_of_band_from_objective_clipping() -> None:
       old_per_token_logps=old,
       ref_per_token_logps=None,
       config=training.CoreGRPOConfig(
-          num_generations=2, beta=0.0, epsilon=0.2
+          beta=0.0, epsilon=0.2
       ),
   )
   assert float(aux['metric_below_low_count']) == 2
@@ -93,7 +93,7 @@ def test_split_microbatch_metric_stats_match_unsplit_variable_lengths() -> None:
   ], dtype=jnp.float32)
   advantages = jnp.array([1.0, -1.0, 0.5, -0.5])
   config = training.CoreGRPOConfig(
-      num_generations=2, beta=0.0,
+      beta=0.0,
       loss_agg_mode='sequence-mean-token-mean',
   )
   _, full = training.grpo_objective(

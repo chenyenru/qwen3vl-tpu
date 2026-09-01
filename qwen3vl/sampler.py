@@ -48,7 +48,6 @@ import flax
 from flax import nnx
 from flax.nnx import graph
 from flax.nnx import statelib
-import huggingface_hub
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -58,30 +57,11 @@ from qwen3vl import params as params_lib
 from qwen3vl.utils import encode_batch
 from qwen3vl.utils import load_processor
 from qwen3vl.utils import normalize_image_rows
+from qwen3vl.utils import resolve_model_dir
 from qwen3vl.vision import pad_vision_inputs
 from qwen3vl.vision import VisionGridData
 
 logger = logging.getLogger(__name__)
-
-
-# ---------------------------------------------------------------------------
-# Model ID / directory resolution
-# ---------------------------------------------------------------------------
-
-
-def resolve_model_dir(model_id_or_dir: str) -> str:
-  """Return a local directory path for the given model ID or local path.
-
-  If ``model_id_or_dir`` is an existing directory it is returned as-is.
-  Otherwise it is treated as a HuggingFace Hub repo ID and the snapshot is
-  downloaded (or retrieved from the local cache) via ``huggingface_hub``.
-  """
-  if os.path.isdir(model_id_or_dir):
-    return model_id_or_dir
-  logger.info(
-      'Downloading snapshot for "%s" from HuggingFace Hub…', model_id_or_dir
-  )
-  return huggingface_hub.snapshot_download(model_id_or_dir)
 
 
 def _log_rollout_stage(stage: str, start: float | None = None, **fields) -> None:
