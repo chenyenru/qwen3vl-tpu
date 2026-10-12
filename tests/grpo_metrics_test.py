@@ -119,6 +119,7 @@ def test_split_microbatch_metric_stats_match_unsplit_variable_lengths() -> None:
 class _FakeWandb:
   def __init__(self):
     self.calls = []
+    self.summary = {}
 
   def log(self, payload, step, commit=None):
     self.calls.append((step, payload, commit))
@@ -137,6 +138,28 @@ def test_wandb_logs_every_update_and_attaches_rollout_to_final_update() -> None:
       'reward/mean' not in payload for _, payload, _ in wandb.calls[:-1]
   )
   assert wandb.calls[-1][1]['reward/mean'] == 0.5
+
+
+def test_wandb_rollout_progress_updates_summary_without_history_step() -> None:
+  wandb = _FakeWandb()
+  tracking.update_wandb_rollout_progress(
+      wandb,
+      rollout_step=8,
+      optimizer_updates_completed=28,
+      chunks_completed=168,
+      chunks_total=320,
+      last_chunk_seconds=11.45,
+  )
+  assert wandb.calls == []
+  assert wandb.summary == {
+      'progress/phase': 'rollout',
+      'progress/rollout_step': 8,
+      'progress/optimizer_updates_completed': 28,
+      'progress/rollout_chunks_completed': 168,
+      'progress/rollout_chunks_total': 320,
+      'progress/rollout_fraction': 0.525,
+      'progress/last_chunk_seconds': 11.45,
+  }
 
 
 def test_entropy_sampling_cadence() -> None:

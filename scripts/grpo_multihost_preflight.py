@@ -53,6 +53,7 @@ def _source_identity(repo: Path) -> dict[str, Any]:
 def _import_identity(repo: Path, dataset_task: str) -> dict[str, Any]:
   task_modules = {
       'chartqa': 'qwen3vl.reward_fn.chartqa',
+      'geo3k': 'qwen3vl.reward_fn.geo3k',
       'chartqapro': 'lmms_eval.tasks.chartqa_pro.utils',
       'vero_chart_ocr': 'qwen3vl.reward_fn.vero',
   }
@@ -369,7 +370,7 @@ def parser() -> argparse.ArgumentParser:
   result.add_argument('--dataset-id')
   result.add_argument('--dataset-split')
   result.add_argument(
-      '--dataset-task', choices=('chartqa', 'chartqapro', 'vero_chart_ocr')
+      '--dataset-task', choices=('chartqa', 'chartqapro', 'vero_chart_ocr', 'geo3k')
   )
   result.add_argument('--dataset-cache', type=Path)
   result.add_argument('--process-count', type=int)

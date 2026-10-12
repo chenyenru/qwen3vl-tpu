@@ -212,6 +212,33 @@ def test_compute_advantages_accepts_vero_epsilon() -> None:
         ((2,), 0, jax.sharding.PartitionSpec('fsdp')),
     ],
 )
+def test_actor_vision_alignment_accepts_two_image_owners(monkeypatch) -> None:
+  encoded = types.SimpleNamespace(
+      pixel_values=np.zeros((672, 1536), dtype=np.float32),
+      vision_grid=types.SimpleNamespace(
+          row_token_counts=np.asarray([84, 84], dtype=np.int32),
+          cu_seqlens=np.zeros((3,), dtype=np.int32),
+          pos_embed_idx=np.zeros((2, 512), dtype=np.int32),
+      ),
+  )
+  monkeypatch.setattr(runtime_lib.jax, 'process_count', lambda: 1)
+  monkeypatch.setattr(
+      runtime_lib,
+      'gather_host_int_array',
+      lambda _config, _phase, local: local[None, ...],
+  )
+  targets = runtime_lib.resolve_process_actor_vision_targets(
+      [encoded],
+      config=object(),
+      phase='microbatch2-regression',
+      max_patches=8192,
+      max_windows=9,
+      max_hw=8192,
+      spatial_merge_size=2,
+  )
+  assert targets == ((1024, 3, 512),)
+
+
 def test_make_process_global_array_preserves_values_and_batch_axis_sharding(
     shape, batch_axis, expected_spec
 ) -> None:

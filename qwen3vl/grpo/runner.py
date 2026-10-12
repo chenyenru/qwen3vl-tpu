@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import itertools
+import json
 import logging
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ from qwen3vl import model as model_lib
 from qwen3vl import decoder_attention
 from qwen3vl.grpo import config as config_lib
 from qwen3vl.grpo import data as data_lib
+from qwen3vl.grpo import dynamic_sampling
 from qwen3vl.grpo import runtime as runtime_lib
 from qwen3vl.grpo import tracking
 from qwen3vl.grpo import training
@@ -113,6 +115,9 @@ def main(argv: Sequence[str] | None = None):
   COMPLETION_MICRO_BATCH_SIZE = CONFIG.completion_micro_batch_size
   DATA_SHUFFLE_SEED = CONFIG.data_shuffle_seed
   ROLLOUT_BATCH_SIZE = CONFIG.rollout_batch_size
+  DYNAMIC_SAMPLING_ROUNDS = CONFIG.dynamic_sampling_rounds
+  # Prompts drawn and generated per rollout; training always keeps NUM_PROMPTS.
+  GENERATED_PROMPTS = NUM_PROMPTS * DYNAMIC_SAMPLING_ROUNDS
   MAX_STEPS = CONFIG.max_steps
   CKPT_EVERY_N_STEPS = CONFIG.ckpt_every_n_steps
   DISABLE_CHECKPOINTS = CONFIG.disable_checkpoints
@@ -139,9 +144,14 @@ def main(argv: Sequence[str] | None = None):
     )
   is_primary = jax.process_index() == 0
   if is_primary:
-    os.makedirs(CKPT_DIR, exist_ok=True)
-    resolved_config_path = Path(CKPT_DIR).parent / 'resolved_config.yaml'
-    CONFIG.write_yaml(resolved_config_path)
+    # epath handles both local directories and gs:// checkpoint roots.
+    from etils import epath
+    import yaml
+    epath.Path(CKPT_DIR).mkdir(parents=True, exist_ok=True)
+    resolved_config_path = epath.Path(CKPT_DIR).parent / 'resolved_config.yaml'
+    resolved_config_path.write_text(
+        yaml.safe_dump(CONFIG.to_dict(), sort_keys=False)
+    )
     logger.info('[config] wrote resolved config to %s', resolved_config_path)
 
   # --- Tunix prompt-count batching and optimizer-update accounting.
@@ -185,14 +195,25 @@ def main(argv: Sequence[str] | None = None):
       optimizer_updates_per_outer_step, start_step,
   )
 
+  generated_batch_size = GENERATED_PROMPTS * NUM_GENERATIONS
   rollout_num_splits = runtime_lib.rollout_splits(
-      local_batch_size, ROLLOUT_BATCH_SIZE
+      generated_batch_size, ROLLOUT_BATCH_SIZE
   )
   logger.info(
       '[rollout] rollout_splits=%d (local_batch=%d, rollout_batch_local=%d)',
-      rollout_num_splits, local_batch_size,
-      local_batch_size // rollout_num_splits,
+      rollout_num_splits, generated_batch_size,
+      generated_batch_size // rollout_num_splits,
   )
+  if DYNAMIC_SAMPLING_ROUNDS > 1:
+    if OVERFIT:
+      raise ValueError('dynamic sampling cannot be combined with overfit mode')
+    if CONFIG.dataset_task == 'vero_chart_ocr':
+      raise ValueError('dynamic sampling does not support VERO sample weights')
+    logger.info(
+        '[dynamic_sampling] rounds=%d generated_prompts=%d kept_prompts=%d '
+        'criterion=total-reward-not-constant fill=zero-variance-groups',
+        DYNAMIC_SAMPLING_ROUNDS, GENERATED_PROMPTS, NUM_PROMPTS,
+    )
 
   # --- Mesh + model ---
   config = getattr(model_lib.ModelConfig, f'qwen3vl_{MODEL_SIZE}')()
@@ -233,6 +254,17 @@ def main(argv: Sequence[str] | None = None):
   sampling_manifest = data_lib.dataset_sampling_manifest(
       CONFIG, process_count=jax.process_count()
   )
+  if CONFIG.dataset_task == 'geo3k':
+    # The manifest counts NUM_PROMPTS-sized prompt batches; dynamic sampling
+    # draws DYNAMIC_SAMPLING_ROUNDS of them per rollout.
+    epoch_updates = (
+        sampling_manifest['prompt_dataset_target_rollouts']
+        // DYNAMIC_SAMPLING_ROUNDS
+        * optimizer_updates_per_outer_step
+    )
+    if MAX_STEPS > epoch_updates:
+      raise ValueError(f'Geo3K max_steps={MAX_STEPS} exceeds finite epoch schedule {epoch_updates}')
+    logger.info('[geo3k] epoch_target_updates=%d requested_updates=%d', epoch_updates, MAX_STEPS)
   if CONFIG.dataset_task == 'vero_chart_ocr':
     if (
         CONFIG.lr_schedule_updates_per_step
@@ -338,6 +370,11 @@ def main(argv: Sequence[str] | None = None):
         '[resume] restored total_updates=%d rollout_step=%d',
         total_updates, restored_rollout_step,
     )
+    # Orbax restores each array's stored dtype: a bf16 checkpoint would
+    # silently turn fp32 master weights (and moments) back into bf16.
+    training.require_master_dtype(
+        model, optimizer, CONFIG.master_weights_dtype
+    )
     show_hbm_usage()
 
   # The rollout copy is loaded from pretrained weights, so synchronize it
@@ -345,7 +382,7 @@ def main(argv: Sequence[str] | None = None):
   if RESUME_FROM:
     actor_params = nnx.state(model, nnx.Param)
     runtime_lib.block_until_ready(actor_params)
-    rollout.sync_from_actor(actor_params)
+    rollout.sync_from_actor(runtime_lib.rollout_param_view(actor_params))
     runtime_lib.block_until_ready(rollout.parameter_state())
 
   # --- Dataset ---
@@ -358,7 +395,7 @@ def main(argv: Sequence[str] | None = None):
         len(fixed_batch),
     )
   elif restored_rollout_step:
-    prompts_to_skip = restored_rollout_step * NUM_PROMPTS
+    prompts_to_skip = restored_rollout_step * GENERATED_PROMPTS
     logger.info(
         '[resume] fast-forwarding local dataset by %d prompts for %d rollouts',
         prompts_to_skip,
@@ -409,6 +446,12 @@ def main(argv: Sequence[str] | None = None):
         total_updates,
     )
 
+  from qwen3vl.grpo.parity_eval import evaluate as parity_evaluate
+  # Evaluate at the starting boundary: step 0 on a fresh run, or the restored
+  # boundary on resume, so an evaluation interrupted after its checkpoint save
+  # (including the final one) is completed. The evaluator skips completed ones.
+  parity_evaluate(CONFIG, rollout, rollout_config, processor, wandb, rollout_step=restored_rollout_step, optimizer_step=total_updates)
+
   rollout_step_iterator = itertools.count(restored_rollout_step + 1)
   for step in rollout_step_iterator:
     if total_updates >= MAX_STEPS:
@@ -419,7 +462,7 @@ def main(argv: Sequence[str] | None = None):
     if fixed_batch is not None:
       batch = fixed_batch
     else:
-      batch = [next(data_iter) for _ in range(NUM_PROMPTS)]
+      batch = [next(data_iter) for _ in range(GENERATED_PROMPTS)]
 
     # 2. Tile to NUM_GENERATIONS per prompt.
     questions = [b['question'] for b in batch for _ in range(NUM_GENERATIONS)]
@@ -458,6 +501,22 @@ def main(argv: Sequence[str] | None = None):
           rollout_num_splits,
           step,
           host_config=CONFIG,
+          progress_callback=(
+              (
+                  lambda completed, total, elapsed: (
+                      tracking.update_wandb_rollout_progress(
+                          wandb,
+                          rollout_step=step,
+                          optimizer_updates_completed=total_updates,
+                          chunks_completed=completed,
+                          chunks_total=total,
+                          last_chunk_seconds=elapsed,
+                      )
+                  )
+              )
+              if wandb is not None and is_primary
+              else None
+          ),
       )
     finally:
       stop_rollout_heartbeat()
@@ -556,6 +615,7 @@ def main(argv: Sequence[str] | None = None):
             if CONFIG.dataset_task == 'vero_chart_ocr'
             else None
         ),
+        geo3k_single_boxed=CONFIG.geo3k_single_boxed,
     )
     dapo_overlong_rewards = data_lib.dapo_overlong_rewards(
         completion_lengths,
@@ -612,6 +672,56 @@ def main(argv: Sequence[str] | None = None):
         completion_lengths,
         rewards,
     )
+
+    # 4b. Dynamic sampling: keep NUM_PROMPTS of the GENERATED_PROMPTS groups,
+    # preferring groups whose total reward varies. Metrics over every
+    # generated completion are kept for comparison with runs without it.
+    ds_generated = None
+    if DYNAMIC_SAMPLING_ROUNDS > 1:
+      kept_groups, ds_counts = dynamic_sampling.select_groups(
+          rewards, NUM_GENERATIONS, NUM_PROMPTS
+      )
+      kept = dynamic_sampling.completion_indices(kept_groups, NUM_GENERATIONS)
+      ds_generated = {
+          'raw_answer_rewards': np.asarray(raw_answer_rewards, dtype=np.float32),
+          'rewards': np.asarray(rewards, dtype=np.float32),
+          'completion_lengths': np.asarray(completion_lengths, dtype=np.float32),
+          'terminated': np.asarray(completion_terminated, dtype=np.float32),
+          'counts': np.asarray([
+              ds_counts['generated_groups'], ds_counts['informative_groups'],
+              ds_counts['kept_informative_groups'],
+              ds_counts['filled_zero_variance_groups'],
+          ], dtype=np.float32),
+      }
+      logger.info(
+          '[step %d] dynamic_sampling %s proc=%d/%d',
+          step, ds_counts, jax.process_index(), jax.process_count(),
+      )
+      total_completions = len(rollout_out.tokens)
+      batch = dynamic_sampling.take(batch, kept_groups)
+      prompt_sample_weights = prompt_sample_weights[kept_groups]
+      (questions, images, labels, reward_types, tolerances, reward_documents,
+       prompt_strs) = (
+           dynamic_sampling.take(values, kept)
+           for values in (questions, images, labels, reward_types,
+                          tolerances, reward_documents, prompt_strs)
+       )
+      (raw_answer_rewards, answer_rewards, raw_format_rewards, format_rewards,
+       dapo_overlong_rewards, rewards, completion_lengths,
+       completion_terminated) = (
+           np.asarray(values)[kept]
+           for values in (raw_answer_rewards, answer_rewards,
+                          raw_format_rewards, format_rewards,
+                          dapo_overlong_rewards, rewards, completion_lengths,
+                          completion_terminated)
+       )
+      rollout_out = dynamic_sampling.subset_rollout_output(
+          rollout_out, kept, total_completions
+      )
+      rollout_prompt_tokens_np = rollout_prompt_tokens_np[kept]
+      local_prompt_token_count = int(np.sum(
+          rollout_prompt_tokens_np != pad_id
+      ))
 
     # Diagnostic: show what the model actually produced for the first
     # completion so we can tell empty/truncated/no-format apart.
@@ -685,6 +795,17 @@ def main(argv: Sequence[str] | None = None):
       for micro_lo in range(lo, hi, completion_micro_batch_size):
         micro_hi = min(micro_lo + completion_micro_batch_size, hi)
         specs.append((micro_lo, micro_hi))
+      if (os.environ.get('QWEN3VL_SORT_MICRO_BY_LENGTH', '0') == '1'
+          and len({hi_ - lo_ for lo_, hi_ in specs}) == 1):
+        # Only equal-sized micro-batches are reordered, so every host keeps the
+        # same micro-batch size schedule (partial tails stay in place).
+        # Hosts step through micro-batches in lockstep and each step pads to the
+        # longest sequence across hosts. Ordering every host's micro-batches
+        # longest-first aligns similar lengths and lets shorter buckets apply.
+        # The update sums weighted micro-batch gradients, so order only affects
+        # floating-point summation order.
+        specs.sort(key=lambda spec: (
+            -max(len(t) for t in rollout_out.tokens[spec[0]:spec[1]]), spec[0]))
       logical_micro_specs.append(specs)
 
     flat_micro_specs = [
@@ -782,7 +903,10 @@ def main(argv: Sequence[str] | None = None):
         )
       chunks.append({'micro_chunks': micro_chunks})
 
-    if CONFIG.dataset_task == 'vero_chart_ocr':
+    if CONFIG.dataset_task == 'vero_chart_ocr' or (
+        CONFIG.dataset_task == 'geo3k'
+        and CONFIG.forced_vision_length is not None
+    ):
       flat_micros = [
           micro for chunk in chunks for micro in chunk['micro_chunks']
       ]
@@ -982,6 +1106,53 @@ def main(argv: Sequence[str] | None = None):
           logical_aux = tracking.merge_objective_aux(
               logical_aux, micro_aux, loss_scale
           )
+          if os.environ.get('QWEN3VL_DEBUG_NONFINITE') == '1':
+            # Diagnostic (off by default): find the first non-finite micro-step.
+            # Each micro-step is one global computation (one row per host), so
+            # every host logs its own row's details before raising.
+            probe = {'loss': float(np.asarray(micro_loss))}
+            for key in ('logp_mean', 'metric_logp_min', 'metric_logp_max',
+                        'metric_ratio_min', 'metric_ratio_max', 'kl'):
+              if key in micro_aux:
+                probe[key] = float(np.asarray(micro_aux[key]))
+            if not all(np.isfinite(v) for v in probe.values()):
+              logger.error('[debug_nonfinite] probe=%s chunk=%d micro_id=%d proc=%d/%d',
+                           json.dumps(probe), int(chunk_idx),
+                           next(i for i, m in enumerate(c['micro_chunks']) if m is micro),
+                           jax.process_index(), jax.process_count())
+              try:
+                tokens_np = np.asarray(e.input_tokens)
+                comp = np.asarray(e.completion_mask).astype(bool)
+                comp_tokens = tokens_np[..., :comp.shape[-1]][comp[..., :tokens_np.shape[-1]]]
+                old_np = micro.get('sampled_old_logps')
+                details = dict(
+                    micro_index=next(i for i, m in enumerate(c['micro_chunks']) if m is micro),
+                    logical_chunk=int(chunk_idx), probe=probe,
+                    prompt_index=micro.get('prompt_index'),
+                    sequence_bucket=micro.get('sequence_bucket'),
+                    vision_padding_target=micro.get('vision_padding_target'),
+                    pixel_shape=list(np.shape(e.pixel_values)),
+                    input_shape=list(tokens_np.shape),
+                    valid_tokens=int(np.asarray(e.input_mask).sum()),
+                    completion_tokens=int(comp.sum()),
+                    image_pad_total=int((tokens_np == 151655).sum()),
+                    image_pad_in_completion=int((comp_tokens == 151655).sum()),
+                    vision_markers_in_completion=int(np.isin(
+                        comp_tokens, [151652, 151653, 151654, 151655, 151656]
+                    ).sum()),
+                    max_token=int(tokens_np.max()),
+                    advantages=np.asarray(micro['advantages']).tolist(),
+                    old_finite=(None if old_np is None
+                                else bool(np.isfinite(old_np).all())),
+                )
+                logger.error('[debug_nonfinite] %s proc=%d/%d',
+                             json.dumps(details, default=str),
+                             jax.process_index(), jax.process_count())
+              except Exception as detail_error:  # pylint: disable=broad-except
+                logger.error('[debug_nonfinite] detail error %r proc=%d/%d', detail_error, jax.process_index(), jax.process_count())
+              raise FloatingPointError(
+                  'debug: non-finite micro-step ' + json.dumps(probe)
+              )
         last_loss = logical_loss
         aux = logical_aux
         if ROLLOUT_ENGINE == 'vanilla':
@@ -1093,6 +1264,11 @@ def main(argv: Sequence[str] | None = None):
               local_entropy_stats['completion_count'],
           ], dtype=jnp.float32),
       }
+      if ds_generated is not None:
+        local_payload.update({
+            f'ds_{name}': jnp.asarray(value)
+            for name, value in ds_generated.items()
+        })
       gathered_metrics = runtime_lib.gather_wandb_metrics(
           CONFIG, step, local_payload
       )
@@ -1110,7 +1286,7 @@ def main(argv: Sequence[str] | None = None):
     logger.info('[step %d] syncing rollout weights', step)
     sync_start = time.perf_counter()
     runtime_lib.block_until_ready(actor_params)
-    rollout.sync_from_actor(actor_params)
+    rollout.sync_from_actor(runtime_lib.rollout_param_view(actor_params))
 
     # Ensure rollout weights are ready before the next generation step.
     logger.info('[step %d] draining train work', step)
@@ -1215,6 +1391,30 @@ def main(argv: Sequence[str] | None = None):
                 entropy_global[..., 4].sum()
             ),
         })
+      if ds_generated is not None:
+        ds_counts_global = np.asarray(
+            gathered_metrics['ds_counts'], dtype=np.float64
+        ).reshape(-1, 4)
+        rollout_metrics.update(dynamic_sampling.generated_metrics(
+            raw_answer_rewards=np.asarray(
+                gathered_metrics['ds_raw_answer_rewards']
+            ),
+            rewards=np.asarray(gathered_metrics['ds_rewards']),
+            completion_lengths=np.asarray(
+                gathered_metrics['ds_completion_lengths']
+            ),
+            terminated=np.asarray(gathered_metrics['ds_terminated']),
+            num_generations=NUM_GENERATIONS,
+            selection_counts=[
+                {
+                    'generated_groups': int(row[0]),
+                    'informative_groups': int(row[1]),
+                    'kept_informative_groups': int(row[2]),
+                    'filled_zero_variance_groups': int(row[3]),
+                }
+                for row in ds_counts_global
+            ],
+        ))
       tracking.log_rollout_updates(
           wandb, global_train_records, rollout_metrics
       )
@@ -1261,6 +1461,7 @@ def main(argv: Sequence[str] | None = None):
           optimizer=optimizer,
           force=force_ckpt_save,
       )
+    parity_evaluate(CONFIG, rollout, rollout_config, processor, wandb, rollout_step=step, optimizer_step=total_updates)
     if reached_update_limit:
       break
 

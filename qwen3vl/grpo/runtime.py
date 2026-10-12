@@ -11,7 +11,7 @@ import socket
 import subprocess
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 from flax import nnx
 import jax
@@ -107,6 +107,17 @@ def initialize_jax(*, rollout_engine: str) -> None:
       'jax_compilation_cache_dir',
       os.environ.get('JAX_COMPILATION_CACHE_DIR', '/tmp/jax_cache'),
   )
+  per_rank_root = os.environ.get('QWEN3VL_COMPILATION_CACHE_PER_RANK_ROOT', '')
+  if per_rank_root:
+    # JAX #38004: executables must never be shared across processes. Name the
+    # cache by the JAX rank assigned at start-up (physical worker order can
+    # differ), keep it on this host's disk, and enable it only after
+    # distributed initialization so the safety check below sees the final path.
+    rank_dir = Path(per_rank_root) / f'process-{jax.process_index():02d}'
+    rank_dir.mkdir(parents=True, exist_ok=True)
+    jax.config.update('jax_compilation_cache_dir', str(rank_dir))
+    jax.config.update('jax_enable_compilation_cache', True)
+    os.environ['QWEN3VL_COMPILATION_CACHE_PROCESS_ISOLATED'] = '1'
   jax.config.update('jax_explain_cache_misses', True)
   logger.info(
       '[jax-cache] enabled=%s dir=%s',
@@ -451,15 +462,16 @@ def resolve_process_actor_vision_targets(
     pixels = np.asarray(encoded.pixel_values)
     grid = encoded.vision_grid
     counts = np.asarray(grid.row_token_counts, dtype=np.int64)
-    if pixels.ndim != 2 or counts.shape != (1,):
+    if pixels.ndim != 2 or counts.ndim != 1 or counts.size < 1:
       raise ValueError(
-          'VERO actor vision alignment requires one image-owning row per '
-          f'micro-batch; pixels={pixels.shape} owners={counts.shape}.'
+          'VERO actor vision alignment requires one or more image-owning '
+          f'rows per micro-batch; pixels={pixels.shape} owners={counts.shape}.'
       )
-    if int(counts[0]) * unit != int(pixels.shape[0]):
+    owner_token_count = int(counts.sum())
+    if owner_token_count * unit != int(pixels.shape[0]):
       raise ValueError(
-          'VERO actor row token count does not match its raw patches: '
-          f'{int(counts[0])}*{unit} != {pixels.shape[0]}.'
+          'VERO actor row token counts do not match their raw patches: '
+          f'{owner_token_count}*{unit} != {pixels.shape[0]}.'
       )
     local_shapes.append((
         int(pixels.shape[0]),
@@ -510,6 +522,19 @@ def make_local_tensor_parallel_mesh() -> jax.sharding.Mesh:
   )
 
 
+def rollout_param_view(actor_params: Any) -> Any:
+  """Cast fp32 master parameters to bfloat16 before the rollout sync.
+
+  The rollout sampler is bf16; casting the sharded actor state first halves
+  the cross-host gather that sync_from_actor performs.
+  """
+  return jax.tree.map(
+      lambda leaf: leaf.astype(jnp.bfloat16)
+      if getattr(leaf, 'dtype', None) == jnp.float32 else leaf,
+      actor_params,
+  )
+
+
 def load_model_stack(
     config: TrainerConfig,
     *,
@@ -525,14 +550,22 @@ def load_model_stack(
   )
   try:
     host_barrier(config, 'model_load_02_before_actor')
+    actor_dtype = (
+        jnp.float32
+        if config.master_weights_dtype == 'float32'
+        else jnp.bfloat16
+    )
     model = params_lib.create_model_from_safe_tensors(
         model_directory,
         model_config,
         mesh=actor_mesh,
-        dtype=jnp.bfloat16,
+        dtype=actor_dtype,
     )
     block_until_ready(nnx.state(model, nnx.Param))
-    logger.info('[model] actor loaded proc=%d', jax.process_index())
+    logger.info(
+        '[model] actor loaded proc=%d master_weights_dtype=%s',
+        jax.process_index(), jnp.dtype(actor_dtype).name,
+    )
     host_barrier(config, 'model_load_03_after_actor')
   finally:
     actor_pyspy_done()
@@ -654,6 +687,7 @@ def generate_in_chunks(
     num_splits: int,
     step: int,
     host_config: TrainerConfig | None = None,
+    progress_callback: Callable[[int, int, float], None] | None = None,
 ) -> base_rollout.RolloutOutput:
   """Generate local rollout chunks and restore original batch ordering."""
   if num_splits < 1 or len(prompt_texts) % num_splits:
@@ -678,13 +712,20 @@ def generate_in_chunks(
     # all-gather then resolves every chunk's cross-host bucket up front.
     shape_cache: dict[tuple[int, ...], tuple[int, int, int]] = {}
     local_shapes = []
-    for index in range(num_splits):
-      lo, hi = index * chunk_size, (index + 1) * chunk_size
-      image_group = images[lo:hi]
-      cache_key = tuple(id(image) for image in image_group)
-      if cache_key not in shape_cache:
-        shape_cache[cache_key] = measure_vision_shape(image_group)
-      local_shapes.append(shape_cache[cache_key])
+    try:
+      for index in range(num_splits):
+        lo, hi = index * chunk_size, (index + 1) * chunk_size
+        image_group = images[lo:hi]
+        cache_key = tuple(id(image) for image in image_group)
+        if cache_key not in shape_cache:
+          shape_cache[cache_key] = measure_vision_shape(image_group)
+        local_shapes.append(shape_cache[cache_key])
+    except Exception:  # pylint: disable=broad-except
+      # Still join the shape gather below with an invalid sentinel so every
+      # host fails together at the shape check instead of waiting on a
+      # barrier this host never reaches.
+      logger.exception('[step %d] vision shape measurement failed', step)
+      local_shapes = [(-1, -1, -1)] * num_splits
     local_shapes_array = np.asarray(local_shapes, dtype=np.int32)
     if jax.process_count() > 1 and host_config is None:
       raise RuntimeError(
@@ -733,15 +774,18 @@ def generate_in_chunks(
     output = rollout.generate(
         prompts=prompt_texts, rollout_config=rollout_config, images=images
     )
+    elapsed_sec = time.perf_counter() - started
     logger.info(
         '[step %d] rollout chunk 1/1 done proc=%d elapsed_sec=%.2f '
         'prompt_seq_len=%s completions=%d',
         step,
         jax.process_index(),
-        time.perf_counter() - started,
+        elapsed_sec,
         getattr(output, 'prompt_seq_len', None),
         len(getattr(output, 'text', ()) or ()),
     )
+    if progress_callback is not None:
+      progress_callback(1, 1, elapsed_sec)
     return output
 
   base_seed = rollout_config.seed
@@ -770,14 +814,17 @@ def generate_in_chunks(
         rollout_config=rollout_config,
         images=images[lo:hi],
     )
+    elapsed_sec = time.perf_counter() - started
     logger.info(
         '[step %d] rollout chunk %d/%d done proc=%d range=[%d,%d\) '
         'elapsed_sec=%.2f prompt_seq_len=%s completions=%d',
         step, index + 1, num_splits, jax.process_index(), lo, hi,
-        time.perf_counter() - started,
+        elapsed_sec,
         getattr(output, 'prompt_seq_len', None),
         len(getattr(output, 'text', ()) or ()),
     )
+    if progress_callback is not None:
+      progress_callback(index + 1, num_splits, elapsed_sec)
     texts.extend(output.text)
     tokens.extend(output.tokens)
     if output.logprobs is None:

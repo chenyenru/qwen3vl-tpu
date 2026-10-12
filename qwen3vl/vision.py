@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 import dataclasses
 import functools
+import os
 from typing import Any, Optional
 
 from flax import nnx
@@ -37,6 +38,10 @@ def rotate_half(x: jax.Array) -> jax.Array:
 
 
 _VISION_SPLASH_BLOCK_SIZE = 128
+# Per-window vision attention for unbatched (local rollout) calls: when > 0, attention is computed per
+# cu_seqlens window of at most this many patches instead of one FullMask Splash call over every image in the
+# chunk (whose cost grows with the square of the chunk's total patches). 0 keeps the previous path.
+VISION_WINDOW_MAX = int(os.environ.get('QWEN3VL_VISION_WINDOW_MAX', '0'))
 VISION_ATTENTION_SEMANTICS = (
     'tpu-splash-batched-fsdp-legacy-mesh-actor-norm-mlp-merger-remat-full-v9'
 )
@@ -49,6 +54,7 @@ def _vision_splash_kernel(
     *,
     batched: bool,
     interpret: bool = False,
+    role: str = 'default',
 ) -> Any:
   """Build one reusable full-attention Splash kernel for a static shape.
 
@@ -59,7 +65,9 @@ def _vision_splash_kernel(
   transformation state: reusing one object first unbatched by the local
   rollout and then under the actor's batch vmap leaks a ``ShardMapTracer`` at
   the outer NNX JIT boundary. ``batched`` is therefore an intentional cache
-  discriminator even though it does not alter the static mask.
+  discriminator even though it does not alter the static mask. ``role`` keeps
+  the windowed rollout kernel (batched over image windows) separate from the
+  actor's batched kernel even when their shapes coincide.
   """
   with jax.ensure_compile_time_eval():
     full = splash_attention.FullMask((sequence_length, sequence_length))
@@ -82,12 +90,14 @@ def _local_splash_vision_attention(
     segment_ids: jax.Array,
     *,
     interpret: bool,
+    role: str = 'default',
 ) -> jax.Array:
   """Execute one per-device Splash kernel inside a shard-map boundary."""
   kernel = _vision_splash_kernel(
       int(q.shape[-3]),
       int(q.shape[-2]),
       batched=q.ndim == 4,
+      role=role,
       interpret=interpret,
   )
   segments = splash_attention.SegmentIds(q=segment_ids, kv=segment_ids)
@@ -128,6 +138,7 @@ def _vision_splash_shard_map(
     batch_axis: str | None,
     *,
     interpret: bool,
+    role: str = 'default',
 ) -> Any:
   """Build the explicit per-device boundary for a Mosaic Splash call.
 
@@ -154,6 +165,10 @@ def _vision_splash_shard_map(
       if interpret
       else _local_splash_vision_attention_compiled
   )
+  if role != 'default':
+    local_attention = functools.partial(
+        _local_splash_vision_attention, interpret=interpret, role=role
+    )
   return jax.shard_map(
       local_attention,
       mesh=mesh,
@@ -299,6 +314,59 @@ def _splash_vision_attention(
       mesh, batch_axis, interpret=interpret
   )(q, k, v, segment_ids)
   return out[..., :sequence_length, :]
+
+
+def _windowed_splash_vision_attention(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    cu_seqlens: jax.Array,
+    *,
+    scale: float,
+    window: int,
+    interpret: bool = False,
+) -> jax.Array:
+  """Attention within each ``cu_seqlens`` window, computed window by window.
+
+  Same math as :func:`_splash_vision_attention` for every window of at most
+  ``window`` patches (each image/frame is one window; ``compute_grid_data``
+  rejects larger frames when this path is enabled), but the work grows with the
+  number of windows instead of the square of the chunk's total patches. Each
+  window is gathered into a fixed ``[window]`` slot; unused slots get their own
+  segment ID so they never mix with real patches. Positions of a longer window
+  (only the structural padding window) beyond ``window`` produce zeros: that
+  window is isolated padding whose outputs are discarded downstream.
+  """
+  if q.ndim != 3 or k.shape != q.shape or v.shape != q.shape:
+    raise ValueError(
+        f'Windowed vision attention expects rank-3 [heads, patches, dim] QKV, '
+        f'got {q.shape}/{k.shape}/{v.shape}.'
+    )
+  if window <= 0 or window % _VISION_SPLASH_BLOCK_SIZE:
+    raise ValueError(f'Vision window must be a positive multiple of {_VISION_SPLASH_BLOCK_SIZE}; got {window}.')
+  sequence_length = int(q.shape[-2])
+  cu_seqlens = jnp.asarray(cu_seqlens, dtype=jnp.int32)
+  starts = cu_seqlens[:-1]
+  lengths = cu_seqlens[1:] - starts
+  slot = jnp.arange(window, dtype=jnp.int32)
+  index = starts[:, None] + slot[None, :]                     # [windows, window]
+  valid = slot[None, :] < lengths[:, None]
+  gather_index = jnp.where(valid, index, 0)
+
+  def to_windows(x):  # [heads, patches, dim] -> [windows, heads, window, dim]
+    return jnp.moveaxis(x[:, gather_index, :], 1, 0)
+
+  qw = to_windows(q) * jnp.asarray(scale, dtype=q.dtype)
+  kw = to_windows(k)
+  vw = to_windows(v)
+  segment_ids = jnp.where(valid, 0, 1).astype(jnp.int32)       # [windows, window]
+  mesh = _vision_splash_execution_mesh(qw)
+  out = _vision_splash_shard_map(
+      mesh, None, interpret=interpret, role='rollout-windowed'
+  )(qw, kw, vw, segment_ids)                                                            # [windows, heads, window, dim]
+  out = jnp.moveaxis(out, 0, 1)                                # [heads, windows, window, dim]
+  scatter_index = jnp.where(valid, index, sequence_length)     # invalid slots are dropped
+  return jnp.zeros_like(q).at[:, scatter_index, :].set(out, mode='drop')
 
 
 @struct.dataclass
@@ -563,6 +631,13 @@ def compute_grid_data(
   """
   grid = np.asarray(grid_thw, dtype=np.int32)  # [N, 3]
   merge = spec.spatial_merge_size
+  if VISION_WINDOW_MAX and grid.size:
+    frame_patches = grid[:, 1].astype(np.int64) * grid[:, 2]
+    if int(frame_patches.max()) > VISION_WINDOW_MAX:
+      raise ValueError(
+          f'Vision frame of {int(frame_patches.max())} patches exceeds '
+          f'QWEN3VL_VISION_WINDOW_MAX={VISION_WINDOW_MAX}; raise the window or lower max_image_pixels.'
+      )
   rotary_dim = (spec.hidden_size // spec.num_heads) // 2
 
   # ── rotary position ids ───
@@ -941,7 +1016,12 @@ class VisionAttention(nnx.Module):
     k = jnp.swapaxes(k, -3, -2)
     v = jnp.swapaxes(v, -3, -2)
 
-    if jax.default_backend() == 'tpu':
+    if jax.default_backend() == 'tpu' and VISION_WINDOW_MAX and q.ndim == 3:
+      # Local rollout: many images share one sequence; attend per image window.
+      out = _windowed_splash_vision_attention(
+          q, k, v, cu_seqlens, scale=self.scale, window=VISION_WINDOW_MAX
+      )
+    elif jax.default_backend() == 'tpu':
       # Qwen's production vision path uses Flash Attention. The previous eager
       # formulation materialized [heads, patches, patches], which exceeds the
       # TPU compiler's int32 allocation bound at the supported 65,536-patch

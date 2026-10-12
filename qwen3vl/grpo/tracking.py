@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from pathlib import Path
+import dataclasses
+import jax
 import logging
 from typing import Any
 
@@ -10,6 +13,7 @@ from flax import nnx
 import jax.numpy as jnp
 import numpy as np
 import orbax.checkpoint as ocp
+from etils import epath
 
 from qwen3vl.grpo.config import TrainerConfig
 
@@ -61,6 +65,20 @@ def create_checkpoint_manager(
   )
 
 
+def checkpoint_restore_args(target, stored_metadata):
+  """Keep current placement/shapes while restoring each stored array dtype."""
+  args = ocp.checkpoint_utils.construct_restore_args(target=target)
+  def preserve_dtype(path, arg):
+    metadata = stored_metadata
+    for entry in path:
+      key = getattr(entry, 'key', getattr(entry, 'idx', getattr(entry, 'name', None)))
+      if isinstance(metadata, dict) and str(key) in metadata:
+        key = str(key)
+      metadata = metadata[key]
+    return dataclasses.replace(arg, dtype=metadata.dtype)
+  return jax.tree_util.tree_map_with_path(preserve_dtype, args)
+
+
 def restore_full_state(
     directory: str,
     step: int,
@@ -77,7 +95,9 @@ def restore_full_state(
       'total_updates': np.asarray(0, dtype=np.int64),
       'rollout_step': np.asarray(0, dtype=np.int64),
   }
-  restore_args = ocp.checkpoint_utils.construct_restore_args(target=target)
+  # epath keeps gs:// URIs intact (pathlib.Path would collapse 'gs://' to 'gs:/').
+  metadata = ocp.PyTreeCheckpointer().metadata(epath.Path(directory) / str(step) / 'default').item_metadata
+  restore_args = checkpoint_restore_args(target, metadata.tree)
   try:
     restored = manager.restore(
         step,
@@ -167,9 +187,9 @@ def save_full_state(
     model: Any,
     optimizer: Any,
     force: bool,
-) -> None:
-  """Synchronously save the complete resumable Tunix state."""
-  manager.save(
+) -> bool:
+  """Synchronously save the complete resumable Tunix state; return whether Orbax wrote it."""
+  saved = manager.save(
       step,
       args=ocp.args.PyTreeSave(item={
           'model': nnx.state(model, nnx.Param),
@@ -186,6 +206,7 @@ def save_full_state(
       },
   )
   manager.wait_until_finished()
+  return bool(saved)
 
 
 ADDITIVE_AUX_KEYS = frozenset({
@@ -492,3 +513,27 @@ def log_rollout_updates(
     step = int(record['optimizer_step'])
     payload['trainer_step'] = step
     wandb.log(payload, step=step, commit=True)
+
+
+def update_wandb_rollout_progress(
+    wandb: Any,
+    *,
+    rollout_step: int,
+    optimizer_updates_completed: int,
+    chunks_completed: int,
+    chunks_total: int,
+    last_chunk_seconds: float,
+) -> None:
+  """Publish live rollout progress without advancing W&B history steps."""
+  try:
+    wandb.summary.update({
+        'progress/phase': 'rollout',
+        'progress/rollout_step': rollout_step,
+        'progress/optimizer_updates_completed': optimizer_updates_completed,
+        'progress/rollout_chunks_completed': chunks_completed,
+        'progress/rollout_chunks_total': chunks_total,
+        'progress/rollout_fraction': chunks_completed / chunks_total,
+        'progress/last_chunk_seconds': last_chunk_seconds,
+    })
+  except Exception:
+    logger.warning('Failed to update W&B rollout progress summary.', exc_info=True)

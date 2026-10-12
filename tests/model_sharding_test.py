@@ -1,6 +1,7 @@
 """Tests for model projection layouts that do not require a device mesh."""
 
 import dataclasses
+import types
 
 from flax import nnx
 import jax
@@ -296,6 +297,60 @@ def test_rms_norm_canonicalizes_reduction_axis(monkeypatch) -> None:
       (config.shd_config.act_btd[0], None, None),
       (None,),
   ]
+  np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize('mesh_context', ['modern', 'legacy'])
+def test_rms_norm_reduction_constraint_survives_mesh_context(
+    monkeypatch, mesh_context
+) -> None:
+  """Lower the real RMSNorm with D sharded, not a mocked shard helper."""
+  devices = jax.local_devices()
+  if len(devices) < 4:
+    pytest.skip('requires four devices; CPU virtual devices are sufficient')
+  mesh = jax.sharding.Mesh(
+      np.asarray(devices[:4], dtype=object).reshape(2, 2), ('fsdp', 'tp')
+  )
+  norm = model.RMSNorm(8, rngs=nnx.Rngs(0), param_dtype=jnp.float32)
+  values = np.arange(64, dtype=np.float32).reshape(4, 2, 8) / 7
+  inputs = jax.device_put(
+      values,
+      jax.sharding.NamedSharding(
+          mesh, jax.sharding.PartitionSpec('fsdp', None, 'tp')
+      ),
+  )
+  context = jax.set_mesh(mesh) if mesh_context == 'modern' else mesh
+  with context:
+    # Production deliberately skips constraints on CPU. Override only that
+    # platform check while tracing; all arrays, meshes, constraint primitives,
+    # lowering, compilation, and execution use real JAX CPU devices.
+    with monkeypatch.context() as patch:
+      patch.setattr(
+          model.jax, 'devices', lambda: [types.SimpleNamespace(platform='tpu')]
+      )
+      forward = lambda x: norm(x)
+      traced = jax.make_jaxpr(forward)(inputs)
+      lowered = jax.jit(forward).lower(inputs)
+    actual = lowered.compile()(inputs)
+
+  constraints = [
+      equation for equation in traced.jaxpr.eqns
+      if equation.primitive.name == 'sharding_constraint'
+  ]
+  assert len(constraints) == 2
+  assert constraints[0].params['sharding'].spec == (
+      jax.sharding.PartitionSpec('fsdp', None, None)
+  )
+  assert constraints[1].params['sharding'].spec == (
+      jax.sharding.PartitionSpec(None)
+  )
+  # The constrained value must actually feed normalization, not be dead code.
+  assert any(
+      constraints[0].outvars[0] in equation.invars
+      for equation in traced.jaxpr.eqns
+      if equation.primitive.name == 'integer_pow'
+  )
+  expected = values / np.sqrt(np.mean(values**2, axis=-1, keepdims=True) + 1e-6)
   np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
 
 

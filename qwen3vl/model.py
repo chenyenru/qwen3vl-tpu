@@ -15,6 +15,7 @@
 """Qwen3-VL model."""
 
 import dataclasses
+import os
 import enum
 from typing import Tuple
 
@@ -28,6 +29,23 @@ import jaxtyping
 import numpy as np
 from tunix.generate.mappings import BackendMappingMixin
 from qwen3vl import decoder_attention
+from qwen3vl import paged_decode
+
+# Decoder causal-mask rule. 'index' (default): token i attends to tokens
+# j <= i by sequence index, as HF Qwen3-VL (create_causal_mask) and MaxText do.
+# 'position' (legacy): j <= i by the M-RoPE temporal position, which lets the
+# tokens of one image (they share a temporal position) attend to each other in
+# both directions. Measured against HF on Geo3K prompts (8B, fp32): mean KL
+# 0.12 / 93.7% top-1 agreement for 'position' vs 0.017 / 98.4% for 'index'
+# (the remainder is the bf16 vision tower).
+CAUSAL_MASK_MODE = os.environ.get('QWEN3VL_CAUSAL_MASK', 'index')
+if CAUSAL_MASK_MODE not in ('index', 'position'):
+  raise ValueError(f'QWEN3VL_CAUSAL_MASK must be index or position; got {CAUSAL_MASK_MODE!r}')
+
+# Dense KV-cache write strategy (see Attention.attend_projected).
+KV_WRITE_MODE = os.environ.get('QWEN3VL_KV_WRITE', 'per_row')
+if KV_WRITE_MODE not in ('per_row', 'shared', 'shared_cond'):
+  raise ValueError(f'QWEN3VL_KV_WRITE must be per_row, shared or shared_cond; got {KV_WRITE_MODE!r}')
 from qwen3vl.vision import VisionEmbeddings
 from qwen3vl.vision import VisionGridData
 from qwen3vl.vision import VisionModel
@@ -236,8 +254,16 @@ class ModelConfig:
 
 
 def shard(x: jnp.ndarray, s: Tuple[str, ...]):
+  if jax.devices()[0].platform == 'cpu':
+    return x
+  # Rollout enters jax.set_mesh, whereas actor training still uses the
+  # legacy ``with mesh`` context. These are separate contexts in JAX 0.9.2.
+  # Prefer the modern context, as the nested Splash boundaries do, and use
+  # a PartitionSpec so JAX resolves its concrete devices outside tracing.
+  if not shd.get_abstract_mesh().empty:
+    return jax.lax.with_sharding_constraint(x, shd.PartitionSpec(*s))
   mesh = pxla.thread_resources.env.physical_mesh
-  if mesh.empty or jax.devices()[0].platform == 'cpu':
+  if mesh.empty:
     return x
   return jax.lax.with_sharding_constraint(
       x, shd.NamedSharding(mesh, shd.PartitionSpec(*s))
@@ -563,8 +589,10 @@ def make_causal_mask_from_positions(
 
   For pure text tokens (monotonically increasing positions) this is identical to
   the standard lower-triangular causal mask.  For vision tokens, which all share
-  the same T-axis position id P, P <= P is always True, giving full bidirectional
-  attention within the image — exactly matching HF create_causal_mask behaviour.
+  the same T-axis position id P, P <= P is always True, giving bidirectional
+  attention within the image. That does NOT match HF create_causal_mask, which
+  is causal by sequence index; Qwen3VL.__call__ therefore passes token indices
+  here unless CAUSAL_MASK_MODE == 'position'.
 
   Args:
     text_positions: Text/temporal axis of the 3D M-RoPE position ids, i.e.
@@ -771,6 +799,65 @@ class Attention(nnx.Module):
 
     return query_proj, key_proj, value_proj
 
+  def _attend_paged(
+      self,
+      query_proj: jax.Array,
+      key_proj: jax.Array,
+      value_proj: jax.Array,
+      cache: LayerCache,
+      attn_mask: jaxtyping.Array | None,
+  ) -> tuple[LayerCache, jaxtyping.Array]:
+    """Paged KV cache path (QWEN3VL_PAGED_DECODE=1); see paged_decode."""
+    seq_len = query_proj.shape[1]
+    batch_axis = self.shd_config.act_btd[0]
+    end_index = cache['end_index']
+    if seq_len > 1:
+      # Prefill: attend among the prompt's own K/V with the unchanged causal +
+      # padding mask (identical to attending over a cache holding only these
+      # tokens), then store the real tokens at slots [0, real_len).
+      if attn_mask is None or isinstance(
+          attn_mask, decoder_attention.DecoderAttentionMask
+      ):
+        raise TypeError(
+            'Paged decode prefill needs the dense [B, T, keys] mask.'
+        )
+      prompt_mask = attn_mask[..., :seq_len]
+      qkv = jax.nn.dot_product_attention(
+          query_proj,
+          key_proj,
+          value_proj,
+          mask=jnp.expand_dims(prompt_mask, -3),
+          scale=self.scale,
+      )
+      real_len = paged_decode.prefill_real_lengths(attn_mask, seq_len)
+      new_k = paged_decode.write_prefill(cache['k'], key_proj, real_len)
+      new_v = paged_decode.write_prefill(cache['v'], value_proj, real_len)
+      new_end = end_index + real_len
+    else:
+      new_k = paged_decode.write_decode(cache['k'], key_proj, end_index)
+      new_v = paged_decode.write_decode(cache['v'], value_proj, end_index)
+      qkv = paged_decode.decode_attention(
+          query_proj,
+          new_k,
+          new_v,
+          end_index + 1,
+          scale=self.scale,
+          batch_axis=self.shd_config.act_btnh[0],
+          head_axis=self.shd_config.act_btnh[2],
+      )
+      new_end = end_index + 1
+    outputs = self.o_proj(
+        qkv,
+        weight_sharding=(
+            self.shd_config.o_weight_nhd[0],
+            None,
+            None,
+        ),
+    )
+    outputs = shard(outputs, (batch_axis, None, None))
+    outputs = shard(outputs, self.shd_config.act_btd)
+    return {'k': new_k, 'v': new_v, 'end_index': new_end}, outputs
+
   def attend_projected(
       self,
       query_proj: jax.Array,
@@ -786,6 +873,11 @@ class Attention(nnx.Module):
     """Apply attention and the output projection to prepared Q/K/V."""
     seq_len = query_proj.shape[1]
     batch_axis = self.shd_config.act_btd[0]
+
+    if cache is not None and paged_decode.ENABLED:
+      return self._attend_paged(
+          query_proj, key_proj, value_proj, cache, attn_mask
+      )
 
     if cache is not None:
       end_index = cache['end_index']
@@ -805,12 +897,34 @@ class Attention(nnx.Module):
       # every row at row 0's position when callers decode ragged/chunked
       # sequences. This is a fixed-capacity buffer, not a ring: callers must
       # provision enough space for prefill plus every generated token.
-      value_proj = jax.vmap(_update_cache_row)(
-          cache['v'], value_proj, end_index
-      )
-      key_proj = jax.vmap(_update_cache_row)(
-          cache['k'], key_proj, end_index
-      )
+      #
+      # vmap over per-row cursors becomes a 16-index scatter that XLA expands
+      # into a loop over the rows (~7.5 ms of a ~20 ms TPU decode step). When
+      # every row shares one cursor (the sampler's case: one padded prefill,
+      # then +1 per step for every row) a single dynamic_update_slice does the
+      # same write. KV_WRITE_MODE: 'per_row' (vmap), 'shared' (one slice at
+      # end_index[0]; only valid when all cursors match), 'shared_cond'
+      # (checks equality at run time and falls back to per_row).
+      def _write_cache(cache_arr, update):
+        def per_row(_):
+          return jax.vmap(_update_cache_row)(cache_arr, update, end_index)
+
+        def shared(_):
+          return jax.lax.dynamic_update_slice(
+              cache_arr, update.astype(cache_arr.dtype),
+              (0, end_index[0], 0, 0),
+          )
+
+        if KV_WRITE_MODE == 'shared':
+          return shared(None)
+        if KV_WRITE_MODE == 'shared_cond':
+          return jax.lax.cond(
+              jnp.all(end_index == end_index[0]), shared, per_row, None
+          )
+        return per_row(None)
+
+      value_proj = _write_cache(cache['v'], value_proj)
+      key_proj = _write_cache(cache['k'], key_proj)
 
     # GQA attention: query [B,T,N,H], key/value [B,S,K,H]. The Splash backend
     # consumes compact temporal positions and key validity so its mask remains
@@ -1154,6 +1268,10 @@ class Qwen3VL(BackendMappingMixin, nnx.Module):
     """Initializes the cache for the model."""
     config = self.config
     shape = (batch_size, cache_size, config.num_kv_heads, config.head_dim)
+    if paged_decode.ENABLED:
+      shape = paged_decode.cache_shape(
+          batch_size, cache_size, config.num_kv_heads, config.head_dim
+      )
     k = jnp.zeros(shape, dtype=dtype)
     v = jnp.zeros(shape, dtype=dtype)
     end_index = jnp.zeros((batch_size,), dtype=jnp.int32)
@@ -1234,13 +1352,22 @@ class Qwen3VL(BackendMappingMixin, nnx.Module):
     # materializes the identical boolean matrix.
     text_positions = positions[0]  # [B, L]
     seq_len_q = text_positions.shape[1]
+    # Positions that define causality (see CAUSAL_MASK_MODE): token indices by
+    # default, or the legacy M-RoPE temporal positions.
+    if CAUSAL_MASK_MODE == 'index':
+      mask_positions = jnp.broadcast_to(
+          jnp.arange(seq_len_q, dtype=text_positions.dtype)[None, :],
+          text_positions.shape,
+      )
+    else:
+      mask_positions = text_positions
     use_compact_splash_mask = (
         self.config.decoder_attention_backend
         == decoder_attention.DECODER_ATTENTION_BACKEND_SPLASH
         and seq_len_q > 1
     )
     if use_compact_splash_mask:
-      key_positions = text_positions
+      key_positions = mask_positions
       key_valid = (
           padding_mask.astype(jnp.bool_)
           if padding_mask is not None
@@ -1248,7 +1375,7 @@ class Qwen3VL(BackendMappingMixin, nnx.Module):
       )
       if cache is not None:
         first_layer_cache = next(iter(cache.values()))
-        cache_size = first_layer_cache['k'].shape[1]
+        cache_size = first_layer_cache['k'].shape[2 if paged_decode.ENABLED else 1]
         pad_len = cache_size - key_positions.shape[-1]
         if pad_len < 0:
           raise ValueError(
@@ -1265,13 +1392,13 @@ class Qwen3VL(BackendMappingMixin, nnx.Module):
               constant_values=False,
           )
       causal_mask = decoder_attention.DecoderAttentionMask(
-          query_positions=text_positions,
+          query_positions=mask_positions,
           key_positions=key_positions,
           key_valid=key_valid,
       )
     else:
       causal_mask = make_causal_mask_from_positions(
-          text_positions, padding_mask
+          mask_positions, padding_mask
       )
 
       # When a KV cache is provided the stored keys/values span the full cache
@@ -1280,7 +1407,7 @@ class Qwen3VL(BackendMappingMixin, nnx.Module):
       # cover the cache key dimension.
       if cache is not None:
         first_layer_cache = next(iter(cache.values()))
-        cache_size = first_layer_cache['k'].shape[1]
+        cache_size = first_layer_cache['k'].shape[2 if paged_decode.ENABLED else 1]
         if seq_len_q == 1:
           # Decode step: attend to all filled cache slots (0..end_index
           # inclusive, since Attention.block writes the new token before

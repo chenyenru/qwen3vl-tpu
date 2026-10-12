@@ -215,6 +215,47 @@ def completion_microbatch_loss_scales(
   return (weights / total).tolist()
 
 
+def compute_view(model: model_lib.Qwen3VL) -> model_lib.Qwen3VL:
+  """Return ``model`` with float32 parameters cast to bfloat16 for compute.
+
+  With fp32 master weights the optimizer updates fp32 parameters while the
+  forward/backward runs in bfloat16 exactly as with bf16 parameters. The cast
+  is differentiable, so gradients reach the fp32 parameters as float32. A
+  bf16 model is returned unchanged.
+  """
+  graphdef, params, rest = nnx.split(model, nnx.Param, ...)
+  if not any(
+      getattr(leaf, 'dtype', None) == jnp.float32
+      for leaf in jax.tree.leaves(params)
+  ):
+    return model
+  params = jax.tree.map(
+      lambda leaf: leaf.astype(jnp.bfloat16)
+      if getattr(leaf, 'dtype', None) == jnp.float32 else leaf,
+      params,
+  )
+  return nnx.merge(graphdef, params, rest)
+
+
+def require_master_dtype(
+    model: model_lib.Qwen3VL, optimizer: Any, master_weights_dtype: str
+) -> None:
+  """Fail if floating parameters or optimizer moments differ from the master dtype."""
+  expected = jnp.dtype(master_weights_dtype)
+  leaves = jax.tree.leaves(nnx.state(model, nnx.Param))
+  leaves += jax.tree.leaves(nnx.state(optimizer, nnx.OptState)) if hasattr(nnx, 'OptState') else []
+  bad = sorted({
+      str(leaf.dtype) for leaf in leaves
+      if hasattr(leaf, 'dtype') and jnp.issubdtype(leaf.dtype, jnp.floating)
+      and leaf.dtype != expected
+  })
+  if bad:
+    raise RuntimeError(
+        f'Restored floating state has dtypes {bad}, expected {expected.name} '
+        '(training.master_weights_dtype); refusing to train with mismatched precision.'
+    )
+
+
 def grpo_loss_fn(
     model: model_lib.Qwen3VL,
     input_tokens: jax.Array,
@@ -305,7 +346,7 @@ def _train_step_impl(
 ):
   def loss_only(current_model):
     return grpo_loss_fn(
-        current_model,
+        compute_view(current_model),
         input_tokens,
         positions,
         pixel_values,
@@ -360,7 +401,7 @@ def _completion_grad_step_impl(
 ):
   def loss_only(current_model):
     return grpo_loss_fn(
-        current_model,
+        compute_view(current_model),
         input_tokens,
         positions,
         pixel_values,
@@ -471,6 +512,7 @@ gradient_norm = nnx.jit(_gradient_norm_impl)
 def _logps_step_impl(
     model, input_tokens, positions, pixel_values, vision_grid, padding_mask
 ):
+  model = compute_view(model)
   logits, _ = model(
       input_tokens,
       positions,
@@ -498,6 +540,7 @@ def _entropy_step_impl(
     padding_mask,
     completion_mask,
 ):
+  model = compute_view(model)
   logits, _ = model(
       input_tokens,
       positions,

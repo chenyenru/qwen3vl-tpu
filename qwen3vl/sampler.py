@@ -53,6 +53,7 @@ import jax.numpy as jnp
 import numpy as np
 from transformers import AutoProcessor
 from qwen3vl import model as model_lib
+from qwen3vl import paged_decode
 from qwen3vl import params as params_lib
 from qwen3vl.utils import encode_batch
 from qwen3vl.utils import load_processor
@@ -921,10 +922,19 @@ class Qwen3VLSampler:
         max_new_tokens=max_new_tokens,
         total_sampling_steps=total_sampling_steps,
     )
+    # The paged decode kernel runs under shard_map, which needs the host-local
+    # rollout mesh (as prefill does); the dense path keeps its original
+    # mesh-free compilation.
+    decode_mesh_context = (
+        jax.set_mesh(self._prefill_mesh)
+        if paged_decode.ENABLED and self._prefill_mesh is not None
+        else contextlib.nullcontext()
+    )
     try:
-      state = self._compiled_decode_fn(
-          self._flattened_model_state, state, eos_ids
-      )
+      with decode_mesh_context:
+        state = self._compiled_decode_fn(
+            self._flattened_model_state, state, eos_ids
+        )
       _block_until_ready(state.token_buffer)
     finally:
       stop_decode_heartbeat()

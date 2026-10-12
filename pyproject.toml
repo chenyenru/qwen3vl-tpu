@@ -17,6 +17,8 @@ dependencies = [
   "jaxtyping",
   "loguru",
   "math-verify==0.9.0",
+  "mathruler",
+  "pylatexenc",
   "numpy",
   "optax",
   "orbax-checkpoint",

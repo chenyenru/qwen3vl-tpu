@@ -180,6 +180,10 @@ class RolloutSettings:
   temperature: float = 1.0
   top_p: float | None = 0.95
   top_k: int | None = None
+  # Dynamic sampling: generate this many prompt rounds (each prompts_per_process
+  # prompts) per rollout and keep prompts_per_process groups, preferring groups
+  # with non-zero reward variance. 1 disables it.
+  dynamic_sampling_rounds: int = 1
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -198,6 +202,13 @@ class TrainingSettings:
   advantage_epsilon: float = 1e-4
   kl_coefficient: float = 0.04
   loss_aggregation: str = 'sequence-mean-token-mean'
+  # Actor parameter / optimizer-state dtype. 'float32' keeps fp32 master
+  # weights (forward/backward still run on a bf16 cast); 'bfloat16' updates
+  # bf16 parameters in place, where updates below half a bf16 spacing vanish.
+  master_weights_dtype: str = 'bfloat16'
+  # Geo3K training reward: correct only with exactly one \boxed{} (held-out
+  # evaluation is unaffected).
+  geo3k_single_boxed: bool = False
   reward_alpha: float = 0.2
   dapo_overlong_buffer_length: int = 0
   dapo_overlong_buffer_penalty: float = 1.0
@@ -380,6 +391,8 @@ _FLAT_PATHS = {
     'advantage_epsilon': ('training', 'advantage_epsilon'),
     'kl_coeff': ('training', 'kl_coefficient'),
     'loss_agg_mode': ('training', 'loss_aggregation'),
+    'master_weights_dtype': ('training', 'master_weights_dtype'),
+    'geo3k_single_boxed': ('training', 'geo3k_single_boxed'),
     'reward_alpha': ('training', 'reward_alpha'),
     'dapo_overlong_buffer_length': ('training', 'dapo_overlong_buffer_length'),
     'dapo_overlong_buffer_penalty': ('training', 'dapo_overlong_buffer_penalty'),
@@ -390,6 +403,7 @@ _FLAT_PATHS = {
     'completion_micro_batch_size': ('training', 'completion_micro_batch_size'),
     'data_shuffle_seed': ('data', 'shuffle_seed'),
     'rollout_batch_size': ('rollout', 'batch_size'),
+    'dynamic_sampling_rounds': ('rollout', 'dynamic_sampling_rounds'),
     'forced_vision_length': ('vision', 'forced_length'),
     'forced_vision_windows': ('vision', 'forced_windows'),
     'forced_vision_hw': ('vision', 'forced_hw'),
@@ -456,6 +470,8 @@ _LEGACY_ENV_NAMES = {
     'advantage_epsilon': 'QWEN3VL_ADVANTAGE_EPSILON',
     'kl_coeff': 'QWEN3VL_KL_COEFF',
     'loss_agg_mode': 'QWEN3VL_LOSS_AGG_MODE',
+    'master_weights_dtype': 'QWEN3VL_MASTER_WEIGHTS_DTYPE',
+    'geo3k_single_boxed': 'QWEN3VL_GEO3K_SINGLE_BOXED',
     'reward_alpha': 'QWEN3VL_REWARD_ALPHA',
     'dapo_overlong_buffer_length': 'QWEN3VL_DAPO_OVERLONG_BUFFER_LENGTH',
     'dapo_overlong_buffer_penalty': 'QWEN3VL_DAPO_OVERLONG_BUFFER_PENALTY',
@@ -464,6 +480,7 @@ _LEGACY_ENV_NAMES = {
     'completion_micro_batch_size': 'QWEN3VL_ACTOR_TRAIN_COMPLETION_MICRO_BATCH_SIZE',
     'data_shuffle_seed': 'QWEN3VL_DATA_SHUFFLE_SEED',
     'rollout_batch_size': 'QWEN3VL_ROLLOUT_BATCH_SIZE',
+    'dynamic_sampling_rounds': 'QWEN3VL_DYNAMIC_SAMPLING_ROUNDS',
     'forced_vision_length': 'QWEN3VL_FORCED_VISION_LENGTH',
     'forced_vision_windows': 'QWEN3VL_FORCED_VISION_WINDOWS',
     'forced_vision_hw': 'QWEN3VL_FORCED_VISION_HW',
@@ -714,6 +731,9 @@ class TrainerConfig:
             'temperature': float(env.get('QWEN3VL_TEMPERATURE', '1.0')),
             'top_p': optional_float('QWEN3VL_TOP_P', '0.95'),
             'top_k': _optional_int(env, 'QWEN3VL_TOP_K'),
+            'dynamic_sampling_rounds': int(
+                env.get('QWEN3VL_DYNAMIC_SAMPLING_ROUNDS', '1')
+            ),
         },
         'training': {
             'iterations': int(env.get('QWEN3VL_NUM_ITERATIONS', '1')),
@@ -737,6 +757,10 @@ class TrainerConfig:
             'loss_aggregation': env.get(
                 'QWEN3VL_LOSS_AGG_MODE', 'sequence-mean-token-mean'
             ),
+            'master_weights_dtype': env.get(
+                'QWEN3VL_MASTER_WEIGHTS_DTYPE', 'bfloat16'
+            ),
+            'geo3k_single_boxed': _bool(env, 'QWEN3VL_GEO3K_SINGLE_BOXED'),
             'reward_alpha': float(env.get('QWEN3VL_REWARD_ALPHA', '0.2')),
             'dapo_overlong_buffer_length': int(
                 env.get('QWEN3VL_DAPO_OVERLONG_BUFFER_LENGTH', '0')
@@ -833,7 +857,7 @@ class TrainerConfig:
       raise ValueError(
           'model.decoder_attention must be xla or splash-position-gqa-v1'
       )
-    if self.dataset_task not in {'chartqa', 'chartqapro', 'vero_chart_ocr'}:
+    if self.dataset_task not in {'chartqa', 'chartqapro', 'vero_chart_ocr', 'geo3k'}:
       raise ValueError(f'unsupported dataset task: {self.dataset_task}')
     if self.train_epochs < 1:
       raise ValueError('data.train_epochs must be positive')
@@ -845,6 +869,8 @@ class TrainerConfig:
       raise ValueError('data.shuffle_seed must be an unsigned 32-bit integer')
     if self.num_generations < 2 or min(self.num_prompts, self.max_steps) < 1:
       raise ValueError('invalid prompt, generation, or step count')
+    if self.dynamic_sampling_rounds < 1:
+      raise ValueError('rollout.dynamic_sampling_rounds must be at least 1')
     needed = self.rollout_prompt_len + self.max_new_tokens
     if self.max_seq_len < needed or self.rollout_cache_size < needed:
       raise ValueError('sequence or rollout cache is too short')
@@ -853,6 +879,8 @@ class TrainerConfig:
       raise ValueError('train sequence buckets must be sorted and unique')
     if buckets[-1] != self.max_seq_len:
       raise ValueError('final train sequence bucket must equal max_seq_len')
+    if self.master_weights_dtype not in ('bfloat16', 'float32'):
+      raise ValueError('training.master_weights_dtype must be bfloat16 or float32')
     if self.loss_agg_mode not in SUPPORTED_LOSS_AGG_MODES:
       raise ValueError(f'unsupported loss aggregation: {self.loss_agg_mode}')
     if not 0 <= self.reward_alpha <= 1:

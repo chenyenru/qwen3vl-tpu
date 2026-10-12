@@ -23,6 +23,7 @@ from transformers import AutoProcessor
 from qwen3vl import model as model_lib
 from qwen3vl.grpo.config import TrainerConfig
 from qwen3vl.reward_fn import chartqa as chartqa_reward
+from qwen3vl.reward_fn import geo3k as geo3k_reward
 from qwen3vl.reward_fn import vero as vero_reward
 from qwen3vl.utils import EncodedBatch, encode_batch
 from qwen3vl.utils import normalize_image_rows
@@ -125,6 +126,27 @@ def _decode_image(value: Any) -> Image.Image:
   if isinstance(value, dict) and value.get('bytes') is not None:
     return Image.open(BytesIO(bytes(value['bytes']))).convert('RGB')
   raise TypeError(f'Unsupported image value: {type(value)!r}.')
+
+
+class PrepareGeo3K(grain.MapTransform):
+  """Read raw hiyouga/geometry3k without mixing train and test splits."""
+
+  def map(self, element: dict[str, Any]) -> dict[str, Any]:
+    images = element['images']
+    if len(images) != 1:
+      raise ValueError('Geo3K trainer currently requires one image per problem')
+    prepared = {
+        'image': _decode_image(images[0]),
+        'question': (
+            _IMAGE_MARKER_RE.sub('', str(element['problem']), count=1).strip()
+            + ' ' + geo3k_reward.INSTRUCTION
+        ),
+        'label': [str(element['answer'])],
+    }
+    for key in ('sample_weight', 'source_index', 'epoch'):
+      if key in element:
+        prepared[key] = element[key]
+    return prepared
 
 
 class PrepareVeroChartOCR(grain.MapTransform):
@@ -498,20 +520,34 @@ def dataset_sampling_manifest(
 ) -> dict[str, Any]:
   """Return all fields required to reproduce prompt order after resume."""
   replicated = config.overfit or config.replicate_prompts or process_count == 1
-  if config.dataset_task == 'vero_chart_ocr':
+  if config.dataset_task in {'vero_chart_ocr', 'geo3k'}:
+    geo3k = config.dataset_task == 'geo3k'
+    num_records = (
+        len(_load_hf_dataset(config.dataset_id, config.dataset_split))
+        if geo3k else VERO_CHART_OCR_FREE_RESPONSE_ROWS
+    )
     counts = vero_epoch_schedule_counts(
-        num_records=VERO_CHART_OCR_FREE_RESPONSE_ROWS,
+        num_records=num_records,
         train_epochs=config.train_epochs,
         local_num_prompts=config.num_prompts,
         process_count=process_count,
         replicated=replicated,
     )
-    selection = VERO_SELECTION_SEMANTICS
-    source_rows = VERO_CHART_OCR_TRAIN_ROWS
-    selected_rows = VERO_CHART_OCR_FREE_RESPONSE_ROWS
-    reward_types = '|'.join(sorted(VERO_FREE_RESPONSE_REWARD_TYPES))
-    scorer_semantics = VERO_SCORER_SEMANTICS
-    image_semantics = VERO_IMAGE_SEMANTICS
+    selection = 'all' if geo3k else VERO_SELECTION_SEMANTICS
+    source_rows = num_records if geo3k else VERO_CHART_OCR_TRAIN_ROWS
+    selected_rows = num_records
+    reward_types = (
+        'mathruler-boxed' if geo3k
+        else '|'.join(sorted(VERO_FREE_RESPONSE_REWARD_TYPES))
+    )
+    scorer_semantics = (
+        'verl-geo3k-mathruler-boxed-format-v1' if geo3k
+        else VERO_SCORER_SEMANTICS
+    )
+    image_semantics = (
+        'processor-aspect-ratio-area-cap-v1' if geo3k
+        else VERO_IMAGE_SEMANTICS
+    )
     target_real_samples = counts['real_samples']
     target_global_batch = counts['global_batch']
     target_rollouts = counts['rollouts']
@@ -596,9 +632,13 @@ def dataset_sampling_manifest(
 
 
 def create_dataset(config: TrainerConfig) -> grain.DataLoader:
-  """Create a process-sharded, deterministic ChartQA/ChartQAPro stream."""
-  if config.dataset_task == 'vero_chart_ocr':
-    hf_ds = _load_vero_chart_ocr_dataset(
+  """Create a deterministic prompt stream for the selected dataset task."""
+  if config.dataset_task in {'vero_chart_ocr', 'geo3k'}:
+    loader = (
+        _load_hf_dataset if config.dataset_task == 'geo3k'
+        else _load_vero_chart_ocr_dataset
+    )
+    hf_ds = loader(
         config.dataset_id, config.dataset_split
     )
     replicated = (
@@ -645,7 +685,10 @@ def create_dataset(config: TrainerConfig) -> grain.DataLoader:
             shard_options=grain.NoSharding(),
             shuffle=False,
         ),
-        operations=[PrepareVeroChartOCR()],
+        operations=[
+            PrepareGeo3K() if config.dataset_task == 'geo3k'
+            else PrepareVeroChartOCR()
+        ],
         worker_count=0,
     )
 
@@ -733,10 +776,17 @@ def score_completions(
     reward_documents: Sequence[dict[str, Any]] | None = None,
     reward_types: Sequence[str] | None = None,
     tolerances: Sequence[float | None] | None = None,
+    geo3k_single_boxed: bool = False,
 ) -> tuple[
     np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
 ]:
-  if dataset_task == 'vero_chart_ocr':
+  if dataset_task == 'geo3k':
+    raw_accuracy, raw_format = geo3k_reward.score(
+        completions, labels, single_boxed=geo3k_single_boxed
+    )
+    raw_answer_rewards = np.asarray(raw_accuracy, dtype=np.float32)
+    raw_format_rewards = np.asarray(raw_format, dtype=np.float32)
+  elif dataset_task == 'vero_chart_ocr':
     raw_accuracy, raw_format = vero_reward.score(
         completions, labels, reward_types, tolerances
     )

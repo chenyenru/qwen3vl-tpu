@@ -35,6 +35,7 @@ import jaxtyping
 import numpy as np
 from qwen3vl import model as model_lib
 from qwen3vl import sampler as qwen3vl_sampler_lib
+from qwen3vl import vision as vision_lib
 from tunix.rl import reshard
 from tunix.rl import utils
 from tunix.rl.rollout import base_rollout
@@ -131,6 +132,14 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
     if grid.ndim != 2 or grid.shape[1] != 3 or np.any(grid < 1):
       raise ValueError(
           f'Processor returned invalid image_grid_thw {grid.tolist()}.'
+      )
+    window = vision_lib.VISION_WINDOW_MAX
+    if window and int(np.max(grid[:, 1] * grid[:, 2])) > window:
+      # Raised inside the coordinated measurement (generate_in_chunks sends an
+      # invalid sentinel), so every host rejects the chunk together.
+      raise ValueError(
+          f'Vision frame of {int(np.max(grid[:, 1] * grid[:, 2]))} patches exceeds '
+          f'QWEN3VL_VISION_WINDOW_MAX={window}.'
       )
     patches = int(np.sum(np.prod(grid, axis=1, dtype=np.int64)))
     windows = int(np.sum(grid[:, 0])) + 1

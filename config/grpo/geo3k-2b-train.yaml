@@ -1,0 +1,58 @@
+# VERL Geo3K protocol adapted to Qwen3-VL-2B, vanilla JAX, one v6e-8.
+# Train on the 2,101-row train split for 15 epochs. Final rollout padding
+# has zero sample weight. The 601-row test split is never used for training.
+# Unlike VERL's GPU example this uses JAX/Tunix loss implementation and
+# eight-chip batched rollout and single-completion gradient micro-batches. Evaluation
+# cadence is not yet implemented by this trainer.
+model:
+  path: Qwen/Qwen3-VL-2B-Instruct
+  size: 2b
+  decoder_attention: xla
+data:
+  id: hiyouga/geometry3k
+  split: train
+  task: geo3k
+  train_epochs: 15
+  shuffle_seed: 0
+  system_prompt: You are a helpful assistant.
+rollout:
+  engine: vanilla
+  prompts_per_process: 512
+  generations_per_prompt: 5
+  max_new_tokens: 2048
+  prompt_length: 1024
+  cache_size: 3072
+  # Validated with a real optimizer update on all eight v6e chips.
+  batch_size: 8
+  fsdp: true
+  temperature: 1.0
+  top_p: 1.0
+training:
+  iterations: 1
+  max_sequence_length: 3072
+  sequence_buckets: [3072]
+  learning_rate: 1.0e-6
+  kl_coefficient: 0.01
+  reward_alpha: 0.1
+  prompt_micro_batch_size: 128
+  completion_micro_batch_size: 1
+  max_steps: 248
+vision:
+  max_image_size: 512
+  max_image_pixels: 262144
+  # Aggregate padding for eight images (each <=1024 16x16 patches).
+  # Aspect ratio is preserved and padded patches are masked. Actor gradient
+  # micro-batches are bucketed separately at 512/1024 patches by the runner.
+  forced_length: 8192
+  forced_windows: 9
+  forced_hw: 8192
+checkpoint:
+  directory: /tmp/qwen3vl-2b-geo3k/checkpoints
+  every_n_steps: 20
+logging:
+  wandb_enabled: false
+  wandb_project: qwen3vl-2b-geo3k
+  wandb_run_name: vanilla-jax-geo3k-15epochs-seed0
+runtime:
+  run_id: geo3k-2b-vanilla-15epochs-seed0
+  mesh_shape: [1, 8]
