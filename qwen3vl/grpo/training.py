@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -15,6 +16,18 @@ from tunix.rl import common as tunix_common
 
 from qwen3vl import model as model_lib
 from qwen3vl.grpo.config import SUPPORTED_LOSS_AGG_MODES, TrainerConfig
+
+# QWEN3VL_GRAD_SHARDING=param constrains every micro-step gradient (and so the
+# donated accumulator) to its parameter's own partition spec. Unconstrained,
+# XLA keeps the gradient tree replicated over fsdp: each micro-step then
+# all-reduces full bf16 weight gradients and adds them into an fsdp-replicated
+# fp32 accumulator (2026-10-12 profile). Sharded, the reduction can be a
+# reduce-scatter. Same sums; the reduction order may differ.
+GRAD_SHARDING = os.environ.get('QWEN3VL_GRAD_SHARDING', '')
+if GRAD_SHARDING not in ('', 'param'):
+  raise ValueError(
+      f'QWEN3VL_GRAD_SHARDING must be unset or "param", got {GRAD_SHARDING!r}'
+  )
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -471,6 +484,13 @@ def _completion_grad_accumulate_step_impl(
   scaled_grads = jax.tree.map(
       lambda gradient: gradient * loss_scale, grads
   )
+  if GRAD_SHARDING == 'param':
+    specs = nnx.get_partition_spec(nnx.state(model, nnx.Param))
+    scaled_grads = jax.tree.map(
+        lambda gradient, spec: model_lib.shard(gradient, tuple(spec)),
+        scaled_grads,
+        specs,
+    )
   if gradient_accumulator is None:
     return loss, aux, scaled_grads
   return loss, aux, jax.tree.map(

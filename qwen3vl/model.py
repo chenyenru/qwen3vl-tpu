@@ -43,6 +43,13 @@ if CAUSAL_MASK_MODE not in ('index', 'position'):
   raise ValueError(f'QWEN3VL_CAUSAL_MASK must be index or position; got {CAUSAL_MASK_MODE!r}')
 
 # Dense KV-cache write strategy (see Attention.attend_projected).
+# QWEN3VL_LOGITS_F32=1: LM-head einsum emits float32 logits. With bf16 output
+# the logits are rounded to bf16 (step 0.125 at |logit| 16-32) unless XLA
+# happens to fuse the contraction with the later f32 log-softmax: it does for
+# completion micro-batch 1 but not for 2, where per-token logps then differ
+# from an fp32 forward by ~0.06 on average (2026-10-12, analysis/mb2-check).
+LOGITS_F32 = os.environ.get('QWEN3VL_LOGITS_F32') == '1'
+
 KV_WRITE_MODE = os.environ.get('QWEN3VL_KV_WRITE', 'per_row')
 if KV_WRITE_MODE not in ('per_row', 'shared', 'shared_cond'):
   raise ValueError(f'QWEN3VL_KV_WRITE must be per_row, shared or shared_cond; got {KV_WRITE_MODE!r}')
@@ -1301,11 +1308,17 @@ class Qwen3VL(BackendMappingMixin, nnx.Module):
       embedding = shard(
           self.embedder.input_embedding, (vocab_axis, None)
       )
-      logits = jnp.einsum('BTD,VD->BTV', x, embedding)
+      logits = jnp.einsum(
+          'BTD,VD->BTV', x, embedding,
+          preferred_element_type=jnp.float32 if LOGITS_F32 else None,
+      )
     else:
       vocab_axis = self.config.shd_config.emb_dv[1]
       lm_head_weight = shard(self.lm_head.w, (None, vocab_axis))
-      logits = jnp.einsum('BTD,DV->BTV', x, lm_head_weight)
+      logits = jnp.einsum(
+          'BTD,DV->BTV', x, lm_head_weight,
+          preferred_element_type=jnp.float32 if LOGITS_F32 else None,
+      )
     return shard(logits, (batch_axis, None, vocab_axis))
 
   def __call__(

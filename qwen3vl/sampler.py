@@ -42,7 +42,7 @@ import logging
 import os
 import threading
 import time
-from typing import Optional
+from typing import Any, Optional
 
 import flax
 from flax import nnx
@@ -314,6 +314,19 @@ def _trim_generated_row(
       terminated = True
       break
   return generated_tokens[:cut], terminated, cut
+
+
+def _host_buffers(state: _SamplingState):
+  """(token_buffer, token_valid_mask, sampled_logprobs_buffer|None) on host."""
+  return (
+      np.array(state.token_buffer),
+      np.array(state.token_valid_mask, dtype=bool),
+      (
+          np.array(state.sampled_logprobs_buffer)
+          if state.sampled_logprobs_buffer is not None
+          else None
+      ),
+  )
 
 
 def _stop_token_mask(
@@ -783,6 +796,37 @@ class Qwen3VLSampler:
     silent deaths after ~1-10 min. Set to a value large enough to cover
     every prompt + image-pad token count in the batch.
     """
+    pending = self._start_generation(
+        prompts=prompts, max_new_tokens=max_new_tokens, images=images,
+        temperature=temperature, top_p=top_p, top_k=top_k,
+        eos_tokens=eos_tokens, forbidden_tokens=forbidden_tokens, seed=seed,
+        row_seeds=row_seeds, forced_prompt_length=forced_prompt_length,
+        forced_vision_length=forced_vision_length,
+        forced_vision_windows=forced_vision_windows,
+        forced_vision_hw=forced_vision_hw, return_logprobs=return_logprobs,
+    )
+    state = self._decode_to_end(pending)
+    return self._finish_generation(pending, *_host_buffers(state))
+
+  def _start_generation(
+      self,
+      prompts: str | Sequence[str],
+      max_new_tokens: int = 100,
+      images=None,
+      temperature: float = 1.0,
+      top_p: Optional[float] = None,
+      top_k: Optional[int] = None,
+      eos_tokens: Sequence[int] | None = None,
+      forbidden_tokens: Sequence[int] | None = None,
+      seed: int = 0,
+      row_seeds: Sequence[int] | None = None,
+      forced_prompt_length: int | None = None,
+      forced_vision_length: int | None = None,
+      forced_vision_windows: int | None = None,
+      forced_vision_hw: int | None = None,
+      return_logprobs: bool = False,
+  ) -> dict[str, Any]:
+    """Encode, pad and prefill one batch; returns the pending generation."""
     generate_start = time.perf_counter()
     _log_rollout_stage(
         'generate_with_tokens_start',
@@ -915,6 +959,21 @@ class Qwen3VLSampler:
         include_sampled_logprobs=return_logprobs,
     )
 
+    return dict(
+        batch=batch, state=state, eos_ids=eos_ids, seq_len=seq_len,
+        max_new_tokens=max_new_tokens,
+        total_sampling_steps=total_sampling_steps,
+        generate_start=generate_start,
+    )
+
+  def _decode_to_end(self, pending: dict[str, Any]) -> _SamplingState:
+    """Run the compiled decode loop of one pending generation to the end."""
+    state = pending['state']
+    eos_ids = pending['eos_ids']
+    seq_len = pending['seq_len']
+    max_new_tokens = pending['max_new_tokens']
+    total_sampling_steps = pending['total_sampling_steps']
+    generate_start = pending['generate_start']
     stop_decode_heartbeat = _start_rollout_heartbeat(
         'decode_jit_execute',
         generate_start,
@@ -945,13 +1004,20 @@ class Qwen3VLSampler:
         max_new_tokens=max_new_tokens,
     )
 
-    token_buffer_np = np.array(state.token_buffer)
-    sampled_logprobs_buffer_np = (
-        np.array(state.sampled_logprobs_buffer)
-        if state.sampled_logprobs_buffer is not None
-        else None
-    )
-    token_valid_mask_np = np.array(state.token_valid_mask, dtype=bool)
+    return state
+
+  def _finish_generation(
+      self,
+      pending: dict[str, Any],
+      token_buffer_np: np.ndarray,
+      token_valid_mask_np: np.ndarray,
+      sampled_logprobs_buffer_np: np.ndarray | None,
+  ) -> dict[str, Any]:
+    """Trim every row at its stop token and decode the completion texts."""
+    batch = pending['batch']
+    eos_ids = pending['eos_ids']
+    seq_len = pending['seq_len']
+    generate_start = pending['generate_start']
     eos_set = set(np.array(eos_ids).tolist())
 
     texts: list[str] = []
@@ -991,6 +1057,194 @@ class Qwen3VLSampler:
     }
     _log_rollout_stage('generate_with_tokens_done', generate_start)
     return result
+
+  # ------------------------------------------------------------------
+  # Grouped decode: survivors of several batches share one batch
+  # ------------------------------------------------------------------
+
+  def _decode_until_fn(
+      self,
+      params: statelib.State,
+      state: _SamplingState,
+      eos_ids: jax.Array,
+      bound: jax.Array,
+  ) -> _SamplingState:
+    """The decode loop, stopped at decoding_step == bound (a traced scalar)."""
+
+    def cond(s: _SamplingState) -> jnp.ndarray:
+      return (
+          (s.decoding_step < s.total_sampling_steps - 1)
+          & jnp.any(~s.done)
+          & (s.decoding_step < bound)
+      )
+
+    def step(s: _SamplingState) -> _SamplingState:
+      return self._decode_step(params, s, eos_ids)
+
+    return jax.lax.while_loop(cond, step, state)
+
+  def _merge_states(
+      self,
+      into: _SamplingState,
+      other: _SamplingState,
+      take: np.ndarray,
+      src: np.ndarray,
+  ) -> _SamplingState:
+    """``into`` with row i replaced by row src[i] of ``other`` where take[i].
+
+    One small program per array (each KV-cache layer separately): the arrays
+    are batch-sharded over the local chips, so a row gather all-gathers its
+    operand, which for the whole cache tree at once needs ~68 GB per chip.
+    Each output keeps its input's sharding and reuses its (donated) buffer.
+    """
+    take = jnp.asarray(take)
+    src = jnp.asarray(src, jnp.int32)
+    cache = self.__dict__.setdefault('_merge_pick_fns', {})
+
+    def pick(a, b):
+      if a is None:
+        return None
+      key = (a.sharding, a.ndim)
+      if key not in cache:
+        def fn(a, b, take, src):
+          mask = take.reshape((-1,) + (1,) * (a.ndim - 1))
+          return jnp.where(mask, jnp.take(b, src, axis=0), a)
+        cache[key] = jax.jit(fn, donate_argnums=(0,), out_shardings=a.sharding)
+      return cache[key](a, b, take, src)
+
+    return into.replace(
+        token_buffer=pick(into.token_buffer, other.token_buffer),
+        token_valid_mask=pick(into.token_valid_mask, other.token_valid_mask),
+        next_position=pick(into.next_position, other.next_position),
+        cache=jax.tree.map(pick, into.cache, other.cache),
+        done=pick(into.done, other.done),
+        sampled_logprobs_buffer=pick(
+            into.sampled_logprobs_buffer, other.sampled_logprobs_buffer
+        ),
+        seed=pick(into.seed, other.seed),
+    )
+
+  def _decode_group(
+      self,
+      states: list[_SamplingState],
+      eos_ids: jax.Array,
+      segment_steps: int = 256,
+  ) -> tuple[dict[tuple[int, int], tuple[Any, ...]], int, int]:
+    """Decode equal-shape states jointly; returns per-(state, row) host buffers.
+
+    The result maps (state index, row) to that row's (token_buffer,
+    token_valid_mask, sampled_logprobs|None) host rows, plus the merge count
+    and the last decode step.
+    """
+    batch_size = states[0].token_buffer.shape[0]
+    total = states[0].total_sampling_steps
+    if any(s.seed.ndim != 2 for s in states):
+      raise ValueError('Grouped decode needs per-row sampling keys.')
+    if not hasattr(self, '_compiled_decode_until_fn'):
+      self._compiled_decode_until_fn = jax.jit(self._decode_until_fn)
+    # live: [state, owners]; owners[row] = (state index, row) or None (filler).
+    live = [
+        [state, [(g, row) for row in range(batch_size)]]
+        for g, state in enumerate(states)
+    ]
+    states.clear()  # live owns the device states (and their KV caches) now
+    final: dict[tuple[int, int], tuple[Any, ...]] = {}
+    merges = 0
+
+    def harvest(state, owners, rows):
+      buffers = _host_buffers(state)
+      for row in rows:
+        if owners[row] is not None:
+          final[owners[row]] = tuple(
+              None if b is None else b[row] for b in buffers
+          )
+
+    step = int(live[0][0].decoding_step)
+    while live:
+      bound = jnp.int32(min(step + segment_steps, total - 1))
+      for entry in live:
+        entry[0] = self._compiled_decode_until_fn(
+            self._flattened_model_state, entry[0], eos_ids, bound
+        )
+      step = int(bound)
+      still = []
+      for state, owners in live:
+        done = np.asarray(state.done)
+        if done.all() or int(state.decoding_step) >= total - 1:
+          harvest(state, owners, range(batch_size))
+        else:
+          still.append([state, owners])
+      live = still
+      while len(live) >= 2:
+        live.sort(key=lambda entry: int(np.sum(~np.asarray(entry[0].done))))
+        (a, a_owners), (b, b_owners) = live[0], live[1]
+        a_done, b_done = np.asarray(a.done), np.asarray(b.done)
+        free = [i for i in range(batch_size) if a_done[i]]
+        moving = [i for i in range(batch_size) if not b_done[i]]
+        if len(moving) > len(free):
+          break
+        # a's finished slots receive b's unfinished rows.
+        take = np.zeros(batch_size, bool)
+        src = np.zeros(batch_size, np.int32)
+        merged_owners = [
+            None if a_done[i] else a_owners[i] for i in range(batch_size)
+        ]
+        for slot, row in zip(free, moving):
+          take[slot], src[slot] = True, row
+          merged_owners[slot] = b_owners[row]
+        harvest(a, a_owners, free)
+        harvest(b, b_owners, [i for i in range(batch_size) if b_done[i]])
+        merged = self._merge_states(a, b, take, src)
+        del a, b
+        live = [[merged, merged_owners]] + live[2:]
+        merges += 1
+    return final, merges, step
+
+  def generate_group_with_tokens(
+      self,
+      requests: Sequence[dict[str, Any]],
+      segment_steps: int = 256,
+  ) -> list[dict[str, Any]]:
+    """generate_with_tokens for several equal-shape batches, decoded jointly.
+
+    Every batch is prefilled, then all batches decode in lockstep segments of
+    ``segment_steps``. Whenever two live batches together hold at most one
+    batch of unfinished rows, those rows continue as one batch (they share
+    the cache cursor, so the shared KV write still applies) and the other
+    batch's decode work disappears. Each request needs ``row_seeds``: with
+    per-row keys a row's samples do not depend on which rows share its batch,
+    so the result equals generating each request alone with the same seeds.
+    """
+    if not requests:
+      return []
+    if any(r.get('row_seeds') is None for r in requests):
+      raise ValueError('Grouped decode needs row_seeds for every request.')
+    group_start = time.perf_counter()
+    pendings = [self._start_generation(**r) for r in requests]
+    first = pendings[0]
+    batch_size = first['state'].token_buffer.shape[0]
+    for p in pendings[1:]:
+      if (p['state'].token_buffer.shape != first['state'].token_buffer.shape
+          or p['seq_len'] != first['seq_len']
+          or p['state'].logits_buffer is not None):
+        raise ValueError('Grouped decode needs equal-shape batches.')
+    eos_ids = first['eos_ids']
+    states = [p.pop('state') for p in pendings]
+    final, merges, step = self._decode_group(states, eos_ids, segment_steps)
+    _log_rollout_stage(
+        'group_decode_done', group_start, batches=len(requests),
+        merges=merges, last_step=step,
+    )
+    results = []
+    for g, p in enumerate(pendings):
+      rows = [final[(g, row)] for row in range(batch_size)]
+      results.append(self._finish_generation(
+          p,
+          np.stack([r[0] for r in rows]),
+          np.stack([r[1] for r in rows]),
+          None if rows[0][2] is None else np.stack([r[2] for r in rows]),
+      ))
+    return results
 
   def __call__(
       self,

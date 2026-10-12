@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import itertools
 import json
 import logging
@@ -24,6 +25,68 @@ from qwen3vl.grpo import training
 from qwen3vl.utils import resolve_model_dir
 from tunix.sft.utils import show_hbm_usage
 
+# Per-micro-step wall-clock timestamps on every host (diagnostic, off by default):
+# QWEN3VL_MICRO_TIMING=1 appends one JSON line per optimizer update to
+# $QWEN3VL_MICRO_TIMING_DIR/micro-timing-<process>.jsonl.
+MICRO_TIMING = os.environ.get('QWEN3VL_MICRO_TIMING') == '1'
+# QWEN3VL_GC=update: keep Python's cyclic GC out of the optimizer updates.
+# Each host tracks ~3.1M objects, so a full collection takes ~1.5 s; hosts
+# collect at the same micro-steps and every pause delays the whole SPMD step
+# (~38 s per ~111 s update, 2026-10-12). Even a frozen-heap collection of a
+# few ms costs ~0.47 s when it lands in a micro-step's dispatch window. So
+# once per rollout step, before the updates: collect, freeze the survivors and
+# disable automatic GC until the updates end. Unfreezing first means cycles
+# that died since the last rollout step are still reclaimed.
+GC_MODE = os.environ.get('QWEN3VL_GC', '')
+if GC_MODE not in ('', 'update'):
+  raise ValueError(f'QWEN3VL_GC must be unset or "update", got {GC_MODE!r}')
+
+
+@jax.jit
+def _accumulate_objective(logical_loss, logical_aux, micro_loss, micro_aux,
+                          loss_scale):
+  """Loss/metric bookkeeping for one micro-step as a single SPMD program.
+
+  Done eagerly, each ``+``/``*`` on these global arrays was its own multi-host
+  program (~37 per micro-step; 2026-10-12 profile). Same arithmetic.
+  """
+  return (
+      logical_loss + micro_loss * loss_scale,
+      tracking.merge_objective_aux(logical_aux, micro_aux, loss_scale),
+  )
+
+
+def _completion_micro_specs(
+    lo: int,
+    hi: int,
+    micro_batch_size: int,
+    lengths: Sequence[int],
+    *,
+    sort_by_length: bool,
+) -> list[list[int]]:
+  """Rows of each completion micro-batch of the logical batch [lo, hi).
+
+  With ``sort_by_length`` and micro-batches of more than one row, rows of
+  similar length are paired (longest first) so a multi-row micro-batch pads
+  little; any partition of a logical batch gives the same summed gradient.
+  Then equal-sized micro-batches are ordered longest-first: hosts step through
+  micro-batches in lockstep and each step pads to the longest sequence across
+  hosts, so aligning similar lengths lets shorter buckets apply. Partial tails
+  keep their place so every host has the same micro-batch size schedule. The
+  update sums weighted micro-batch gradients, so order only affects
+  floating-point summation order. Micro-batch 1 gives the original order.
+  """
+  rows = list(range(lo, hi))
+  if sort_by_length and micro_batch_size > 1:
+    rows.sort(key=lambda row: (-lengths[row], row))
+  specs = [
+      rows[start:start + micro_batch_size]
+      for start in range(0, len(rows), micro_batch_size)
+  ]
+  if sort_by_length and len({len(spec) for spec in specs}) == 1:
+    specs.sort(key=lambda spec: (-max(lengths[row] for row in spec), spec[0]))
+  return specs
+
 logging.basicConfig(level=logging.INFO)
 logging.getLogger().setLevel(logging.INFO)
 logger = logging.getLogger(__name__)
@@ -41,7 +104,21 @@ def _global_actor_model_inputs(
   """Build the global FSDP text inputs for one process-local micro-batch."""
   pixel_values = encoded.pixel_values
   vision_grid = encoded.vision_grid
-  if vision_padding_target is not None:
+  per_row = (
+      vision_padding_target is not None
+      and np.asarray(vision_grid.row_token_counts).size > 1
+  )
+  if per_row:
+    # Completion micro-batch > 1: the target is a per-row shape.
+    pixel_values, vision_grid = runtime_lib.vision_lib.pad_vision_rows(
+        pixel_values,
+        vision_grid,
+        target_patches=vision_padding_target[0],
+        target_windows=vision_padding_target[1],
+        target_hw=vision_padding_target[2],
+        spatial_merge_size=2,
+    )
+  elif vision_padding_target is not None:
     pixel_values, vision_grid = runtime_lib.vision_lib.pad_vision_inputs(
         pixel_values,
         vision_grid,
@@ -55,6 +132,7 @@ def _global_actor_model_inputs(
       vision_grid,
       spatial_merge_size=2,
       dtype=jnp.bfloat16,
+      owned=per_row,
   )
   return {
       'input_tokens': runtime_lib.make_process_global_array(
@@ -457,6 +535,14 @@ def main(argv: Sequence[str] | None = None):
     if total_updates >= MAX_STEPS:
       break
     outer_step_start = time.perf_counter()
+    if GC_MODE == 'update':
+      hbm = [d.memory_stats() or {} for d in jax.local_devices()]
+      logger.info(
+          '[step %d] hbm before rollout: in_use_gib=%.2f peak_gib=%.2f',
+          step,
+          max(m.get('bytes_in_use', 0) for m in hbm) / 2**30,
+          max(m.get('peak_bytes_in_use', 0) for m in hbm) / 2**30,
+      )
     # 1. Sample NUM_PROMPTS prompts on each process (or reuse the fixed
     # batch when running in overfit mode).
     if fixed_batch is not None:
@@ -791,21 +877,13 @@ def main(argv: Sequence[str] | None = None):
     logical_micro_specs = []
     for i in range(num_splits):
       lo, hi = i * mini_bs, (i + 1) * mini_bs
-      specs = []
-      for micro_lo in range(lo, hi, completion_micro_batch_size):
-        micro_hi = min(micro_lo + completion_micro_batch_size, hi)
-        specs.append((micro_lo, micro_hi))
-      if (os.environ.get('QWEN3VL_SORT_MICRO_BY_LENGTH', '0') == '1'
-          and len({hi_ - lo_ for lo_, hi_ in specs}) == 1):
-        # Only equal-sized micro-batches are reordered, so every host keeps the
-        # same micro-batch size schedule (partial tails stay in place).
-        # Hosts step through micro-batches in lockstep and each step pads to the
-        # longest sequence across hosts. Ordering every host's micro-batches
-        # longest-first aligns similar lengths and lets shorter buckets apply.
-        # The update sums weighted micro-batch gradients, so order only affects
-        # floating-point summation order.
-        specs.sort(key=lambda spec: (
-            -max(len(t) for t in rollout_out.tokens[spec[0]:spec[1]]), spec[0]))
+      specs = _completion_micro_specs(
+          lo, hi, completion_micro_batch_size,
+          [len(tokens) for tokens in rollout_out.tokens],
+          sort_by_length=(
+              os.environ.get('QWEN3VL_SORT_MICRO_BY_LENGTH', '0') == '1'
+          ),
+      )
       logical_micro_specs.append(specs)
 
     flat_micro_specs = [
@@ -814,10 +892,9 @@ def main(argv: Sequence[str] | None = None):
     prompt_sequence_length = int(rollout_prompt_tokens_np.shape[1])
     local_required_lengths = tuple(
         prompt_sequence_length + max(
-            len(tokens)
-            for tokens in rollout_out.tokens[micro_lo:micro_hi]
+            len(rollout_out.tokens[row]) for row in spec
         )
-        for micro_lo, micro_hi in flat_micro_specs
+        for spec in flat_micro_specs
     )
     (
         global_required_lengths,
@@ -827,15 +904,14 @@ def main(argv: Sequence[str] | None = None):
     )
     local_sequence_token_counts = tuple(
         int(np.sum(
-            rollout_prompt_tokens_np[micro_lo:micro_hi] != pad_id
+            rollout_prompt_tokens_np[spec] != pad_id
         )) + sum(
-            len(tokens)
-            for tokens in rollout_out.tokens[micro_lo:micro_hi]
+            len(rollout_out.tokens[row]) for row in spec
         )
-        for micro_lo, micro_hi in flat_micro_specs
+        for spec in flat_micro_specs
     )
     sequence_micro_batch_sizes = tuple(
-        micro_hi - micro_lo for micro_lo, micro_hi in flat_micro_specs
+        len(spec) for spec in flat_micro_specs
     )
     local_allocated_sequence_tokens = sum(
         batch_size * bucket
@@ -868,35 +944,35 @@ def main(argv: Sequence[str] | None = None):
     flat_bucket_index = 0
     for specs in logical_micro_specs:
       micro_chunks = []
-      for micro_lo, micro_hi in specs:
+      for spec in specs:
         sequence_bucket = selected_sequence_buckets[flat_bucket_index]
         global_required_length = global_required_lengths[flat_bucket_index]
         flat_bucket_index += 1
         encoded = data_lib.build_exact_trajectory(
             processor,
-            prompt_strs[micro_lo:micro_hi],
-            images[micro_lo:micro_hi],
-            rollout_prompt_tokens_np[micro_lo:micro_hi],
-            rollout_out.tokens[micro_lo:micro_hi],
+            [prompt_strs[row] for row in spec],
+            [images[row] for row in spec],
+            rollout_prompt_tokens_np[spec],
+            [rollout_out.tokens[row] for row in spec],
             vcfg=config.vision_config,
             max_seq_len=sequence_bucket,
         )
         micro_chunks.append({
             'encoded': encoded,
             'advantages': np.asarray(
-                advantages_np[micro_lo:micro_hi], dtype=np.float32
+                advantages_np[spec], dtype=np.float32
             ),
-            'prompt_index': micro_lo // NUM_GENERATIONS,
+            'prompt_index': spec[0] // NUM_GENERATIONS,
             'sequence_bucket': sequence_bucket,
             'global_required_sequence_length': global_required_length,
         })
         micro_chunks[-1]['sampled_old_logps'] = (
             data_lib.validate_and_align_behavior_logps(
-                rollout_out.tokens[micro_lo:micro_hi],
+                [rollout_out.tokens[row] for row in spec],
                 (
                     None
                     if rollout_out.logprobs is None
-                    else rollout_out.logprobs[micro_lo:micro_hi]
+                    else [rollout_out.logprobs[row] for row in spec]
                 ),
                 encoded.completion_mask,
             )
@@ -1026,6 +1102,17 @@ def main(argv: Sequence[str] | None = None):
         'completion_count': 0.0,
     }
     reached_update_limit = False
+    if GC_MODE == 'update':
+      gc_start = time.perf_counter()
+      gc.unfreeze()
+      gc.collect()
+      gc.freeze()
+      gc.disable()
+      logger.info(
+          '[step %d] gc: collected and froze %d objects in %.2f s; '
+          'automatic GC off for the updates',
+          step, gc.get_freeze_count(), time.perf_counter() - gc_start,
+      )
     local_train_start = time.perf_counter()
     with mesh:
       iteration_chunks = []
@@ -1050,7 +1137,13 @@ def main(argv: Sequence[str] | None = None):
         logical_loss = jnp.asarray(0.0, dtype=jnp.float32)
         logical_aux = None
         logical_grads = None
+        micro_times = [] if MICRO_TIMING else None
         for micro in c['micro_chunks']:
+          if MICRO_TIMING:
+            now = time.time()
+            if micro_times:
+              micro_times[-1].append(now)  # previous micro-step ends here
+            micro_times.append([now])  # [start, inputs, dispatched, merged, end]
           e = micro['encoded']
           common_kwargs = {
               **_global_actor_model_inputs(
@@ -1086,6 +1179,8 @@ def main(argv: Sequence[str] | None = None):
                 np.asarray(e.completion_mask).shape[0]
             )
           loss_scale = micro['loss_scale']
+          if MICRO_TIMING:
+            micro_times[-1].append(time.time())
           micro_loss, micro_aux, logical_grads = (
               training.completion_grad_accumulate_step(
                   model,
@@ -1102,19 +1197,32 @@ def main(argv: Sequence[str] | None = None):
                   log_metrics=(WANDB_ENABLED or ROLLOUT_ENGINE == 'vanilla'),
               )
           )
-          logical_loss = logical_loss + micro_loss * loss_scale
-          logical_aux = tracking.merge_objective_aux(
-              logical_aux, micro_aux, loss_scale
+          if MICRO_TIMING:
+            micro_times[-1].append(time.time())
+          logical_loss, logical_aux = _accumulate_objective(
+              logical_loss, logical_aux, micro_loss, micro_aux, loss_scale
           )
+          if MICRO_TIMING:
+            micro_times[-1].append(time.time())
           if os.environ.get('QWEN3VL_DEBUG_NONFINITE') == '1':
             # Diagnostic (off by default): find the first non-finite micro-step.
             # Each micro-step is one global computation (one row per host), so
             # every host logs its own row's details before raising.
-            probe = {'loss': float(np.asarray(micro_loss))}
-            for key in ('logp_mean', 'metric_logp_min', 'metric_logp_max',
-                        'metric_ratio_min', 'metric_ratio_max', 'kl'):
-              if key in micro_aux:
-                probe[key] = float(np.asarray(micro_aux[key]))
+            probe_keys = [
+                key for key in ('logp_mean', 'metric_logp_min',
+                                'metric_logp_max', 'metric_ratio_min',
+                                'metric_ratio_max', 'kl')
+                if key in micro_aux
+            ]
+            # One device-to-host transfer instead of one per value.
+            fetched = jax.device_get(
+                [micro_loss] + [micro_aux[key] for key in probe_keys]
+            )
+            probe = {'loss': float(fetched[0])}
+            probe.update(
+                (key, float(value))
+                for key, value in zip(probe_keys, fetched[1:])
+            )
             if not all(np.isfinite(v) for v in probe.values()):
               logger.error('[debug_nonfinite] probe=%s chunk=%d micro_id=%d proc=%d/%d',
                            json.dumps(probe), int(chunk_idx),
@@ -1153,6 +1261,8 @@ def main(argv: Sequence[str] | None = None):
               raise FloatingPointError(
                   'debug: non-finite micro-step ' + json.dumps(probe)
               )
+        if MICRO_TIMING and micro_times:
+          micro_times[-1].append(time.time())
         last_loss = logical_loss
         aux = logical_aux
         if ROLLOUT_ENGINE == 'vanilla':
@@ -1176,7 +1286,12 @@ def main(argv: Sequence[str] | None = None):
                   'ratio_max': float(aux['metric_ratio_max']),
               },
           )
+        if MICRO_TIMING:
+          update_checked_at = time.time()
         gnorm = training.apply_completion_grads(model, optimizer, logical_grads)
+        # Drop the accumulated gradient tree now; otherwise the last update's
+        # tree stays alive through the next rollout.
+        logical_grads = None
         # The AdamW transformation uses the LR at the current update count.
         last_lr = float(lr_fn(total_updates))
         total_updates += 1
@@ -1190,6 +1305,20 @@ def main(argv: Sequence[str] | None = None):
             chunk_idx + 1,
             len(chunks),
         )
+        if MICRO_TIMING:
+          timing_dir = Path(os.environ.get('QWEN3VL_MICRO_TIMING_DIR', '/tmp'))
+          timing_dir.mkdir(parents=True, exist_ok=True)
+          with (timing_dir / f'micro-timing-{jax.process_index()}.jsonl').open('a') as handle:
+            handle.write(json.dumps({
+                'process': jax.process_index(),
+                'rollout_step': step,
+                'optimizer_step': total_updates,
+                'update_started_at': time.time() - (time.perf_counter() - update_start),
+                'checked_at': update_checked_at,
+                'applied_at': time.time(),
+                'buckets': [m.get('sequence_bucket') for m in c['micro_chunks']],
+                'micro_times': micro_times,
+            }) + '\n')
         if WANDB_ENABLED:
           aux_h = {key: float(value) for key, value in aux.items()}
           token_count = aux_h['metric_token_count']
@@ -1226,6 +1355,16 @@ def main(argv: Sequence[str] | None = None):
           })
           local_train_records.append(record)
     local_train_sec = time.perf_counter() - local_train_start
+    if GC_MODE == 'update':
+      # Cycles created during the updates may hold device buffers; free them
+      # before the next rollout needs the HBM (only unfrozen objects scanned).
+      gc_start = time.perf_counter()
+      gc.collect()
+      gc.enable()
+      logger.info(
+          '[step %d] gc: post-update collect %.2f s; automatic GC on',
+          step, time.perf_counter() - gc_start,
+      )
     global_train_records = None
     gathered_metrics = None
     if WANDB_ENABLED:

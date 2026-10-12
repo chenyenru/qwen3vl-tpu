@@ -220,6 +220,34 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
           f'prompts ({len(prompts)}).'
       )
 
+    logger.info(
+        '[rollout] proc=%d stage=sampler_generate_start images=%s '
+        'elapsed_sec=%.2f',
+        jax.process_index(),
+        images is not None,
+        time.perf_counter() - rollout_start,
+    )
+    out = self._sampler.generate_with_tokens(**self._sampler_kwargs(
+        prompts, rollout_config, images, row_seeds,
+        self._active_vision_padding_target,
+    ))
+    logger.info(
+        '[rollout] proc=%d stage=sampler_generate_done elapsed_sec=%.2f',
+        jax.process_index(),
+        time.perf_counter() - rollout_start,
+    )
+
+    return self._to_output(out, rollout_config, rollout_start)
+
+  def _sampler_kwargs(
+      self,
+      prompts: list[str],
+      rollout_config: base_rollout.RolloutConfig,
+      images: Sequence[Any] | None,
+      row_seeds: Sequence[int] | None,
+      vision_target: tuple[int, int, int] | None,
+  ) -> dict[str, Any]:
+    """Keyword arguments of Qwen3VLSampler.generate_with_tokens for one batch."""
     top_p = rollout_config.top_p
     top_k = rollout_config.top_k
     # Match common inference APIs: top_k <= 0 means unrestricted sampling.
@@ -233,18 +261,9 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
       top_k = None
 
     seed_int = self.effective_seed(rollout_config.seed)
-
-    logger.info(
-        '[rollout] proc=%d stage=sampler_generate_start images=%s '
-        'elapsed_sec=%.2f',
-        jax.process_index(),
-        images is not None,
-        time.perf_counter() - rollout_start,
-    )
-    vision_target = self._active_vision_padding_target
     if vision_target is None:
       vision_target = self.vision_hard_caps
-    out = self._sampler.generate_with_tokens(
+    return dict(
         prompts=prompts,
         max_new_tokens=rollout_config.max_tokens_to_generate,
         images=list(images) if images is not None else None,
@@ -271,12 +290,14 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
             vision_target[2] if vision_target is not None else None
         ),
     )
-    logger.info(
-        '[rollout] proc=%d stage=sampler_generate_done elapsed_sec=%.2f',
-        jax.process_index(),
-        time.perf_counter() - rollout_start,
-    )
 
+  def _to_output(
+      self,
+      out: dict[str, Any],
+      rollout_config: base_rollout.RolloutConfig,
+      rollout_start: float,
+  ) -> 'Qwen3VLRolloutOutput':
+    """Sampler result -> RolloutOutput with prompts left-padded to max length."""
     target_prompt_len = rollout_config.max_prompt_length
     prompt_tokens = out['prompt_tokens']
     logger.info(
@@ -316,6 +337,50 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
         prompt_seq_len=int(prompt_tokens.shape[1]),
         terminated=list(out['completion_terminated']),
     )
+
+  def generate_group(
+      self,
+      requests: Sequence[dict[str, Any]],
+  ) -> list['Qwen3VLRolloutOutput']:
+    """Generate several equal-shape batches with one grouped decode.
+
+    Each request: prompts, rollout_config, images, row_seeds (required) and
+    vision_target. See Qwen3VLSampler.generate_group_with_tokens.
+    """
+    if self._parameters_released:
+      raise RuntimeError(
+          'Vanilla rollout parameters were released for actor training. '
+          'Call sync_from_actor() before the next generation.'
+      )
+    rollout_start = time.perf_counter()
+    for r in requests:
+      if r.get('row_seeds') is None or len(r['row_seeds']) != len(r['prompts']):
+        raise ValueError('Grouped generation needs one row seed per prompt.')
+      if r.get('images') is not None and len(r['images']) != len(r['prompts']):
+        raise ValueError('Number of images must match number of prompts.')
+    outs = self._sampler.generate_group_with_tokens([
+        self._sampler_kwargs(
+            r['prompts'], r['rollout_config'], r.get('images'),
+            r['row_seeds'], r.get('vision_target'),
+        )
+        for r in requests
+    ])
+    return [
+        self._to_output(out, r['rollout_config'], rollout_start)
+        for out, r in zip(outs, requests)
+    ]
+
+  def row_seeds(self, seed: Any, count: int) -> list[int]:
+    """Distinct per-row sampler seeds derived from this process's chunk seed."""
+    base = self.effective_seed(seed)
+    return [
+        int.from_bytes(
+            hashlib.sha256(f'qwen3vl-row:{base}:{row}'.encode('utf-8')).digest()[:4],
+            byteorder='little',
+            signed=False,
+        )
+        for row in range(count)
+    ]
 
   def effective_seed(self, seed: Any) -> int:
     """Return the exact process-local integer seed used by the sampler."""

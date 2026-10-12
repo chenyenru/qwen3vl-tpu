@@ -861,6 +861,134 @@ def pad_vision_inputs(
   )
 
 
+def split_vision_rows(
+    pixel_values: "np.ndarray | jax.Array",
+    data: VisionGridData,
+    *,
+    spatial_merge_size: int,
+) -> "list[tuple[np.ndarray, VisionGridData]]":
+  """Split flat multi-row vision inputs into one flat input per text row.
+
+  Each row's result equals ``compute_grid_data`` on that row's own images:
+  cos/sin, the bilinear pos-embed indices/weights and the pixels are per-image
+  and only sliced; ``cu_seqlens`` and ``pos_embed_gather`` are rebased to the
+  row. Requires one temporal frame per image (total_hw == total_patches), as
+  the owner packing does.
+  """
+  pixels = np.asarray(pixel_values)
+  counts = np.asarray(data.row_token_counts, dtype=np.int64)
+  unit = int(spatial_merge_size) ** 2
+  patch_counts = counts * unit
+  total = int(pixels.shape[0])
+  if counts.ndim != 1 or int(patch_counts.sum()) != total:
+    raise ValueError(
+        'Row split needs unpadded flat inputs whose patches equal the row '
+        f'token counts: patches={total} rows={(counts * unit).tolist()}.'
+    )
+  idx = np.asarray(data.pos_embed_idx)
+  if idx.shape[1] != total:
+    raise ValueError(
+        'Row split requires one temporal frame per image (total_hw == '
+        f'total_patches); got hw={idx.shape[1]} patches={total}.'
+    )
+  cu = np.asarray(data.cu_seqlens)
+  cos, sin = np.asarray(data.cos), np.asarray(data.sin)
+  wts = np.asarray(data.pos_embed_weights)
+  gather = np.asarray(data.pos_embed_gather)
+  rows = []
+  start = 0
+  for row, width in enumerate(patch_counts.tolist()):
+    end = start + int(width)
+    if start not in cu or end not in cu:
+      raise ValueError(
+          f'Row {row} patches [{start}, {end}) do not align with the '
+          f'attention windows {cu.tolist()}.'
+      )
+    row_cu = cu[(cu >= start) & (cu <= end)] - start
+    row_gather = gather[start:end] - start
+    if row_gather.size and (row_gather.min() < 0 or row_gather.max() >= width):
+      raise ValueError(f'Row {row} pos-embed gather leaves its own image.')
+    rows.append((
+        pixels[start:end],
+        VisionGridData(
+            cos=cos[start:end],
+            sin=sin[start:end],
+            cu_seqlens=row_cu.astype(cu.dtype),
+            pos_embed_idx=idx[:, start:end],
+            pos_embed_weights=wts[:, start:end],
+            pos_embed_gather=row_gather.astype(gather.dtype),
+            row_token_counts=np.asarray([counts[row]], dtype=np.int32),
+        ),
+    ))
+    start = end
+  return rows
+
+
+def row_vision_shapes(
+    pixel_values: "np.ndarray | jax.Array",
+    data: VisionGridData,
+    *,
+    spatial_merge_size: int,
+) -> tuple[int, int, int]:
+  """Largest per-row (patches, cu_seqlens length, hw) of a multi-row input."""
+  rows = split_vision_rows(
+      pixel_values, data, spatial_merge_size=spatial_merge_size
+  )
+  return tuple(
+      max(values) for values in zip(*(
+          (int(p.shape[0]), int(g.cu_seqlens.shape[0]),
+           int(g.pos_embed_idx.shape[1]))
+          for p, g in rows
+      ))
+  )
+
+
+def pad_vision_rows(
+    pixel_values: "np.ndarray | jax.Array",
+    data: VisionGridData,
+    *,
+    target_patches: int,
+    target_windows: int,
+    target_hw: int,
+    spatial_merge_size: int,
+) -> "tuple[np.ndarray, VisionGridData]":
+  """Pad every text row's vision input to one per-row shape and stack them.
+
+  Returns row-owned host arrays with a leading owner axis (the layout
+  ``with_row_owner_axis`` produces): pixels/cos/sin/pos_embed_gather
+  [rows, target_patches, ...], cu_seqlens [rows, target_windows + 1],
+  pos_embed_idx/weights [rows, 4, target_hw]. Each row is padded exactly like
+  ``pad_vision_inputs`` pads a one-row micro-batch, so its pad patches sit in
+  their own attention window and its real patches see the same windows as
+  with micro-batch 1. The model's per-row feature alignment drops each row's
+  pad tail.
+  """
+  padded = [
+      pad_vision_inputs(
+          pixels, grid,
+          target_patches=target_patches,
+          target_windows=target_windows,
+          target_hw=target_hw,
+      )
+      for pixels, grid in split_vision_rows(
+          pixel_values, data, spatial_merge_size=spatial_merge_size
+      )
+  ]
+  stack = lambda values: np.stack([np.asarray(v) for v in values])
+  grids = [grid for _, grid in padded]
+  return stack(p for p, _ in padded), VisionGridData(
+      cos=stack(g.cos for g in grids),
+      sin=stack(g.sin for g in grids),
+      cu_seqlens=stack(g.cu_seqlens for g in grids),
+      pos_embed_idx=stack(g.pos_embed_idx for g in grids),
+      pos_embed_weights=stack(g.pos_embed_weights for g in grids),
+      pos_embed_gather=stack(g.pos_embed_gather for g in grids),
+      row_token_counts=np.concatenate(
+          [np.asarray(g.row_token_counts, dtype=np.int32) for g in grids]
+      ),
+  )
+
+
 @dataclasses.dataclass
 class VisionModelConfig:
   hidden_size: int

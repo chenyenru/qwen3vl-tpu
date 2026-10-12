@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import copy
 import os
 from pathlib import Path
 import socket
@@ -34,6 +35,13 @@ from qwen3vl.utils import load_processor
 logger = logging.getLogger(__name__)
 
 _QWEN_STOP_TOKEN_IDS = (151643, 151645)
+# QWEN3VL_DECODE_GROUP=<n> (unset/1 = off): decode the rollout chunks in groups
+# of n with one grouped decode (Qwen3VLSampler.generate_group_with_tokens):
+# once two chunks' unfinished rows fit in one batch they continue together.
+# Rows then use per-row sampling keys (rollout.row_seeds), so a row's samples
+# do not depend on which rows share its batch; this changes the random stream
+# relative to the per-chunk shared key, not the sampling distribution.
+DECODE_GROUP = int(os.environ.get('QWEN3VL_DECODE_GROUP', '1') or 1)
 ACTOR_VISION_PADDING_SEMANTICS = (
     'per-rollout-global-max-power-of-two-buckets-v1'
 )
@@ -47,6 +55,13 @@ ACTOR_VISION_PATCH_BUCKETS = (
     16384,
     32768,
     65536,
+)
+# QWEN3VL_ACTOR_VISION_MIN_PATCHES=<n>: drop patch/hw buckets below n. Each new
+# (sequence bucket x vision bucket) pair costs a ~110 s XLA compile per
+# process; Geo3K images are <= 1024 patches and only ~2% need 512, so one
+# 1024 bucket avoids those compiles. Pad patches sit in their own window.
+ACTOR_VISION_MIN_PATCHES = int(
+    os.environ.get('QWEN3VL_ACTOR_VISION_MIN_PATCHES', '0') or 0
 )
 
 
@@ -334,13 +349,21 @@ def make_process_global_vision_inputs(
     *,
     spatial_merge_size: int,
     dtype: Any | None = None,
+    owned: bool = False,
 ) -> tuple[jax.Array, vision_lib.VisionGridData]:
-  """Construct process-global row-owned pixels and vision-grid metadata."""
-  owned_pixels, owned_grid = vision_lib.with_row_owner_axis(
-      pixel_values,
-      vision_grid,
-      spatial_merge_size=spatial_merge_size,
-  )
+  """Construct process-global row-owned pixels and vision-grid metadata.
+
+  ``owned=True`` takes inputs that already carry the leading owner axis
+  (``vision.pad_vision_rows``) instead of flat ones.
+  """
+  if owned:
+    owned_pixels, owned_grid = pixel_values, vision_grid
+  else:
+    owned_pixels, owned_grid = vision_lib.with_row_owner_axis(
+        pixel_values,
+        vision_grid,
+        spatial_merge_size=spatial_merge_size,
+    )
   return (
       make_process_global_array(
           mesh,
@@ -405,7 +428,10 @@ def resolve_actor_vision_padding_targets(
     )
   if not patch_buckets or any(value < 1 for value in patch_buckets):
     raise ValueError('Actor vision patch buckets must be positive.')
-  buckets = tuple(sorted(set(int(value) for value in patch_buckets)))
+  buckets = tuple(sorted(
+      set(int(value) for value in patch_buckets
+          if int(value) >= ACTOR_VISION_MIN_PATCHES)
+  ))
   maxima = shapes.max(axis=0)
   hard_caps = np.asarray(
       [max_patches, max_windows, max_hw], dtype=np.int64
@@ -473,6 +499,14 @@ def resolve_process_actor_vision_targets(
           'VERO actor row token counts do not match their raw patches: '
           f'{owner_token_count}*{unit} != {pixels.shape[0]}.'
       )
+    if counts.size > 1:
+      # Multi-row micro-batches are padded per row (vision.pad_vision_rows),
+      # so their target is the largest single row's shape. Every host has the
+      # same micro-batch sizes, so the gathered entries mean the same thing.
+      local_shapes.append(vision_lib.row_vision_shapes(
+          pixels, grid, spatial_merge_size=spatial_merge_size
+      ))
+      continue
     local_shapes.append((
         int(pixels.shape[0]),
         int(np.asarray(grid.cu_seqlens).shape[0]),
@@ -797,53 +831,81 @@ def generate_in_chunks(
   has_logprobs = True
   has_terminated = True
   prompt_seq_len = None
-  for index in range(num_splits):
-    lo, hi = index * chunk_size, (index + 1) * chunk_size
-    rollout_config.seed = base_seed * 1000 + index
+  group = DECODE_GROUP if (
+      DECODE_GROUP > 1
+      and num_splits % DECODE_GROUP == 0
+      and hasattr(rollout, 'generate_group')
+  ) else 1
+  for first_index in range(0, num_splits, group):
+    indices = range(first_index, first_index + group)
     started = time.perf_counter()
-    logger.info(
-        '[step %d] rollout chunk %d/%d start proc=%d range=[%d,%d\) '
-        'prompts=%d seed=%s',
-        step, index + 1, num_splits, jax.process_index(), lo, hi, hi - lo,
-        rollout_config.seed,
-    )
-    if vision_targets is not None:
-      set_vision_padding_target(vision_targets[index])
-    output = rollout.generate(
-        prompts=prompt_texts[lo:hi],
-        rollout_config=rollout_config,
-        images=images[lo:hi],
-    )
-    elapsed_sec = time.perf_counter() - started
-    logger.info(
-        '[step %d] rollout chunk %d/%d done proc=%d range=[%d,%d\) '
-        'elapsed_sec=%.2f prompt_seq_len=%s completions=%d',
-        step, index + 1, num_splits, jax.process_index(), lo, hi,
-        elapsed_sec,
-        getattr(output, 'prompt_seq_len', None),
-        len(getattr(output, 'text', ()) or ()),
-    )
-    if progress_callback is not None:
-      progress_callback(index + 1, num_splits, elapsed_sec)
-    texts.extend(output.text)
-    tokens.extend(output.tokens)
-    if output.logprobs is None:
-      has_logprobs = False
-    else:
-      logprobs.extend(output.logprobs)
-    output_terminated = getattr(output, 'terminated', None)
-    if output_terminated is None:
-      has_terminated = False
-    else:
-      terminated.extend(output_terminated)
-    prompt_token_chunks.append(output.left_padded_prompt_tokens)
-    if prompt_seq_len is None:
-      prompt_seq_len = output.prompt_seq_len
-    elif prompt_seq_len != output.prompt_seq_len:
-      raise RuntimeError(
-          'rollout sub-batch prompt_seq_len mismatch: '
-          f'{prompt_seq_len} versus {output.prompt_seq_len}.'
+    for index in indices:
+      lo, hi = index * chunk_size, (index + 1) * chunk_size
+      logger.info(
+          '[step %d] rollout chunk %d/%d start proc=%d range=[%d,%d\) '
+          'prompts=%d seed=%s',
+          step, index + 1, num_splits, jax.process_index(), lo, hi, hi - lo,
+          base_seed * 1000 + index,
       )
+    if group == 1:
+      index = first_index
+      lo, hi = index * chunk_size, (index + 1) * chunk_size
+      rollout_config.seed = base_seed * 1000 + index
+      if vision_targets is not None:
+        set_vision_padding_target(vision_targets[index])
+      outputs = [rollout.generate(
+          prompts=prompt_texts[lo:hi],
+          rollout_config=rollout_config,
+          images=images[lo:hi],
+      )]
+    else:
+      requests = []
+      for index in indices:
+        lo, hi = index * chunk_size, (index + 1) * chunk_size
+        chunk_config = copy.copy(rollout_config)
+        chunk_config.seed = base_seed * 1000 + index
+        requests.append(dict(
+            prompts=prompt_texts[lo:hi],
+            rollout_config=chunk_config,
+            images=images[lo:hi],
+            row_seeds=rollout.row_seeds(chunk_config.seed, hi - lo),
+            vision_target=(
+                vision_targets[index] if vision_targets is not None else None
+            ),
+        ))
+      outputs = rollout.generate_group(requests)
+    elapsed_sec = time.perf_counter() - started
+    for index, output in zip(indices, outputs):
+      lo, hi = index * chunk_size, (index + 1) * chunk_size
+      logger.info(
+          '[step %d] rollout chunk %d/%d done proc=%d range=[%d,%d\) '
+          'elapsed_sec=%.2f prompt_seq_len=%s completions=%d',
+          step, index + 1, num_splits, jax.process_index(), lo, hi,
+          elapsed_sec,
+          getattr(output, 'prompt_seq_len', None),
+          len(getattr(output, 'text', ()) or ()),
+      )
+      if progress_callback is not None:
+        progress_callback(index + 1, num_splits, elapsed_sec / group)
+      texts.extend(output.text)
+      tokens.extend(output.tokens)
+      if output.logprobs is None:
+        has_logprobs = False
+      else:
+        logprobs.extend(output.logprobs)
+      output_terminated = getattr(output, 'terminated', None)
+      if output_terminated is None:
+        has_terminated = False
+      else:
+        terminated.extend(output_terminated)
+      prompt_token_chunks.append(output.left_padded_prompt_tokens)
+      if prompt_seq_len is None:
+        prompt_seq_len = output.prompt_seq_len
+      elif prompt_seq_len != output.prompt_seq_len:
+        raise RuntimeError(
+            'rollout sub-batch prompt_seq_len mismatch: '
+            f'{prompt_seq_len} versus {output.prompt_seq_len}.'
+        )
   rollout_config.seed = base_seed
   return qwen3vl_vanilla_rollout.Qwen3VLRolloutOutput(
       text=texts,
