@@ -32,3 +32,12 @@ def test_jitted_bookkeeping_matches_eager() -> None:
   for key in eager_aux:
     np.testing.assert_allclose(np.asarray(jit_aux[key]), np.asarray(eager_aux[key]),
                                rtol=1e-6, atol=1e-7, err_msg=key)
+
+
+def test_alias_mean_is_loss_scale_weighted_from_the_first_micro_batch() -> None:
+  # Every micro-batch has ratio 1 and the scales sum to 1, so the weighted alias must be 1 (was 2 - 1/N).
+  scales = [0.25, 0.25, 0.25, 0.25]
+  aux = None
+  for scale in scales:
+    aux = tracking.merge_objective_aux(aux, {'ratio_mean': jnp.asarray(1.0, jnp.float32)}, jnp.asarray(scale))
+  np.testing.assert_allclose(float(aux['ratio_mean']), 1.0, rtol=1e-6)

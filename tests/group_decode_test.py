@@ -108,3 +108,33 @@ def test_grouped_decode_rejects_shared_key() -> None:
   state = _prefill(s, 0, eos_ids).replace(seed=jax.random.PRNGKey(0))
   with pytest.raises(ValueError, match='per-row'):
     s._decode_group([state, state], eos_ids, 4)
+
+
+def test_three_batches_merge_twice_and_every_row_is_harvested_once() -> None:
+  s = _tiny_sampler()
+  found = False
+  for eos in ([5, 9], [5, 9, 17], [5]):
+    for offset in range(0, 45, 3):
+      merges, _ = _check(s, 3, eos, 4, offset=offset, batch=4)
+      if merges >= 2:
+        found = True
+        break
+    if found:
+      break
+  assert found, 'no seed produced a merge chain'
+
+
+def test_final_holds_every_row_exactly_once() -> None:
+  s = _tiny_sampler()
+  eos_ids = jnp.asarray([5], jnp.int32)
+  final, _, _ = s._decode_group([_prefill(s, g, eos_ids, 8) for g in range(3)], eos_ids, 4)
+  assert sorted(final) == [(g, r) for g in range(3) for r in range(8)]
+
+
+def test_grouped_decode_rejects_paged_decode(monkeypatch) -> None:
+  s = _tiny_sampler()
+  eos_ids = jnp.asarray([-1], jnp.int32)
+  states = [_prefill(s, 0, eos_ids), _prefill(s, 1, eos_ids)]
+  monkeypatch.setattr(sampler.paged_decode, 'ENABLED', True)
+  with pytest.raises(ValueError, match='dense KV cache'):
+    s._decode_group(states, eos_ids, 4)

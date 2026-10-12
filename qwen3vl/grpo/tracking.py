@@ -282,7 +282,13 @@ def merge_objective_aux(
   if accumulated is None:
     result = {}
     for key, value in current.items():
-      result[key] = value * loss_scale if key in WEIGHTED_AUX_KEYS else value
+      unscaled = (
+          key in ADDITIVE_AUX_KEYS or key in MIN_AUX_KEYS
+          or key in MAX_AUX_KEYS
+      )
+      # Aliases are loss-scale weighted like on every later micro-batch (the
+      # first one used to enter unweighted).
+      result[key] = value if unscaled else value * loss_scale
     return result
   result = dict(accumulated)
   for key, value in current.items():

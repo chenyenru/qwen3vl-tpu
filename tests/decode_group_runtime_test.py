@@ -101,3 +101,12 @@ def test_generate_in_chunks_falls_back_when_group_does_not_divide(monkeypatch) -
   cfg.seed = 1
   runtime.generate_in_chunks(rollout, [f'p{i}' for i in range(8)], [None] * 8, cfg, 4, 1)
   assert [c[0] for c in rollout.calls] == ['generate'] * 4
+
+
+def test_unapplied_group_flag_is_logged(monkeypatch, caplog) -> None:
+  monkeypatch.setattr(runtime, 'DECODE_GROUP', 3)
+  cfg = base_rollout.RolloutConfig(max_tokens_to_generate=4, max_prompt_length=3)
+  cfg.seed = 1
+  with caplog.at_level('WARNING'):
+    runtime.generate_in_chunks(_ChunkRollout(), [f'p{i}' for i in range(8)], [None] * 8, cfg, 4, 1)
+  assert 'QWEN3VL_DECODE_GROUP=3 not applied' in caplog.text

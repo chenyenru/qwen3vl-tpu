@@ -1140,6 +1140,11 @@ class Qwen3VLSampler:
     total = states[0].total_sampling_steps
     if any(s.seed.ndim != 2 for s in states):
       raise ValueError('Grouped decode needs per-row sampling keys.')
+    if paged_decode.ENABLED:
+      raise ValueError(
+          'Grouped decode supports the dense KV cache only (paged decode needs '
+          'its shard_map mesh and has a different cache layout).'
+      )
     if not hasattr(self, '_compiled_decode_until_fn'):
       self._compiled_decode_until_fn = jax.jit(self._decode_until_fn)
     # live: [state, owners]; owners[row] = (state index, row) or None (filler).
@@ -1174,7 +1179,11 @@ class Qwen3VLSampler:
           harvest(state, owners, range(batch_size))
         else:
           still.append([state, owners])
-      live = still
+      # Rebind without keeping aliases: `still` and the loop variables would
+      # otherwise hold a merged-away batch (its whole KV cache) through the
+      # next segment.
+      live, still = still, None
+      state = owners = done = None
       while len(live) >= 2:
         live.sort(key=lambda entry: int(np.sum(~np.asarray(entry[0].done))))
         (a, a_owners), (b, b_owners) = live[0], live[1]
@@ -1223,14 +1232,30 @@ class Qwen3VLSampler:
     pendings = [self._start_generation(**r) for r in requests]
     first = pendings[0]
     batch_size = first['state'].token_buffer.shape[0]
+    statics = lambda st: (st.sampling_mode, st.temperature, st.top_p,
+                          st.top_k, st.forbidden_token_ids)
     for p in pendings[1:]:
       if (p['state'].token_buffer.shape != first['state'].token_buffer.shape
           or p['seq_len'] != first['seq_len']
           or p['state'].logits_buffer is not None):
         raise ValueError('Grouped decode needs equal-shape batches.')
+      # Merged rows decode with one stop set and one sampling policy.
+      if (statics(p['state']) != statics(first['state'])
+          or not np.array_equal(np.asarray(p['eos_ids']),
+                                np.asarray(first['eos_ids']))):
+        raise ValueError(
+            'Grouped decode needs identical stop tokens and sampling settings.'
+        )
     eos_ids = first['eos_ids']
     states = [p.pop('state') for p in pendings]
-    final, merges, step = self._decode_group(states, eos_ids, segment_steps)
+    stop_heartbeat = _start_rollout_heartbeat(
+        'group_decode_jit_execute', group_start, batches=len(requests),
+        seq_len=first['seq_len'], max_new_tokens=first['max_new_tokens'],
+    )
+    try:
+      final, merges, step = self._decode_group(states, eos_ids, segment_steps)
+    finally:
+      stop_heartbeat()
     _log_rollout_stage(
         'group_decode_done', group_start, batches=len(requests),
         merges=merges, last_step=step,

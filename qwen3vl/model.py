@@ -50,6 +50,25 @@ if CAUSAL_MASK_MODE not in ('index', 'position'):
 # from an fp32 forward by ~0.06 on average (2026-10-12, analysis/mb2-check).
 LOGITS_F32 = os.environ.get('QWEN3VL_LOGITS_F32') == '1'
 
+# QWEN3VL_REMAT=block|dots|none: what the decoder's BLOCK rematerialization
+# recomputes in the backward pass. 'block' (default) recomputes the attention
+# and MLP sub-blocks entirely; 'dots' saves the outputs of non-batched matmuls
+# (the projections) and recomputes the rest (attention scores, norms,
+# activations); 'none' saves everything. Same arithmetic, different memory.
+REMAT_MODE = os.environ.get('QWEN3VL_REMAT', 'block')
+if REMAT_MODE not in ('block', 'dots', 'none'):
+  raise ValueError(f'QWEN3VL_REMAT must be block, dots or none; got {REMAT_MODE!r}')
+
+
+def _remat(fn):
+  if REMAT_MODE == 'none':
+    return fn
+  if REMAT_MODE == 'dots':
+    return nnx.remat(
+        fn, policy=jax.checkpoint_policies.dots_with_no_batch_dims_saveable
+    )
+  return nnx.remat(fn)
+
 KV_WRITE_MODE = os.environ.get('QWEN3VL_KV_WRITE', 'per_row')
 if KV_WRITE_MODE not in ('per_row', 'shared', 'shared_cond'):
   raise ValueError(f'QWEN3VL_KV_WRITE must be per_row, shared or shared_cond; got {KV_WRITE_MODE!r}')
@@ -1019,7 +1038,7 @@ class Attention(nnx.Module):
     ):
       # nnx.remat needs to be applied to the unbound function and take self
       # as the first argument.
-      return nnx.remat(self.block.__func__)(
+      return _remat(self.block.__func__)(
           self, x, segment_pos, cache, attn_mask
       )
     # When Splash is selected, JAX 0.9.2 cannot lower shard_map nested inside
@@ -1123,7 +1142,7 @@ class MLP(nnx.Module):
     # the corresponding MLP wrapper, long-sequence GRPO backward programs
     # retain every feed-forward activation across all decoder layers.
     if self.config.remat_config == RematConfig.BLOCK:
-      return nnx.remat(self.block.__func__)(self, x)
+      return _remat(self.block.__func__)(self, x)
     return self.block(x)
 
 
@@ -1193,7 +1212,7 @@ class DecoderLayer(nnx.Module):
       # Q/K/V outputs remain the inputs to Splash's custom VJP, while the
       # normalized [B, T, D] input no longer stays resident for every decoder
       # layer. Splash shard_map itself deliberately remains outside remat.
-      query, key, value = nnx.remat(
+      query, key, value = _remat(
           self.norm_attention_inputs_block.__func__
       )(self, x, segment_pos)
       cache, attn_output = self.attn.attend_projected(
@@ -1219,7 +1238,7 @@ class DecoderLayer(nnx.Module):
       # per decoder layer, which is enough to prevent a second long-sequence
       # gradient from loading beside the donated accumulator. This block is
       # pure dense math and never nests decoder Splash shard_map under remat.
-      outputs = nnx.remat(self.norm_mlp_block.__func__)(self, attn_output)
+      outputs = _remat(self.norm_mlp_block.__func__)(self, attn_output)
     else:
       outputs = self.norm_mlp_block(attn_output)
     outputs = residual + outputs

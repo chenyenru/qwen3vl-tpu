@@ -535,6 +535,9 @@ def main(argv: Sequence[str] | None = None):
     if total_updates >= MAX_STEPS:
       break
     outer_step_start = time.perf_counter()
+    if GC_MODE == 'update' and not gc.isenabled():
+      # Only reachable if an update raised and the loop continued in-process.
+      gc.enable()
     if GC_MODE == 'update':
       hbm = [d.memory_stats() or {} for d in jax.local_devices()]
       logger.info(
@@ -962,7 +965,7 @@ def main(argv: Sequence[str] | None = None):
             'advantages': np.asarray(
                 advantages_np[spec], dtype=np.float32
             ),
-            'prompt_index': spec[0] // NUM_GENERATIONS,
+            'prompt_index': [row // NUM_GENERATIONS for row in spec],
             'sequence_bucket': sequence_bucket,
             'global_required_sequence_length': global_required_length,
         })
@@ -1206,7 +1209,7 @@ def main(argv: Sequence[str] | None = None):
             micro_times[-1].append(time.time())
           if os.environ.get('QWEN3VL_DEBUG_NONFINITE') == '1':
             # Diagnostic (off by default): find the first non-finite micro-step.
-            # Each micro-step is one global computation (one row per host), so
+            # Each micro-step is one global computation (its rows on every host), so
             # every host logs its own row's details before raising.
             probe_keys = [
                 key for key in ('logp_mean', 'metric_logp_min',
@@ -1285,6 +1288,17 @@ def main(argv: Sequence[str] | None = None):
                   'ratio_min': float(aux['metric_ratio_min']),
                   'ratio_max': float(aux['metric_ratio_max']),
               },
+          )
+          # Same host values as the finite gate; the ratio spread measures
+          # rollout-vs-actor logprob agreement for this update.
+          logger.info(
+              '[step %d] update_check update=%d loss=%.6g grad_norm=%.6g '
+              'ratio_mean=%.6f ratio_min=%.6f ratio_max=%.6f',
+              step, total_updates + 1, float(logical_loss),
+              float(preapply_grad_norm),
+              float(aux['metric_ratio_sum'])
+              / max(float(aux['metric_token_count']), 1.0),
+              float(aux['metric_ratio_min']), float(aux['metric_ratio_max']),
           )
         if MICRO_TIMING:
           update_checked_at = time.time()

@@ -836,77 +836,87 @@ def generate_in_chunks(
       and num_splits % DECODE_GROUP == 0
       and hasattr(rollout, 'generate_group')
   ) else 1
-  for first_index in range(0, num_splits, group):
-    indices = range(first_index, first_index + group)
-    started = time.perf_counter()
-    for index in indices:
-      lo, hi = index * chunk_size, (index + 1) * chunk_size
-      logger.info(
-          '[step %d] rollout chunk %d/%d start proc=%d range=[%d,%d\) '
-          'prompts=%d seed=%s',
-          step, index + 1, num_splits, jax.process_index(), lo, hi, hi - lo,
-          base_seed * 1000 + index,
-      )
-    if group == 1:
-      index = first_index
-      lo, hi = index * chunk_size, (index + 1) * chunk_size
-      rollout_config.seed = base_seed * 1000 + index
-      if vision_targets is not None:
-        set_vision_padding_target(vision_targets[index])
-      outputs = [rollout.generate(
-          prompts=prompt_texts[lo:hi],
-          rollout_config=rollout_config,
-          images=images[lo:hi],
-      )]
-    else:
-      requests = []
+  if DECODE_GROUP > 1 and group == 1:
+    # Not silent: the ungrouped path samples with one shared key per chunk, so
+    # the random stream (not the distribution) differs from grouped decode.
+    logger.warning(
+        '[step %d] QWEN3VL_DECODE_GROUP=%d not applied (num_splits=%d, '
+        'generate_group=%s); decoding chunks one by one',
+        step, DECODE_GROUP, num_splits, hasattr(rollout, 'generate_group'),
+    )
+  try:
+    for first_index in range(0, num_splits, group):
+      indices = range(first_index, first_index + group)
+      started = time.perf_counter()
       for index in indices:
         lo, hi = index * chunk_size, (index + 1) * chunk_size
-        chunk_config = copy.copy(rollout_config)
-        chunk_config.seed = base_seed * 1000 + index
-        requests.append(dict(
-            prompts=prompt_texts[lo:hi],
-            rollout_config=chunk_config,
-            images=images[lo:hi],
-            row_seeds=rollout.row_seeds(chunk_config.seed, hi - lo),
-            vision_target=(
-                vision_targets[index] if vision_targets is not None else None
-            ),
-        ))
-      outputs = rollout.generate_group(requests)
-    elapsed_sec = time.perf_counter() - started
-    for index, output in zip(indices, outputs):
-      lo, hi = index * chunk_size, (index + 1) * chunk_size
-      logger.info(
-          '[step %d] rollout chunk %d/%d done proc=%d range=[%d,%d\) '
-          'elapsed_sec=%.2f prompt_seq_len=%s completions=%d',
-          step, index + 1, num_splits, jax.process_index(), lo, hi,
-          elapsed_sec,
-          getattr(output, 'prompt_seq_len', None),
-          len(getattr(output, 'text', ()) or ()),
-      )
-      if progress_callback is not None:
-        progress_callback(index + 1, num_splits, elapsed_sec / group)
-      texts.extend(output.text)
-      tokens.extend(output.tokens)
-      if output.logprobs is None:
-        has_logprobs = False
-      else:
-        logprobs.extend(output.logprobs)
-      output_terminated = getattr(output, 'terminated', None)
-      if output_terminated is None:
-        has_terminated = False
-      else:
-        terminated.extend(output_terminated)
-      prompt_token_chunks.append(output.left_padded_prompt_tokens)
-      if prompt_seq_len is None:
-        prompt_seq_len = output.prompt_seq_len
-      elif prompt_seq_len != output.prompt_seq_len:
-        raise RuntimeError(
-            'rollout sub-batch prompt_seq_len mismatch: '
-            f'{prompt_seq_len} versus {output.prompt_seq_len}.'
+        logger.info(
+            '[step %d] rollout chunk %d/%d start proc=%d range=[%d,%d\) '
+            'prompts=%d seed=%s',
+            step, index + 1, num_splits, jax.process_index(), lo, hi, hi - lo,
+            base_seed * 1000 + index,
         )
-  rollout_config.seed = base_seed
+      if group == 1:
+        index = first_index
+        lo, hi = index * chunk_size, (index + 1) * chunk_size
+        rollout_config.seed = base_seed * 1000 + index
+        if vision_targets is not None:
+          set_vision_padding_target(vision_targets[index])
+        outputs = [rollout.generate(
+            prompts=prompt_texts[lo:hi],
+            rollout_config=rollout_config,
+            images=images[lo:hi],
+        )]
+      else:
+        requests = []
+        for index in indices:
+          lo, hi = index * chunk_size, (index + 1) * chunk_size
+          chunk_config = copy.copy(rollout_config)
+          chunk_config.seed = base_seed * 1000 + index
+          requests.append(dict(
+              prompts=prompt_texts[lo:hi],
+              rollout_config=chunk_config,
+              images=images[lo:hi],
+              row_seeds=rollout.row_seeds(chunk_config.seed, hi - lo),
+              vision_target=(
+                  vision_targets[index] if vision_targets is not None else None
+              ),
+          ))
+        outputs = rollout.generate_group(requests)
+      elapsed_sec = time.perf_counter() - started
+      for index, output in zip(indices, outputs):
+        lo, hi = index * chunk_size, (index + 1) * chunk_size
+        logger.info(
+            '[step %d] rollout chunk %d/%d done proc=%d range=[%d,%d\) '
+            'elapsed_sec=%.2f prompt_seq_len=%s completions=%d',
+            step, index + 1, num_splits, jax.process_index(), lo, hi,
+            elapsed_sec,
+            getattr(output, 'prompt_seq_len', None),
+            len(getattr(output, 'text', ()) or ()),
+        )
+        if progress_callback is not None:
+          progress_callback(index + 1, num_splits, elapsed_sec / group)
+        texts.extend(output.text)
+        tokens.extend(output.tokens)
+        if output.logprobs is None:
+          has_logprobs = False
+        else:
+          logprobs.extend(output.logprobs)
+        output_terminated = getattr(output, 'terminated', None)
+        if output_terminated is None:
+          has_terminated = False
+        else:
+          terminated.extend(output_terminated)
+        prompt_token_chunks.append(output.left_padded_prompt_tokens)
+        if prompt_seq_len is None:
+          prompt_seq_len = output.prompt_seq_len
+        elif prompt_seq_len != output.prompt_seq_len:
+          raise RuntimeError(
+              'rollout sub-batch prompt_seq_len mismatch: '
+              f'{prompt_seq_len} versus {output.prompt_seq_len}.'
+          )
+  finally:
+    rollout_config.seed = base_seed
   return qwen3vl_vanilla_rollout.Qwen3VLRolloutOutput(
       text=texts,
       logits=None,
