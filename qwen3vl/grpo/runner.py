@@ -37,6 +37,7 @@ MICRO_TIMING = os.environ.get('QWEN3VL_MICRO_TIMING') == '1'
 # once per rollout step, before the updates: collect, freeze the survivors and
 # disable automatic GC until the updates end. Unfreezing first means cycles
 # that died since the last rollout step are still reclaimed.
+NONFINITE_MODE = os.environ.get('QWEN3VL_DEBUG_NONFINITE', '')
 GC_MODE = os.environ.get('QWEN3VL_GC', '')
 if GC_MODE not in ('', 'update'):
   raise ValueError(f'QWEN3VL_GC must be unset or "update", got {GC_MODE!r}')
@@ -86,6 +87,53 @@ def _completion_micro_specs(
   if sort_by_length and len({len(spec) for spec in specs}) == 1:
     specs.sort(key=lambda spec: (-max(lengths[row] for row in spec), spec[0]))
   return specs
+
+
+def _check_nonfinite_probe(fetched, probe_keys, e, micro, chunk_idx, c):
+  """Raise (after logging this host's row details) if a micro-step probe is non-finite."""
+  probe = {'loss': float(fetched[0])}
+  probe.update(
+      (key, float(value))
+      for key, value in zip(probe_keys, fetched[1:])
+  )
+  if not all(np.isfinite(v) for v in probe.values()):
+    logger.error('[debug_nonfinite] probe=%s chunk=%d micro_id=%d proc=%d/%d',
+                 json.dumps(probe), int(chunk_idx),
+                 next(i for i, m in enumerate(c['micro_chunks']) if m is micro),
+                 jax.process_index(), jax.process_count())
+    try:
+      tokens_np = np.asarray(e.input_tokens)
+      comp = np.asarray(e.completion_mask).astype(bool)
+      comp_tokens = tokens_np[..., :comp.shape[-1]][comp[..., :tokens_np.shape[-1]]]
+      old_np = micro.get('sampled_old_logps')
+      details = dict(
+          micro_index=next(i for i, m in enumerate(c['micro_chunks']) if m is micro),
+          logical_chunk=int(chunk_idx), probe=probe,
+          prompt_index=micro.get('prompt_index'),
+          sequence_bucket=micro.get('sequence_bucket'),
+          vision_padding_target=micro.get('vision_padding_target'),
+          pixel_shape=list(np.shape(e.pixel_values)),
+          input_shape=list(tokens_np.shape),
+          valid_tokens=int(np.asarray(e.input_mask).sum()),
+          completion_tokens=int(comp.sum()),
+          image_pad_total=int((tokens_np == 151655).sum()),
+          image_pad_in_completion=int((comp_tokens == 151655).sum()),
+          vision_markers_in_completion=int(np.isin(
+              comp_tokens, [151652, 151653, 151654, 151655, 151656]
+          ).sum()),
+          max_token=int(tokens_np.max()),
+          advantages=np.asarray(micro['advantages']).tolist(),
+          old_finite=(None if old_np is None
+                      else bool(np.isfinite(old_np).all())),
+      )
+      logger.error('[debug_nonfinite] %s proc=%d/%d',
+                   json.dumps(details, default=str),
+                   jax.process_index(), jax.process_count())
+    except Exception as detail_error:  # pylint: disable=broad-except
+      logger.error('[debug_nonfinite] detail error %r proc=%d/%d', detail_error, jax.process_index(), jax.process_count())
+    raise FloatingPointError(
+        'debug: non-finite micro-step ' + json.dumps(probe)
+    )
 
 logging.basicConfig(level=logging.INFO)
 logging.getLogger().setLevel(logging.INFO)
@@ -1141,6 +1189,7 @@ def main(argv: Sequence[str] | None = None):
         logical_aux = None
         logical_grads = None
         micro_times = [] if MICRO_TIMING else None
+        pending_probe = None
         for micro in c['micro_chunks']:
           if MICRO_TIMING:
             now = time.time()
@@ -1207,63 +1256,39 @@ def main(argv: Sequence[str] | None = None):
           )
           if MICRO_TIMING:
             micro_times[-1].append(time.time())
-          if os.environ.get('QWEN3VL_DEBUG_NONFINITE') == '1':
-            # Diagnostic (off by default): find the first non-finite micro-step.
-            # Each micro-step is one global computation (its rows on every host), so
-            # every host logs its own row's details before raising.
+          if NONFINITE_MODE in ('1', 'lagged'):
+            # Diagnostic: find the first non-finite micro-step. Each micro-step
+            # is one global computation (its rows on every host), so every
+            # host logs its own rows' details before raising. '1' fetches the
+            # probes synchronously (the host waits for every micro-step);
+            # 'lagged' copies them to the host asynchronously and checks the
+            # previous micro-step once this one is dispatched, so the TPU
+            # keeps a queued micro-step while the host checks.
             probe_keys = [
                 key for key in ('logp_mean', 'metric_logp_min',
                                 'metric_logp_max', 'metric_ratio_min',
                                 'metric_ratio_max', 'kl')
                 if key in micro_aux
             ]
-            # One device-to-host transfer instead of one per value.
-            fetched = jax.device_get(
-                [micro_loss] + [micro_aux[key] for key in probe_keys]
-            )
-            probe = {'loss': float(fetched[0])}
-            probe.update(
-                (key, float(value))
-                for key, value in zip(probe_keys, fetched[1:])
-            )
-            if not all(np.isfinite(v) for v in probe.values()):
-              logger.error('[debug_nonfinite] probe=%s chunk=%d micro_id=%d proc=%d/%d',
-                           json.dumps(probe), int(chunk_idx),
-                           next(i for i, m in enumerate(c['micro_chunks']) if m is micro),
-                           jax.process_index(), jax.process_count())
-              try:
-                tokens_np = np.asarray(e.input_tokens)
-                comp = np.asarray(e.completion_mask).astype(bool)
-                comp_tokens = tokens_np[..., :comp.shape[-1]][comp[..., :tokens_np.shape[-1]]]
-                old_np = micro.get('sampled_old_logps')
-                details = dict(
-                    micro_index=next(i for i, m in enumerate(c['micro_chunks']) if m is micro),
-                    logical_chunk=int(chunk_idx), probe=probe,
-                    prompt_index=micro.get('prompt_index'),
-                    sequence_bucket=micro.get('sequence_bucket'),
-                    vision_padding_target=micro.get('vision_padding_target'),
-                    pixel_shape=list(np.shape(e.pixel_values)),
-                    input_shape=list(tokens_np.shape),
-                    valid_tokens=int(np.asarray(e.input_mask).sum()),
-                    completion_tokens=int(comp.sum()),
-                    image_pad_total=int((tokens_np == 151655).sum()),
-                    image_pad_in_completion=int((comp_tokens == 151655).sum()),
-                    vision_markers_in_completion=int(np.isin(
-                        comp_tokens, [151652, 151653, 151654, 151655, 151656]
-                    ).sum()),
-                    max_token=int(tokens_np.max()),
-                    advantages=np.asarray(micro['advantages']).tolist(),
-                    old_finite=(None if old_np is None
-                                else bool(np.isfinite(old_np).all())),
-                )
-                logger.error('[debug_nonfinite] %s proc=%d/%d',
-                             json.dumps(details, default=str),
-                             jax.process_index(), jax.process_count())
-              except Exception as detail_error:  # pylint: disable=broad-except
-                logger.error('[debug_nonfinite] detail error %r proc=%d/%d', detail_error, jax.process_index(), jax.process_count())
-              raise FloatingPointError(
-                  'debug: non-finite micro-step ' + json.dumps(probe)
+            probe_arrays = [micro_loss] + [micro_aux[key] for key in probe_keys]
+            if NONFINITE_MODE == '1':
+              _check_nonfinite_probe(
+                  jax.device_get(probe_arrays), probe_keys, e, micro,
+                  chunk_idx, c,
               )
+            else:
+              for array in probe_arrays:
+                array.copy_to_host_async()
+              if pending_probe is not None:
+                _check_nonfinite_probe(
+                    jax.device_get(pending_probe[0]), *pending_probe[1:]
+                )
+              pending_probe = (probe_arrays, probe_keys, e, micro, chunk_idx, c)
+        if pending_probe is not None:
+          _check_nonfinite_probe(
+              jax.device_get(pending_probe[0]), *pending_probe[1:]
+          )
+          pending_probe = None
         if MICRO_TIMING and micro_times:
           micro_times[-1].append(time.time())
         last_loss = logical_loss
