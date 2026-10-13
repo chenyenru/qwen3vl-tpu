@@ -370,6 +370,105 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
         for out, r in zip(outs, requests)
     ]
 
+  def generate_continuous(
+      self,
+      requests: Sequence[dict[str, Any]],
+      admit_rows: int,
+      slots: int,
+      segment_steps: int = 32,
+      min_slots: int | None = None,
+  ) -> list['Qwen3VLRolloutOutput']:
+    """generate_group with continuous batching across all requests' rows.
+
+    Rows of every request (same shape and sampling settings, each with its
+    row_seeds) are prefilled in admission groups of ``admit_rows`` and decoded
+    in a pool of ``slots`` slot rows (Qwen3VLSampler.
+    generate_continuous_with_tokens). Each group's vision inputs are padded to
+    the per-row share of the hard caps, so every group prefill has one shape.
+    Returns one output per request, rows in request order.
+    """
+    if self._parameters_released:
+      raise RuntimeError(
+          'Vanilla rollout parameters were released for actor training. '
+          'Call sync_from_actor() before the next generation.'
+      )
+    if not requests:
+      return []
+    rollout_start = time.perf_counter()
+    rows_per_request = len(requests[0]['prompts'])
+    for r in requests:
+      if r.get('row_seeds') is None or len(r['row_seeds']) != len(r['prompts']):
+        raise ValueError('Continuous generation needs one row seed per prompt.')
+      if len(r['prompts']) != rows_per_request:
+        raise ValueError('Continuous generation needs equal-size requests.')
+      if r.get('images') is not None and len(r['images']) != len(r['prompts']):
+        raise ValueError('Number of images must match number of prompts.')
+    if (rows_per_request * len(requests)) % admit_rows:
+      raise ValueError(
+          f'{rows_per_request * len(requests)} rows are not divisible into '
+          f'admission groups of {admit_rows}.')
+    configs = [r['rollout_config'] for r in requests]
+    statics = lambda c: (c.max_tokens_to_generate, c.max_prompt_length,
+                         c.temperature, c.top_p, c.top_k,
+                         tuple(c.eos_tokens or ()), c.return_logprobs)
+    if any(statics(c) != statics(configs[0]) for c in configs[1:]):
+      raise ValueError(
+          'Continuous generation needs identical sampling settings; only the '
+          'row seeds may differ.')
+    caps = self.vision_hard_caps
+    vision_target = None
+    if caps is not None:
+      if (caps[0] * admit_rows) % rows_per_request or (
+          caps[2] * admit_rows) % rows_per_request or (
+              (caps[1] - 1) * admit_rows) % rows_per_request:
+        raise ValueError(
+            f'Vision hard caps {caps} do not split into groups of '
+            f'{admit_rows} rows.')
+      vision_target = (
+          caps[0] * admit_rows // rows_per_request,
+          (caps[1] - 1) * admit_rows // rows_per_request + 1,
+          caps[2] * admit_rows // rows_per_request,
+      )
+    prompts = [p for r in requests for p in r['prompts']]
+    has_images = {r.get('images') is not None for r in requests}
+    if len(has_images) != 1:
+      raise ValueError('Either every request or no request must have images.')
+    images = (
+        [i for r in requests for i in r['images']] if has_images.pop()
+        else None)
+    seeds = [s for r in requests for s in r['row_seeds']]
+    # The ring holds exactly one row: prompt width + max_new_tokens slots
+    # (the sampler's own cache stays sized for every other caller).
+    ring = configs[0].max_prompt_length + configs[0].max_tokens_to_generate
+    groups = []
+    for lo in range(0, len(prompts), admit_rows):
+      hi = lo + admit_rows
+      groups.append(dict(self._sampler_kwargs(
+          prompts[lo:hi], configs[0],
+          None if images is None else images[lo:hi], seeds[lo:hi],
+          vision_target,
+      ), cache_size=ring))
+    outs = self._sampler.generate_continuous_with_tokens(
+        groups, slots=slots, segment_steps=segment_steps, min_slots=min_slots)
+    merged = {
+        key: [v for out in outs for v in out[key]]
+        if outs[0][key] is not None else None
+        for key in ('texts', 'completion_tokens', 'completion_terminated',
+                    'completion_logprobs')
+    }
+    prompt_tokens = np.concatenate([out['prompt_tokens'] for out in outs])
+    results = []
+    for index, r in enumerate(requests):
+      lo, hi = index * rows_per_request, (index + 1) * rows_per_request
+      out = {
+          key: (None if value is None else value[lo:hi])
+          for key, value in merged.items()
+      }
+      out['prompt_tokens'] = prompt_tokens[lo:hi]
+      out['prompt_seq_len'] = outs[0]['prompt_seq_len']
+      results.append(self._to_output(out, r['rollout_config'], rollout_start))
+    return results
+
   def row_seeds(self, seed: Any, count: int) -> list[int]:
     """Distinct per-row sampler seeds derived from this process's chunk seed."""
     base = self.effective_seed(seed)

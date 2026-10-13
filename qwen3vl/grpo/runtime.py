@@ -42,6 +42,16 @@ _QWEN_STOP_TOKEN_IDS = (151643, 151645)
 # do not depend on which rows share its batch; this changes the random stream
 # relative to the per-chunk shared key, not the sampling distribution.
 DECODE_GROUP = int(os.environ.get('QWEN3VL_DECODE_GROUP', '1') or 1)
+# Continuous batching of training rollouts (sampler.generate_continuous_with_
+# tokens): QWEN3VL_DECODE_CB_SLOTS slot rows (0 = off), rows admitted in groups
+# of QWEN3VL_DECODE_CB_ADMIT after a prefill, decode segments of
+# QWEN3VL_DECODE_CB_SEGMENT steps between admissions, and the pool shrinks
+# down to QWEN3VL_DECODE_CB_MIN_SLOTS once every row has been admitted.
+DECODE_CB_SLOTS = int(os.environ.get('QWEN3VL_DECODE_CB_SLOTS', '0') or 0)
+DECODE_CB_ADMIT = int(os.environ.get('QWEN3VL_DECODE_CB_ADMIT', '16') or 16)
+DECODE_CB_SEGMENT = int(os.environ.get('QWEN3VL_DECODE_CB_SEGMENT', '32') or 32)
+DECODE_CB_MIN_SLOTS = int(
+    os.environ.get('QWEN3VL_DECODE_CB_MIN_SLOTS', '16') or 16)
 ACTOR_VISION_PADDING_SEMANTICS = (
     'per-rollout-global-max-power-of-two-buckets-v1'
 )
@@ -722,8 +732,15 @@ def generate_in_chunks(
     step: int,
     host_config: TrainerConfig | None = None,
     progress_callback: Callable[[int, int, float], None] | None = None,
+    continuous: bool = False,
 ) -> base_rollout.RolloutOutput:
-  """Generate local rollout chunks and restore original batch ordering."""
+  """Generate local rollout chunks and restore original batch ordering.
+
+  ``continuous`` lets QWEN3VL_DECODE_CB_SLOTS > 0 decode every chunk in one
+  continuously batched pool (same per-chunk seeds and row seeds as grouped
+  decode). Callers that must keep per-chunk decoding (held-out evaluation)
+  leave it False.
+  """
   if num_splits < 1 or len(prompt_texts) % num_splits:
     raise ValueError(
         f'Prompt batch {len(prompt_texts)} is not divisible by {num_splits}.'
@@ -797,7 +814,11 @@ def generate_in_chunks(
         jax.process_index(),
         jax.process_count(),
     )
-  if num_splits == 1:
+  use_continuous = (
+      continuous and DECODE_CB_SLOTS > 0
+      and hasattr(rollout, 'generate_continuous')
+  )
+  if num_splits == 1 and not use_continuous:
     started = time.perf_counter()
     logger.info(
         '[step %d] rollout chunk 1/1 start proc=%d prompts=%d seed=%s',
@@ -836,6 +857,8 @@ def generate_in_chunks(
       and num_splits % DECODE_GROUP == 0
       and hasattr(rollout, 'generate_group')
   ) else 1
+  if use_continuous:
+    group = num_splits
   if DECODE_GROUP > 1 and group == 1:
     # Not silent: the ungrouped path samples with one shared key per chunk, so
     # the random stream (not the distribution) differs from grouped decode.
@@ -856,7 +879,7 @@ def generate_in_chunks(
             step, index + 1, num_splits, jax.process_index(), lo, hi, hi - lo,
             base_seed * 1000 + index,
         )
-      if group == 1:
+      if group == 1 and not use_continuous:
         index = first_index
         lo, hi = index * chunk_size, (index + 1) * chunk_size
         rollout_config.seed = base_seed * 1000 + index
@@ -882,7 +905,13 @@ def generate_in_chunks(
                   vision_targets[index] if vision_targets is not None else None
               ),
           ))
-        outputs = rollout.generate_group(requests)
+        if use_continuous:
+          outputs = rollout.generate_continuous(
+              requests, admit_rows=DECODE_CB_ADMIT, slots=DECODE_CB_SLOTS,
+              segment_steps=DECODE_CB_SEGMENT, min_slots=DECODE_CB_MIN_SLOTS,
+          )
+        else:
+          outputs = rollout.generate_group(requests)
       elapsed_sec = time.perf_counter() - started
       for index, output in zip(indices, outputs):
         lo, hi = index * chunk_size, (index + 1) * chunk_size

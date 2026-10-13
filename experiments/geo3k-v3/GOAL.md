@@ -51,3 +51,10 @@ Correctness first, then optimization. v3 stays PAUSED until the user approves th
   backup analysis/pre-merge-20261012/, staged diff analysis/merge-20261012/merge.diff, manifest 9b2d458caf58, preflight 13/13,
   23 files hash-verified on all 8 workers, TPU READY+IDLE, no v3 checkpoints (fresh start). Fable+Codex merge review:
   GO conditional on the recorded fixes (done). Waiting for the user's go to lift PAUSE.
+- 2026-10-13 ~02:00 UTC (round 4, dev-opt4): user chose continuous batching (CB) for generation and asked for
+  correctness3/c4 before any merge; later: keep held-out eval at prompt width 1024, stop optimizing, prepare the merge.
+  Results: CB rollout step 547.8 -> 474.1 s; + rollout prompt width 384 and buckets [1024,1536,3072,4096,4480] -> 423.5 s
+  (integ-cb, integ-p384). Gate: C2 PASS (correctness3: mb2 error 0.65x mb1 vs fp32, exact ratio 1); C3 PASS (buckets
+  2048-5120, correctness3; width 384 bitwise-inert in fp32 and buckets 1024/1536/4480 within bf16 noise, correctness3b); C4 PASS (c4cb: merged numerics halve the
+  per-token sampler-trainer spread vs pre-merge); C7 for CB PASS (cb-check, c4cb, c4p384: CB == grouped on every token).
+  Reviews 5-7 (Fable + Codex): no blocking finding. Merge staged in analysis/merge-20261013 (not applied); v3 PAUSED.

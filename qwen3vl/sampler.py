@@ -336,6 +336,17 @@ def _stop_token_mask(
   return jnp.isin(token_ids, eos_ids)
 
 
+def _ring_compact_size(
+    size: int, live: int, min_slots: int, devices: int
+) -> int:
+  """Smallest halving of ``size`` that holds ``live`` rows, stays >=
+  ``min_slots`` and still splits evenly over ``devices`` local chips."""
+  while (size % 2 == 0 and size // 2 >= min_slots and live <= size // 2
+         and (size // 2) % devices == 0):
+    size //= 2
+  return size
+
+
 def _resolve_sampling_mode(
     *,
     temperature: float,
@@ -463,8 +474,13 @@ class Qwen3VLSampler:
       seed: jax.Array,
       include_logits: bool,
       include_sampled_logprobs: bool,
+      cache_size: int | None = None,
   ) -> _SamplingState:
-    """Run the prefill pass and initialise the sampling state."""
+    """Run the prefill pass and initialise the sampling state.
+
+    ``cache_size`` overrides the sampler's KV cache length for this batch
+    (continuous batching sizes its ring to prompt + max_new_tokens).
+    """
     prefill_start = time.perf_counter()
     batch_size, seq_len = input_ids.shape
     if batch_size <= 0:
@@ -493,7 +509,8 @@ class Qwen3VLSampler:
     token_valid_mask[:, :seq_len] = np.asarray(attention_mask, dtype=bool)
     token_valid_mask_jax = jnp.asarray(token_valid_mask, dtype=jnp.bool_)
 
-    cache = self._model.init_cache(batch_size, self._cache_size, self._dtype)
+    cache = self._model.init_cache(
+        batch_size, cache_size or self._cache_size, self._dtype)
 
     stop_prefill_heartbeat = _start_rollout_heartbeat(
         'prefill_jit_execute',
@@ -716,10 +733,12 @@ class Qwen3VLSampler:
       key = jax.random.fold_in(seed, step)
       new_seed = jax.random.fold_in(seed, step + 1)
     elif seed.ndim == 2:
-      key = jax.vmap(lambda row_key: jax.random.fold_in(row_key, step))(seed)
-      new_seed = jax.vmap(
-          lambda row_key: jax.random.fold_in(row_key, step + 1)
-      )(seed)
+      # ``step`` is a scalar, or one step per row (continuous batching: each
+      # row counts its own steps so its key chain does not depend on when it
+      # was admitted).
+      row_step = jnp.broadcast_to(jnp.asarray(step), seed.shape[:1])
+      key = jax.vmap(jax.random.fold_in)(seed, row_step)
+      new_seed = jax.vmap(jax.random.fold_in)(seed, row_step + 1)
     else:
       raise ValueError(f'seed must have rank 1 or 2; got shape {seed.shape}.')
     scaled_logits = logits_1d.astype(jnp.float32) / temperature
@@ -825,6 +844,7 @@ class Qwen3VLSampler:
       forced_vision_windows: int | None = None,
       forced_vision_hw: int | None = None,
       return_logprobs: bool = False,
+      cache_size: int | None = None,
   ) -> dict[str, Any]:
     """Encode, pad and prefill one batch; returns the pending generation."""
     generate_start = time.perf_counter()
@@ -935,10 +955,11 @@ class Qwen3VLSampler:
 
     seq_len = batch.input_tokens.shape[1]
     total_sampling_steps = seq_len + max_new_tokens
-    if total_sampling_steps > self._cache_size:
+    cache_size = cache_size or self._cache_size
+    if total_sampling_steps > cache_size:
       raise ValueError(
           f'seq_len ({seq_len}) + max_new_tokens ({max_new_tokens}) = '
-          f'{total_sampling_steps} exceeds cache_size {self._cache_size}.'
+          f'{total_sampling_steps} exceeds cache_size {cache_size}.'
       )
 
     state = self._prefill(
@@ -957,6 +978,7 @@ class Qwen3VLSampler:
         seed=rng,
         include_logits=False,
         include_sampled_logprobs=return_logprobs,
+        cache_size=cache_size,
     )
 
     return dict(
@@ -1263,6 +1285,445 @@ class Qwen3VLSampler:
     results = []
     for g, p in enumerate(pendings):
       rows = [final[(g, row)] for row in range(batch_size)]
+      results.append(self._finish_generation(
+          p,
+          np.stack([r[0] for r in rows]),
+          np.stack([r[1] for r in rows]),
+          None if rows[0][2] is None else np.stack([r[2] for r in rows]),
+      ))
+    return results
+
+  # ------------------------------------------------------------------
+  # Continuous batching: a pool of slots over a ring KV cache
+  # ------------------------------------------------------------------
+  #
+  # Every slot row of the pool shares one write cursor, so the single-slice
+  # shared KV write still applies: the cursor is the absolute decode step t
+  # modulo the cache length C, and slot row r holds its token with local index
+  # i at ring slot (offset[r] + i) mod C. A row needs at most C slots
+  # (prompt + max_new_tokens <= cache size), so it never overwrites itself.
+  # Attention ignores slot order; the validity mask alone selects the row's
+  # tokens (decode_validity_mask_only). Rows are admitted in groups after a
+  # normal prefill whose slot axis is rotated into place; finished rows are
+  # frozen, harvested at segment ends and their slot rows reused.
+
+  _RING_SLOT_FIELDS = ('token_buffer', 'token_valid_mask',
+                       'sampled_logprobs_buffer')
+
+  def _ring_decode_step(
+      self,
+      params: statelib.State,
+      state: _SamplingState,
+      eos_ids: jax.Array,
+      row_offset: jax.Array,
+  ) -> _SamplingState:
+    """One decode step of every slot row at ring cursor decoding_step % C."""
+    batch_size, ring = state.token_buffer.shape
+    t = state.decoding_step
+    slot = t % ring
+    next_slot = (t + 1) % ring
+    last_token = jax.lax.dynamic_slice_in_dim(
+        state.token_buffer, slot, 1, axis=1)  # [B, 1]
+    pos = state.next_position[:, None]
+    positions_3d = jnp.stack([pos, pos, pos], axis=0)
+    cursor = jnp.full((batch_size,), slot, jnp.int32)
+    cache = {name: dict(layer, end_index=cursor)
+             for name, layer in state.cache.items()}
+    model = nnx.merge(self._model_graphdef, params)
+    logits, new_cache = model(
+        last_token, positions_3d, None, None, cache, state.token_valid_mask,
+        decode_validity_mask_only=True,
+    )
+    live = ~state.done
+    # Free and finished slot rows compute garbage; keep it finite.
+    logits = jnp.where(live[:, None, None], logits, 0.0)
+    # Local index of the token being consumed: the same step value the row
+    # would see if it were decoded alone (prefill leaves decoding_step at the
+    # prompt length), so its per-row key chain is unchanged.
+    local_step = t - row_offset
+    next_token, new_seed = self._sample_token(
+        logits, state.sampling_mode, state.temperature, state.top_p,
+        state.top_k, state.forbidden_token_ids, state.seed, step=local_step,
+    )
+
+    def put(buf, value):
+      old = jax.lax.dynamic_slice_in_dim(buf, next_slot, 1, axis=1)[:, 0]
+      new = jnp.where(live, value.astype(buf.dtype), old)
+      return jax.lax.dynamic_update_slice_in_dim(
+          buf, new[:, None], next_slot, axis=1)
+
+    sampled_logprobs_buffer = state.sampled_logprobs_buffer
+    if sampled_logprobs_buffer is not None:
+      raw_logps = jax.nn.log_softmax(logits[:, 0, :].astype(jnp.float32), -1)
+      sampled_logprobs_buffer = put(
+          sampled_logprobs_buffer,
+          jnp.take_along_axis(raw_logps, next_token[:, None], axis=-1)[:, 0])
+    # The token just sampled has local index local_step + 1; a row stops after
+    # its stop token or after local index total_sampling_steps - 1, exactly
+    # where the batch decode loop stops.
+    new_done = state.done | (live & (
+        _stop_token_mask(next_token, eos_ids)
+        | (local_step + 1 >= state.total_sampling_steps - 1)))
+    return state.replace(
+        decoding_step=t + 1,
+        token_buffer=put(state.token_buffer, next_token),
+        token_valid_mask=put(state.token_valid_mask, jnp.ones_like(live)),
+        next_position=state.next_position + 1,
+        cache=new_cache,
+        done=new_done,
+        sampled_logprobs_buffer=sampled_logprobs_buffer,
+        seed=new_seed,
+    )
+
+  def _ring_decode_until_fn(
+      self,
+      params: statelib.State,
+      state: _SamplingState,
+      eos_ids: jax.Array,
+      row_offset: jax.Array,
+      bound: jax.Array,
+  ) -> _SamplingState:
+    """Ring decode loop until absolute step ``bound`` or no live row."""
+
+    def cond(s: _SamplingState) -> jnp.ndarray:
+      return (s.decoding_step < bound) & jnp.any(~s.done)
+
+    def step(s: _SamplingState) -> _SamplingState:
+      return self._ring_decode_step(params, s, eos_ids, row_offset)
+
+    return jax.lax.while_loop(cond, step, state)
+
+  def _ring_array_fn(self, key, build):
+    fns = self.__dict__.setdefault('_ring_array_fns', {})
+    if key not in fns:
+      fns[key] = build()
+    return fns[key]
+
+  @staticmethod
+  def _ring_out_sharding(x: jax.Array):
+    """Pin multi-device layouts (the KV cache, and every array once a decode
+    has run); leave single-device (uncommitted) arrays to the next jit, as a
+    fresh prefill state does. Committing the small per-row arrays replicated
+    instead cost ~28 ms per decode step on v5p (analysis/cb-bench try1)."""
+    return x.sharding if len(x.sharding.device_set) > 1 else None
+
+  @staticmethod
+  def _ring_length(state: _SamplingState) -> int:
+    """KV cache (ring) length of a dense sampling state."""
+    return int(next(iter(state.cache.values()))['k'].shape[1])
+
+  def _ring_empty_pool(
+      self, template: _SamplingState, slots: int
+  ) -> _SamplingState:
+    """An all-free pool of ``slots`` rows shaped and laid out like template."""
+    ring = self._ring_length(template)
+
+    def empty(x, slot_axis):
+      if x is None:
+        return None
+      shape = (slots, ring) + x.shape[2:] if slot_axis else (slots,) + x.shape[1:]
+      sharding = self._ring_out_sharding(x)
+      if sharding is None:
+        return jnp.zeros(shape, x.dtype)
+      fn = self._ring_array_fn(
+          ('empty', shape, x.dtype, sharding),
+          lambda: jax.jit(lambda: jnp.zeros(shape, x.dtype),
+                          out_shardings=sharding))
+      return fn()
+
+    return template.replace(
+        decoding_step=jnp.int32(0),
+        token_buffer=empty(template.token_buffer, True),
+        token_valid_mask=empty(template.token_valid_mask, True),
+        next_position=empty(template.next_position, False),
+        cache=jax.tree.map(lambda x: empty(x, x.ndim >= 2), template.cache),
+        done=jnp.ones((slots,), jnp.bool_),
+        sampled_logprobs_buffer=empty(template.sampled_logprobs_buffer, True),
+        seed=empty(template.seed, False),
+    )
+
+  def _ring_admit(
+      self,
+      pool: _SamplingState,
+      new: _SamplingState,
+      take: np.ndarray,
+      src: np.ndarray,
+      shift: int,
+  ) -> _SamplingState:
+    """``pool`` with slot row i := row src[i] of ``new`` (rotated) where take[i].
+
+    ``new`` is a fresh prefill state (local index == slot index); rotating its
+    slot axis by ``shift`` puts local index i at ring slot (i + shift) mod C.
+    One small program per array, like _merge_states (the pool is batch-sharded
+    over the local chips, so whole-tree gathers would not fit).
+    """
+    ring = self._ring_length(pool)
+    take = jnp.asarray(take)
+    src = jnp.asarray(src, jnp.int32)
+    shift = jnp.int32(shift)
+
+    def admit(a, b, slot_axis):
+      if a is None:
+        return None
+      out_sharding = self._ring_out_sharding(a)
+      key = ('admit', a.shape, a.dtype, out_sharding, b.shape, slot_axis)
+
+      def build():
+        def fn(a, b, take, src, shift):
+          if slot_axis:
+            if b.shape[1] < ring:
+              b = jnp.pad(b, [(0, 0), (0, ring - b.shape[1])]
+                          + [(0, 0)] * (b.ndim - 2))
+            b = jnp.roll(b, shift, axis=1)
+          mask = take.reshape((-1,) + (1,) * (a.ndim - 1))
+          return jnp.where(mask, jnp.take(b, src, axis=0).astype(a.dtype), a)
+        return jax.jit(fn, donate_argnums=(0,), out_shardings=out_sharding)
+
+      return self._ring_array_fn(key, build)(a, b, take, src, shift)
+
+    cache = {
+        name: {
+            'k': admit(layer['k'], new.cache[name]['k'], True),
+            'v': admit(layer['v'], new.cache[name]['v'], True),
+            'end_index': layer['end_index'],
+        }
+        for name, layer in pool.cache.items()
+    }
+    return pool.replace(
+        token_buffer=admit(pool.token_buffer, new.token_buffer, True),
+        token_valid_mask=admit(pool.token_valid_mask, new.token_valid_mask,
+                               True),
+        next_position=admit(pool.next_position, new.next_position, False),
+        cache=cache,
+        done=admit(pool.done, new.done, False),
+        sampled_logprobs_buffer=admit(pool.sampled_logprobs_buffer,
+                                      new.sampled_logprobs_buffer, True),
+        seed=admit(pool.seed, new.seed, False),
+    )
+
+  def _ring_compact(
+      self, pool: _SamplingState, index: np.ndarray
+  ) -> _SamplingState:
+    """A smaller pool holding slot rows ``index`` of ``pool``, in that order."""
+    index = jnp.asarray(index, jnp.int32)
+    rows = int(index.shape[0])
+
+    def pick(a):
+      if a is None:
+        return None
+      sharding = self._ring_out_sharding(a)
+      key = ('compact', a.shape, a.dtype, sharding, rows)
+      fn = self._ring_array_fn(key, lambda: jax.jit(
+          lambda a, i: jnp.take(a, i, axis=0), out_shardings=sharding))
+      return fn(a, index)
+
+    cache = {
+        name: {'k': pick(layer['k']), 'v': pick(layer['v']),
+               'end_index': layer['end_index'][:rows]}
+        for name, layer in pool.cache.items()
+    }
+    return pool.replace(
+        token_buffer=pick(pool.token_buffer),
+        token_valid_mask=pick(pool.token_valid_mask),
+        next_position=pick(pool.next_position),
+        cache=cache,
+        done=pick(pool.done),
+        sampled_logprobs_buffer=pick(pool.sampled_logprobs_buffer),
+        seed=pick(pool.seed),
+    )
+
+  def _decode_continuous(
+      self,
+      start_group,
+      num_groups: int,
+      slots: int,
+      segment_steps: int = 32,
+      min_slots: int | None = None,
+  ) -> tuple[dict[tuple[int, int], tuple[Any, ...]], dict[int, dict], dict]:
+    """Continuously batched decode of ``num_groups`` admission groups.
+
+    ``start_group(g)`` encodes and prefills group g (a _start_generation
+    result). Returns per-(group, row) host buffers in local layout (length
+    total_sampling_steps, as the batch decode returns them), the pending
+    dicts (without states) and counters.
+    """
+    if paged_decode.ENABLED:
+      raise ValueError('Continuous batching supports the dense KV cache only.')
+    if not hasattr(self, '_compiled_ring_decode_until_fn'):
+      self._compiled_ring_decode_until_fn = jax.jit(self._ring_decode_until_fn)
+    ring = None
+    min_slots = slots if min_slots is None else min_slots
+    if segment_steps < 1 or slots < 1 or not 0 < min_slots <= slots:
+      raise ValueError(
+          f'Need segment_steps >= 1 and 0 < min_slots <= slots; got '
+          f'segment_steps={segment_steps}, slots={slots}, '
+          f'min_slots={min_slots}.')
+    queue = list(range(num_groups))
+    pendings: dict[int, dict] = {}
+    final: dict[tuple[int, int], tuple[Any, ...]] = {}
+    pool = None
+    owners: list[tuple[int, int] | None] = []
+    offsets = np.zeros(0, np.int64)
+    first = None
+    stats = dict(admissions=0, compactions=0, segments=0, steps=0,
+                 prefill_sec=0.0, decode_sec=0.0,
+                 # Diagnostics of the tail: decode step of each admission and
+                 # [steps, seconds] spent at each pool size.
+                 admit_steps=[], by_pool={})
+
+    def statics(p, st):
+      return (st.sampling_mode, st.temperature, st.top_p, st.top_k,
+              st.forbidden_token_ids, p['seq_len'], st.total_sampling_steps,
+              st.logits_buffer is None, st.sampled_logprobs_buffer is None,
+              tuple(np.asarray(p['eos_ids']).tolist()))
+
+    def harvest(rows):
+      buffers = _host_buffers(pool)
+      for i in rows:
+        g, row = owners[i]
+        shift = int(offsets[i] % ring)
+        total = pendings[g]['total_sampling_steps']
+        final[(g, row)] = tuple(
+            None if b is None else np.roll(b[i], -shift, axis=0)[:total]
+            for b in buffers)
+        owners[i] = None
+
+    while True:
+      # Admit whole groups while they fit.
+      while queue:
+        free = [i for i in range(len(owners)) if owners[i] is None]
+        if pool is not None and len(free) < first['rows']:
+          break
+        g = queue.pop(0)
+        started = time.perf_counter()
+        pending = start_group(g)
+        new = pending.pop('state')
+        if new.seed.ndim != 2:
+          raise ValueError('Continuous batching needs per-row sampling keys.')
+        if ring is None:
+          ring = self._ring_length(new)
+        if (self._ring_length(new) != ring
+            or pending['total_sampling_steps'] > ring):
+          raise ValueError(
+              'Every group needs the same ring length, holding all of its '
+              'rows\' slots.')
+        if first is None:
+          rows = new.token_buffer.shape[0]
+          # Pool sizes (slots, every halving down to min_slots) are batch
+          # dimensions of arrays sharded like the prefill cache over the
+          # local chips; they must split evenly across them.
+          devices = len(new.cache[next(iter(new.cache))]['k'].sharding.device_set)
+          if slots % rows:
+            raise ValueError('slots must be a multiple of the admission size.')
+          if slots % devices or min_slots % devices:
+            raise ValueError(
+                f'slots ({slots}) and min_slots ({min_slots}) must be '
+                f'multiples of the {devices} local devices.')
+          # Keep only what later groups are checked against (not this
+          # group's arrays: its whole KV cache would stay alive).
+          first = dict(rows=rows, devices=devices, eos_ids=pending['eos_ids'],
+                       key=(statics(pending, new), new.token_buffer.shape))
+          pool = self._ring_empty_pool(new, slots)
+          owners = [None] * slots
+          offsets = np.zeros(slots, np.int64)
+          free = list(range(slots))
+        elif (statics(pending, new), new.token_buffer.shape) != first['key']:
+          raise ValueError(
+              'Continuous batching needs equal-shape groups with identical '
+              'stop tokens and sampling settings.')
+        rows = new.token_buffer.shape[0]
+        t = int(pool.decoding_step)
+        seq_len = pending['seq_len']
+        if seq_len >= pending['total_sampling_steps'] - 1:
+          # max_new_tokens == 1: the prefill token is the whole completion.
+          new = new.replace(done=jnp.ones_like(new.done))
+        take = np.zeros(len(owners), bool)
+        src = np.zeros(len(owners), np.int32)
+        for row, slot in enumerate(free[:rows]):
+          take[slot], src[slot] = True, row
+          owners[slot] = (g, row)
+          # Local index seq_len (the first sampled token) sits at slot t % C,
+          # which the next decode step consumes.
+          offsets[slot] = t - seq_len
+        pool = self._ring_admit(pool, new, take, src, (t - seq_len) % ring)
+        stats['admit_steps'].append(t)
+        del new
+        pendings[g] = pending
+        stats['admissions'] += 1
+        _block_until_ready(pool.done)
+        stats['prefill_sec'] += time.perf_counter() - started
+      if pool is None or all(o is None for o in owners):
+        break
+      started = time.perf_counter()
+      t = int(pool.decoding_step)
+      pool = self._compiled_ring_decode_until_fn(
+          self._flattened_model_state, pool, first['eos_ids'],
+          jnp.asarray(offsets, jnp.int32), jnp.int32(t + segment_steps))
+      done = np.asarray(pool.done)
+      elapsed = time.perf_counter() - started
+      stats['decode_sec'] += elapsed
+      stats['segments'] += 1
+      stats['steps'] += int(pool.decoding_step) - t
+      at_size = stats['by_pool'].setdefault(len(owners), [0, 0.0])
+      at_size[0] += int(pool.decoding_step) - t
+      at_size[1] = round(at_size[1] + elapsed, 2)
+      finished = [i for i, o in enumerate(owners) if o is not None and done[i]]
+      if finished:
+        harvest(finished)
+      # Once nothing waits for admission, shrink the pool to the live rows.
+      if not queue:
+        live = [i for i, o in enumerate(owners) if o is not None]
+        size = len(owners)
+        size = _ring_compact_size(size, len(live), min_slots, first['devices'])
+        if live and size < len(owners):
+          spare = [i for i, o in enumerate(owners) if o is None]
+          index = np.asarray(live + spare[:size - len(live)], np.int32)
+          pool = self._ring_compact(pool, index)
+          owners = [owners[i] for i in index]
+          offsets = offsets[index]
+          stats['compactions'] += 1
+    return final, pendings, stats
+
+  def generate_continuous_with_tokens(
+      self,
+      groups: Sequence[dict[str, Any]],
+      slots: int,
+      segment_steps: int = 32,
+      min_slots: int | None = None,
+  ) -> list[dict[str, Any]]:
+    """generate_with_tokens for equal-shape groups, continuously batched.
+
+    Each group (generate_with_tokens kwargs with ``row_seeds``) is prefilled
+    when ``slots`` has room for all its rows; rows decode in a pool of
+    ``slots`` slot rows and leave it when they finish, so later groups start
+    while long rows continue. With per-row keys and per-row step counts a
+    row's samples do not depend on which rows share the pool. Results are in
+    group order, one generate_with_tokens-style dict per group.
+    """
+    if not groups:
+      return []
+    if any(g.get('row_seeds') is None for g in groups):
+      raise ValueError('Continuous batching needs row_seeds for every group.')
+    started = time.perf_counter()
+    stop_heartbeat = _start_rollout_heartbeat(
+        'continuous_decode_jit_execute', started, groups=len(groups),
+        slots=slots,
+    )
+    try:
+      final, pendings, stats = self._decode_continuous(
+          lambda g: self._start_generation(**groups[g]), len(groups), slots,
+          segment_steps, min_slots)
+    finally:
+      stop_heartbeat()
+    _log_rollout_stage(
+        'continuous_decode_done', started, groups=len(groups), slots=slots,
+        **{k: round(v, 2) if isinstance(v, float) else v
+           for k, v in stats.items()},
+    )
+    results = []
+    for g in range(len(groups)):
+      p = pendings[g]
+      rows = [final[(g, row)] for row in range(len(groups[g]['prompts']))]
       results.append(self._finish_generation(
           p,
           np.stack([r[0] for r in rows]),

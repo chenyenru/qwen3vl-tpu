@@ -14,7 +14,7 @@ rollout:
   prompts_per_process: 48
   generations_per_prompt: 8
   max_new_tokens: 4096
-  prompt_length: 1024
+  prompt_length: 384
   cache_size: 5120
   batch_size: 64
   fsdp: true
@@ -23,12 +23,13 @@ rollout:
   dynamic_sampling_rounds: 1
 training:
   iterations: 1
-  max_sequence_length: 5120
+  max_sequence_length: 4480
   sequence_buckets:
-  - 2048
+  - 1024
+  - 1536
   - 3072
   - 4096
-  - 5120
+  - 4480
   learning_rate: 2.0e-06
   kl_coefficient: 0.0
   reward_alpha: 0.1

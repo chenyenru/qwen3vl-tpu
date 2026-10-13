@@ -28,7 +28,11 @@ def test_config_matches_protocol():
     assert c['checkpoint']['directory']=='gs://rebecca_central1/qwen3vl-8b-geo3k-v3-v5p64-20261011/checkpoints'
     assert c['rollout']['max_new_tokens']==4096 and c['rollout']['batch_size']==64 and c['rollout']['fsdp'] is True and c['training']['completion_micro_batch_size']==2
     assert (c['vision']['forced_length'],c['vision']['forced_windows'],c['vision']['forced_hw'])==(65536,65,65536)
-    assert c['training']['sequence_buckets']==[2048,3072,4096,5120]
+    assert c['training']['sequence_buckets']==[1024,1536,3072,4096,4480] and c['training']['max_sequence_length']==4480
+    assert c['rollout']['prompt_length']==384 and c['rollout']['cache_size']==5120
+    L=(R/'launch_worker_train.sh').read_text()
+    assert 'export QWEN3VL_DECODE_CB_SLOTS=128 QWEN3VL_DECODE_CB_ADMIT=16 QWEN3VL_DECODE_CB_SEGMENT=32 QWEN3VL_DECODE_CB_MIN_SLOTS=32' in L
+    assert 'export QWEN3VL_EVAL_PROMPT_LEN=1024' in L and 1024+c['rollout']['max_new_tokens']<=c['rollout']['cache_size']
     assert c['training']['dapo_overlong_buffer_length']==1024 and c['logging']['wandb_enabled'] is True
 
 def _rows(t,over=None):

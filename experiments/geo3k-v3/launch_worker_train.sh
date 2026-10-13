@@ -55,6 +55,14 @@ export QWEN3VL_GC=update QWEN3VL_GRAD_SHARDING=param QWEN3VL_DECODE_GROUP=2 QWEN
 # update). It is off; the per-update finite gate (loss, grad norm, ratios) still runs before every optimizer apply.
 # QWEN3VL_DEBUG_NONFINITE=lagged gives per-micro-step localization without the sync (CPU-tested, not yet run on TPU).
 export QWEN3VL_DEBUG_NONFINITE=0
+# Continuous batching of training rollouts (2026-10-13, dev-opt4 d3e4c91; analysis/cb-check, integ-cb, integ-p384,
+# reviews/review5-*, review6-*): a pool of 128 slots over a ring KV cache (prompt width + max_new = 4480 slots),
+# 16-row admissions, 32-step decode segments, pool shrinks to 32 once every row is admitted. Same per-row seeds as
+# grouped decode (QWEN3VL_DECODE_GROUP=2 still applies to any non-continuous caller). Held-out eval is unchanged.
+export QWEN3VL_DECODE_CB_SLOTS=128 QWEN3VL_DECODE_CB_ADMIT=16 QWEN3VL_DECODE_CB_SEGMENT=32 QWEN3VL_DECODE_CB_MIN_SLOTS=32
+# Training rollouts use rollout.prompt_length=384 (longest real prompt: 350 train / 345 test tokens); the held-out
+# eval keeps its 1024-token prompt width (user, 2026-10-13), so its shapes match every earlier v3 eval design.
+export QWEN3VL_EVAL_PROMPT_LEN=1024
 # Every attempt logs to its own W&B run, so a restart (from a checkpoint or from the original model)
 # never has its replayed steps dropped or mixed into a failed attempt's history.
 run_id="qwen3vl-8b-geo3k-v3-v5p64-20261011-train-seed0-${attempt:0:8}"

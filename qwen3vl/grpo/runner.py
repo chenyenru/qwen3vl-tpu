@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import gc
 import itertools
 import json
@@ -576,7 +577,14 @@ def main(argv: Sequence[str] | None = None):
   # Evaluate at the starting boundary: step 0 on a fresh run, or the restored
   # boundary on resume, so an evaluation interrupted after its checkpoint save
   # (including the final one) is completed. The evaluator skips completed ones.
-  parity_evaluate(CONFIG, rollout, rollout_config, processor, wandb, rollout_step=restored_rollout_step, optimizer_step=total_updates)
+  # Held-out evaluation may keep its own prompt width (QWEN3VL_EVAL_PROMPT_LEN)
+  # when training rollouts use a shorter one: its shapes stay fixed.
+  eval_rollout_config = copy.copy(rollout_config)
+  eval_rollout_config.max_prompt_length = int(
+      os.environ.get('QWEN3VL_EVAL_PROMPT_LEN') or rollout_config.max_prompt_length)
+  if eval_rollout_config.max_prompt_length + rollout_config.max_tokens_to_generate > CONFIG.rollout_cache_size:
+    raise ValueError('QWEN3VL_EVAL_PROMPT_LEN + max_new_tokens exceeds rollout.cache_size.')
+  parity_evaluate(CONFIG, rollout, eval_rollout_config, processor, wandb, rollout_step=restored_rollout_step, optimizer_step=total_updates)
 
   rollout_step_iterator = itertools.count(restored_rollout_step + 1)
   for step in rollout_step_iterator:
@@ -638,6 +646,7 @@ def main(argv: Sequence[str] | None = None):
           rollout_num_splits,
           step,
           host_config=CONFIG,
+          continuous=True,
           progress_callback=(
               (
                   lambda completed, total, elapsed: (
@@ -1639,7 +1648,7 @@ def main(argv: Sequence[str] | None = None):
           optimizer=optimizer,
           force=force_ckpt_save,
       )
-    parity_evaluate(CONFIG, rollout, rollout_config, processor, wandb, rollout_step=step, optimizer_step=total_updates)
+    parity_evaluate(CONFIG, rollout, eval_rollout_config, processor, wandb, rollout_step=step, optimizer_step=total_updates)
     if reached_update_limit:
       break
 

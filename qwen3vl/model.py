@@ -1352,6 +1352,7 @@ class Qwen3VL(BackendMappingMixin, nnx.Module):
       padding_mask: jaxtyping.Array | None,  # [B, L]
       output_hidden_states: bool = False,
       last_token_logits_only: bool = False,
+      decode_validity_mask_only: bool = False,
   ) -> tuple[jaxtyping.Array, Cache | None]:
     """Qwen3-VL model.
 
@@ -1368,6 +1369,12 @@ class Qwen3VL(BackendMappingMixin, nnx.Module):
       last_token_logits_only: project only the final hidden state through the
         vocabulary head. Autoregressive prefill needs only this distribution;
         slicing before the projection avoids materializing ``[B, L, V]``.
+      decode_validity_mask_only: decode steps attend to exactly the cache
+        slots that padding_mask marks valid, without the ``slot <= end_index``
+        causal bound. The ring KV cache of continuous batching
+        (Qwen3VLSampler.generate_continuous_with_tokens) needs this: a row's
+        slots wrap around the cache, and its validity mask alone excludes
+        padding, other occupants' stale slots and not-yet-generated slots.
 
     Returns:
       predicted_logits, new_cache
@@ -1446,9 +1453,17 @@ class Qwen3VL(BackendMappingMixin, nnx.Module):
           # computing attention).
           end_index = first_layer_cache['end_index']  # [B]
           cache_pos = jnp.arange(cache_size)  # [cache_size]
-          causal_mask = (
-              cache_pos[None, None, :] <= end_index[:, None, None]
-          ).astype(jnp.bool_)
+          if decode_validity_mask_only:
+            if padding_mask is None:
+              raise ValueError(
+                  'decode_validity_mask_only needs the [B, cache] validity '
+                  'mask.'
+              )
+            causal_mask = jnp.ones((bsz, 1, cache_size), jnp.bool_)
+          else:
+            causal_mask = (
+                cache_pos[None, None, :] <= end_index[:, None, None]
+            ).astype(jnp.bool_)
           # Gate out KV slots holding pad / not-yet-generated tokens. Without
           # this, left-padded prompts leave hundreds of pad-token K/V entries
           # in the cache that the decode token would attend to, producing

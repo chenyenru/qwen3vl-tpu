@@ -1,6 +1,6 @@
 {
  "comparison": "qwen3vl-8b-geo3k-v2-v5p64-20261010 (fp32 master, LR 3e-6, KL 0): held-out 341,377,401,429,410,433,391,458,397,136,134,100,63 at steps 0..240 by 20; collapsed after step 160 by repeating the final \\boxed answer without stopping (greedy). Baseline 341-350. Held-out protocol unchanged.",
- "config_sha256": "e79fd2efc7bef8b5bba2731e9b93cb0dfae6f379da942e76f4414b69784582ff",
+ "config_sha256": "9a2c8a509810ec72ce0b244de554565292d3bf1ea3f14753ee28c772ca25863e",
  "coordination": "all error/decision exchange in train_entry.py uses runtime.gather_host_int_array (JAX coordination service KV, bounded timeout), not TPU collectives",
  "data_filter": {
   "excluded": 569,
@@ -82,6 +82,50 @@
     "C8: the exact final runner (a1576a9) adds only the inert lagged-probe path to the TPU-tested 6bd23eb"
    ]
   },
+  "optimization_2026_10_13": {
+   "at": "2026-10-13",
+   "by": "user",
+   "decisions": [
+    "continuous batching chosen for generation (2026-10-12)",
+    "correctness benches (correctness3, c4) run before any merge (2026-10-12)",
+    "held-out eval keeps prompt width 1024; stop optimizing; prepare the merge (2026-10-13)"
+   ],
+   "evidence": [
+    "analysis/cb-sim",
+    "analysis/cb-bench",
+    "analysis/cb-check/RESULTS.md",
+    "analysis/integ-cb/RESULTS.md",
+    "analysis/integ-p384/RESULTS.md",
+    "analysis/bucket-bench",
+    "analysis/pad-sim",
+    "analysis/c4cb",
+    "analysis/c4p384",
+    "analysis/correctness3",
+    "analysis/cb-cpu",
+    "analysis/reviews/review5-cb-fable.md",
+    "analysis/reviews/review5-cb-codex.log",
+    "analysis/reviews/review6-cb-evidence-fable.md",
+    "analysis/reviews/review6-cb-evidence-codex-summary.md"
+   ],
+   "evidence_results": {
+    "C2_exact_on_policy_gradients": "analysis/correctness3: mb2 error vs fp32 = 0.65x mb1 (cos 0.878 vs 0.728; criterion <= 1.5x); repeat bit-identical; PASS",
+    "C3_padding_buckets": "analysis/correctness3: buckets 2048-5120 PASS (row b 3072 vs 4096 cos 0.993; row c 2048 vs 3072 difference below each bucket's error vs fp32). analysis/correctness3b: width 384 vs 1024 identical in fp32 at logged precision (logps max |d| 0.0) and rel 1e-5 (gradients); bf16 bucket 1024 at width 384 bitwise identical logps to bucket 2048 at width 1024; buckets 1536/4480 gradient errors vs fp32 0.636 / 0.404 (old buckets 0.614 / 0.780); PASS",
+    "C4_sampler_vs_trainer_spread": "analysis/c4cb: merged 2026-10-12 numerics halve the per-token spread vs pre-merge (mean |d| 0.0150-0.0196 -> 0.0073-0.0094; outside clip 0.28-0.43% -> 0.02-0.06%); PASS",
+    "C7_continuous_batching": "analysis/cb-check (3,072 answers, same seeds: 19.4% token-identical vs 20.5% slot-permutation control; accuracy 55.86% vs 56.15% +- 0.57%; reused slots and late rows unchanged) and analysis/c4cb + c4p384 (every token: CB's per-token error distribution matches grouped decode's, mean |d| 0.0082-0.0089, outside clip 0.036-0.045%, incl. fresh/reused slots and positions >= 3072); PASS",
+    "cpu_suite": "analysis/merge-20261013/merge-20261013-suite.log: 419 passed, 6 failed (all pre-existing, as in branch-6bd23eb), 12 skipped; grad_sharding_test 3 passed; paged_decode_test not run (unused)",
+    "prompt_width_384": "CPU tests/prompt_width_test.py; correctness3b (fp32 inert on real image rows: logps 0.0 at logged precision, gradients rel 1e-5); c4p384 (per-token spread identical); integ-p384 trainer run finite, ratio mean ~1 (one ratio-13.5 token attributed to the bf16 single-token tail also seen under grouped decode (c4cb; an inference))",
+    "reviews": "Fable + Codex: review5 (CB code), review6 (CB evidence), review7 (merge: GO / conditional GO; findings resolved in analysis/merge-20261013/NOTES.md)"
+   },
+   "open_items": [
+    "first production exercise of continuous batching together with the step-0 held-out eval at prompt width 1024 (eval executables + CB pool in one process; integ runs skipped the eval), checkpoint save and W&B logging",
+    "first rollout step pays ~3 extra compiles (16-row admission prefill, ring decode loop per pool size 128/64/32)",
+    "W&B progress/last_chunk_seconds is the whole pool duration / 6 under continuous batching (reported at the end of the rollout)",
+    "pre-existing: bf16 gradient cosine to fp32 ~0.73 (mb1) / 0.88 (mb2) on exactly on-policy rows (correctness2/3)",
+    "the 2026-10-12 record's open item about production bucket 2048 is superseded: buckets are now [1024,1536,3072,4096,4480]",
+    "launch_train.py verifies only protocol-train.sha256 on workers; per-file sha256 of the 13 changed files is verified by the restage step of this merge"
+   ],
+   "stop_rule": "remaining ideas (admission-prefill vision padding ~5% of generation, micro-batch 4, mesh layout, compile time) at or below the ~5%-per-phase bar; user stopped optimization 2026-10-13"
+  },
   "overlong": "DAPO soft penalty",
   "rollout_batch_size": {
    "at": "2026-10-09",
@@ -110,10 +154,14 @@
   }
  },
  "decoding": {
+  "continuous_batching": "training rollouts: QWEN3VL_DECODE_CB_SLOTS=128 ADMIT=16 SEGMENT=32 MIN_SLOTS=32 (sampler.generate_continuous_with_tokens): finished rows leave the pool, 16-row prefills refill it, ring KV cache of prompt width + max_new (4480) slots with one shared write cursor; each row keys its sampler by its own step, so its random stream equals grouped/batch decode with the same row seeds. Distribution evidence: analysis/cb-check (3,072 answers, same seeds: 19.4% token-identical vs 20.5% for a slot-permutation control, shared-prefix |dlogp| 0.006, accuracy 55.86% vs 56.15% +- 0.57%), analysis/c4cb + c4p384 (per-token spread). Held-out eval keeps per-chunk greedy decode at prompt width 1024 (QWEN3VL_EVAL_PROMPT_LEN=1024).",
   "lm_head_logits": "float32 (QWEN3VL_LOGITS_F32=1) in rollout, evaluation and training",
   "max_new_tokens": 4096,
-  "max_prompt_tokens": 1024,
-  "sampling_seeds": "per-row keys (rollout.row_seeds from each chunk seed) with grouped decode of chunk pairs (QWEN3VL_DECODE_GROUP=2), user-approved 2026-10-12: different random stream than the shared per-chunk key. Measured (analysis/group-check2): merged rows change only after the merge and by less than a permutation of batch slots changes the ungrouped sampler; full distributional equivalence not separately tested. Held-out eval (19 chunks, not divisible) keeps per-chunk greedy decode.",
+  "max_prompt_tokens": {
+   "held_out_eval": 1024,
+   "training_rollout": 384
+  },
+  "sampling_seeds": "per-row keys (rollout.row_seeds from each chunk seed; user-approved 2026-10-12): training rollouts decode all 6 chunks per host in one continuously batched pool (decoding.continuous_batching), each row keyed by its own step, so a row's random stream equals grouped decode (QWEN3VL_DECODE_GROUP=2) with the same seeds; grouped decode remains for any non-continuous caller with an even chunk count. Held-out eval (19 chunks) keeps per-chunk greedy decode.",
   "stop_token_ids": [
    151643,
    151645
@@ -161,25 +209,27 @@
  "experiment_id": "qwen3vl-8b-geo3k-v3-v5p64-20261011",
  "file_sha256": {
   "checkpoint_archive.py": "7c00095ab4b27a81b2399003a393ec470d12dd799c59ada26ad24c365e4bfdd6",
-  "config-train.yaml": "e79fd2efc7bef8b5bba2731e9b93cb0dfae6f379da942e76f4414b69784582ff",
+  "config-train.yaml": "9a2c8a509810ec72ce0b244de554565292d3bf1ea3f14753ee28c772ca25863e",
   "launch_train.py": "be36aa5567c533f5a8a1796d6ae0901162745496f859830f9315f9ebb65fcaaf",
-  "launch_worker_train.sh": "5ac2b2870ab968bb6708c0ecce32fccecbfbf0a6c38f16829deb49f8c87d6655",
+  "launch_worker_train.sh": "4ab19593947e3c14b80292b6a2c905dbf21d0f60652406d733bba936031f3b2c",
   "source/qwen3vl/grpo/config.py": "cac2e450354292205dc3b43beb9b1d37e428df78dd9b64235e12e13054fd11c5",
   "source/qwen3vl/grpo/data.py": "4a50f4d5ec2865d5ab6e17e59673872b3e5bc80e2e2fe6adb84580d0533922d3",
   "source/qwen3vl/grpo/dynamic_sampling.py": "98f675008f7cf1a7a8cf101f0a07be627a487d36e4a3b7c9f39ffe3fa13ec166",
   "source/qwen3vl/grpo/parity_eval.py": "be40731bd50e23be2b25efb7aff1e12ebfe8f9843a00428b7fda59b4c06f8844",
-  "source/qwen3vl/grpo/runner.py": "54a0367950cfb36703c5b03726f0f79a681cc59a6f798a395916c9756f7379ce",
-  "source/qwen3vl/grpo/runtime.py": "277aa481fd36eee7ae75cac9754a7b064deb7745aaf1c4cf20c96f7a65cf23c2",
+  "source/qwen3vl/grpo/runner.py": "fcbe16408c79a4beaceaadf716277f1f0bc7ea1f1b7d7f9571737a2e4c317b06",
+  "source/qwen3vl/grpo/runtime.py": "e6e66f267e28c448d43517d6ae2924efd54809e95ab33731d4b522829f1d8497",
   "source/qwen3vl/grpo/tracking.py": "042cfd9fc7704bc63af68dbd3212827b330324ab5e75cd323f42584a0b3583e7",
   "source/qwen3vl/grpo/training.py": "becc33f5acb2cb23c7f261dc2a9623e908ae552fc8f6f6be6584a4df3726d238",
-  "source/qwen3vl/model.py": "5f74141c1f2b951966aeab9755a743d80e89a115cbf95ca4e51906bc73f402cb",
+  "source/qwen3vl/model.py": "db7e7c96c612e3d64752ab0893bcfa89d0d8fdf17627534c941c5313565512a6",
   "source/qwen3vl/paged_decode.py": "20c9f3df6243bf1b4af334647b319c2c2a1d407bf664a6408a4181992b97786e",
   "source/qwen3vl/reward_fn/geo3k.py": "c5fa381b560b50ad04f9c94fa23c81abe4b9c08a62d5a367dd341625b1aa0e61",
-  "source/qwen3vl/rollout/qwen3vl_vanilla_rollout.py": "4c2787fe8d6086442df0a6c702199705552ccf8a948c54cefbd18c00ee93f46b",
-  "source/qwen3vl/sampler.py": "7959a2970564b8bdf0aab96baa519636de9fc33da4edfa43770db66ec5bc4ed4",
+  "source/qwen3vl/rollout/qwen3vl_vanilla_rollout.py": "39076040c8f1e5ca0a7a067ff8261f26504948c1a024445d42050b2e61780f06",
+  "source/qwen3vl/sampler.py": "444e75c36ea4ba297d8e953c19cc9ff2cf8e8a29f87cf7672ba6c9f6dbc35043",
   "source/qwen3vl/vision.py": "4190fbb4f69529ce9509914bb3fae2b998584aa0dcca4aad6fe05ab8cdbd14a2",
   "source/tests/accumulate_objective_test.py": "432fdd09af89eb58ee8f030a82818ad27b5a37abdeaee429b9c9315c4592f794",
   "source/tests/causal_mask_test.py": "9c1d8ebbfbbcddead1d9bf94ca0c1f546e64502a3f2198cbe3205750aa99db57",
+  "source/tests/continuous_decode_test.py": "44e8a045b19142c32a13a28fa6a9dd79db97f071922485908383d7408537c8cd",
+  "source/tests/continuous_runtime_test.py": "7758b4d0eb51518965bfdc759099cde9bf5bf438bae81c8feba0f7aa3dd5bed6",
   "source/tests/decode_group_runtime_test.py": "9b97d078d4b17f5fabff1db3a6024307154a8c7faf71410a3bcfea49c08d8780",
   "source/tests/grad_sharding_test.py": "eb749791376155c81e759ee6ba3c38a2415cec5abb885d18ceb87d5b5f51a011",
   "source/tests/group_decode_test.py": "cc4b009a160fc0e697a9e62484089c323b4786557b413689bedf1bf878f10ea9",
@@ -189,11 +239,12 @@
   "source/tests/master_weights_test.py": "6b609db0e260039af60b9d7644db2b69387d90044ba728787c37206d6e9c53b7",
   "source/tests/micro_specs_test.py": "00d4e6c956c4549e4e84d7385a7e2d685115f652f6c284abd9ea54bb0d93d48f",
   "source/tests/nonfinite_probe_test.py": "f7371b60e7dfbbb7d6692db2330504d2cf79a24e8f94602a38f276107c420926",
+  "source/tests/prompt_width_test.py": "bb191fecddcdae2182434fc3bc15a0f3d08222d26eeeb2a851403d958bdb2b9e",
   "source/tests/remat_mode_test.py": "898bfc1f07099cde62d92f60d211d3239a68d1e3186ffe076b420a0798b10ff3",
   "source/tests/single_boxed_reward_test.py": "74ff27dcd67e7552eab4f3916a3219e1576e12ca83a698fc461f2f1924c39398",
   "source/tests/vision_rows_test.py": "a01ceb1001e0dee72b60f8225382880c05141e89687c5b5399b24ec1a6fb72be",
   "supervisor.py": "3f6bf850babdcd8de7d8f07a7f62360b9168c5d3282d40ad469bd25c2a280064",
-  "test_preflight.py": "2cf9c771d579fbe40c6808a6ec2586e9806dc2b367c6637f61c050902ec5fa45",
+  "test_preflight.py": "6ccbc84723652426d8d103d4ee260a51a0b75459f3c2438c3bed79908f8e219b",
   "train-excluded-always-right.json": "0044eda3a149b206c7a61ea720d71d4994c676f807b276388fb87480adc76f35",
   "train_entry.py": "483fc1c1dfe05e375e2d823b5c0916bf9dc4dbc809125c0a420a7fb84eb8a0cd",
   "train_worker.py": "b1c2210a2579bf11b7c2afcf7a16a16315e2c6029aa7edbc0db83c3fe54a420d"
@@ -216,7 +267,7 @@
   "evidence": "analysis/mask-test: 8B fp32 logits on 4 Geo3K test prompts vs HF transformers 4.57.1 -- legacy position mask mean KL 0.120 / top-1 93.7%; index mask with bf16 vision 0.017 / 98.4%; index mask with fp32 vision ~0 / 100% (max |dlogit| 0.0012). Vision tower stays bf16 compute (same in rollout, training and eval).",
   "logits_2026_10_12": "float32 LM-head output changes only rounding: per-token logp error vs an fp32 forward drops ~35% (analysis/correctness2); greedy held-out decoding may differ on near-ties from earlier v3 attempts."
  },
- "parent_manifest_sha256": "b4263335bdde9b409724e85d211ea1ad640e1e41625b56ec039f1d17a1330a24",
+ "parent_manifest_sha256": "9b2d458caf5857b0592bda763088c2e441342dd6b543cde243b82a30c8f0336c",
  "performance": {
   "at": "2026-10-09",
   "changes": [
@@ -234,6 +285,7 @@
    "tensor-parallel rollout (tp4): May-2026 vision-scatter bug unverified as fixed"
   ],
   "note_2026_10_12": "performance.gate (56.6% +/- 2) predates the v3 index-mask change; per model_semantics.comparability v3 held-out scores are not directly comparable to that baseline.",
+  "note_2026_10_13": "Warm rollout step (real-trainer harness, step 2, same prompts/seeds, no eval/checkpoint): 547.8 s (2026-10-12 merge, analysis/integ-timing attempt7) -> 474.1 s with continuous batching (integ-cb; generation on the slowest host 313.4 -> 244.2 s) -> 423.5 s with prompt width 384 + buckets [1024,1536,3072,4096,4480] (integ-p384; generation 220.2 s, warm optimizer update 50.8 -> 44.0 s). First rollout step has ~3 extra compiles (16-row prefill, ring loop per pool size). Peak HBM 81.8 / 95.7 GiB (was 79.8).",
   "profile": "profile/RESULTS.md",
   "projection": "rollout ~7 min per batch vs ~29 min (profiled); to be measured",
   "reason": "attempt 1 (a4a0f147) stopped at step 36 to speed up; rollout was ~77% of time",
@@ -342,7 +394,7 @@
  "schema": 1,
  "seed": 0,
  "source_patches": {
-  "branch": "chenyenru/qwen3vl-tpu geo3k-v3-opt-20261012 @ a1576a9 (source/ == that tree for qwen3vl/ and tests/)",
+  "branch": "chenyenru/qwen3vl-tpu geo3k-v3-opt-20261012, commit after b60c3cc recorded in analysis/merge-20261013/NOTES.md (its qwen3vl/ and tests/ == source/ == dev-opt4 d3e4c91)",
   "changes": [
    "etils.epath for gs:// restore metadata and resolved-config paths",
    "evaluate at the restored boundary on every start",
@@ -370,10 +422,14 @@
    "QWEN3VL_REMAT decoder remat policy (default block, unchanged); tests/remat_mode_test.py",
    "QWEN3VL_DEBUG_NONFINITE=lagged non-blocking probe (runner._check_nonfinite_probe); tests/nonfinite_probe_test.py",
    "tracking.merge_objective_aux: compatibility aliases weighted from the first micro-batch; runner update_check log line",
-   "tests/grpo_core_test.py: misplaced test (blocked collection) moved; per-row vision target expectation"
+   "tests/grpo_core_test.py: misplaced test (blocked collection) moved; per-row vision target expectation",
+   "continuous batching of training rollouts: sampler ring KV cache (_ring_*, _decode_continuous, generate_continuous_with_tokens), model kwarg decode_validity_mask_only, per-row step keys in _sample_token, rollout adapter generate_continuous, runtime generate_in_chunks(continuous=...) + QWEN3VL_DECODE_CB_*, runner passes continuous=True for training rollouts only; CPU tests tests/continuous_decode_test.py, tests/continuous_runtime_test.py",
+   "sampler/_prefill cache_size override (CB ring = prompt width + max_new)",
+   "runner: QWEN3VL_EVAL_PROMPT_LEN keeps the held-out eval prompt width; tests/prompt_width_test.py (left padding inert)"
   ],
   "file": "source-changes.patch",
   "note_2026_10_12": "source_patches.file/sha256 (source-changes.patch, ddcaa8...) are stale: no such file exists in the experiment dir and the change list has grown; the authoritative per-file hashes are file_sha256, and source/ equals branch geo3k-v3-opt-20261012 @ a1576a9. runner.py @ a1576a9 differs from the last TPU-tested runner (6bd23eb) only by the lagged NaN-probe code, inert with QWEN3VL_DEBUG_NONFINITE=0.",
+  "note_2026_10_13": "Code = dev-opt4 d3e4c91 (analysis/merge-20261013/stage.py copies exactly these files). TPU-tested: integ-cb (00a9136 files), cb-check (cf3c2fc), integ-p384, c4cb, c4p384 and correctness3 (3286a8b files == staged code); 3286a8b..d3e4c91 adds only tests/prompt_width_test.py.",
   "sha256": "ddcaa8f7c243035776cfb0821e93469a3f4f93a5c9c9c73878f49773ad3c9aa3"
  },
  "source_snapshot": "copy of the qwen3vl-8b-geo3k-v2-v5p64-20261010 source + single-boxed training reward (training.geo3k_single_boxed)",
@@ -425,7 +481,7 @@
   },
   "generations_per_prompt": 8,
   "global_prompts": 384,
-  "max_sequence_length": 5120,
+  "max_sequence_length": 4480,
   "mesh_shape": [
    8,
    4
@@ -439,10 +495,11 @@
   "rollout_chunks_per_host": 6,
   "rollout_layout": "fsdp4 (rollout.fsdp=true)",
   "sequence_buckets": [
-   2048,
+   1024,
+   1536,
    3072,
    4096,
-   5120
+   4480
   ],
   "train_epochs_cap": 16,
   "training": {
