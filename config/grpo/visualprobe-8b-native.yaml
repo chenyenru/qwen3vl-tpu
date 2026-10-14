@@ -125,6 +125,9 @@ performance:
   # Splash blocks for the per-image vision attention: 0.043 s instead of
   # 0.47 s per 39k-patch window and layer on v5p (scripts/bench_vision_splash.py).
   vision_splash_blocks: '1024,1024,512'
+  # Actor vision attention, forward + fused backward: 0.20 s instead of
+  # 2.19 s per 39,204-patch row and layer on v5p (bench_vision_splash.py --actor).
+  actor_vision_splash_blocks: '1024,1024,512,1024,1024,512'
   sort_micro_by_length: true
   # One 8-row chunk per host: no grouped or continuous decode.
   decode_group: 1
