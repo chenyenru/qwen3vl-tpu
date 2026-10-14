@@ -12,7 +12,7 @@ The sampled answers won't be identical, because GPU and TPU kernels and
 random number generators differ. Compare the learning curves and held-out
 accuracy, not individual answers.
 
-## What v3 got
+## `qwen3vl-tpu`'s geo3k grpo v3 run.
 
 Greedy held-out accuracy on all 601 Geo3K test problems, 4,096-token answer
 budget (verl step = v3 update):
