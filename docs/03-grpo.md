@@ -37,14 +37,13 @@ with it.
 ![Held-out accuracy on the 601 Geo3K test problems](images/geo3k-v3-heldout.svg)
 
 Figure 1: Held-out accuracy of Qwen3-VL-8B-Instruct trained with
-`config/grpo/geo3k-8b.yaml`. Each point is greedy decoding with a 4,096-token
-budget on all 601 Geo3K test problems; every 48 updates is one pass over the
-1,532 training questions. Accuracy rises from 350 (the base model) to 422
-after 4 passes, then fluctuates between 427 and 453 (best, update 368) and
-ends at 442. One evaluation's standard error is about ±12, so neighboring
-points differ mostly by noise. The orange line averages the evaluations
-within one pass (±24 updates) of each point, drawn only where that whole
-window fits inside the run. It flattens at about 434–444 from update 240 on.
+`config/grpo/geo3k-8b.yaml`. Each point is one checkpoint, evaluated with
+greedy decoding and a 4,096-token budget on all 601 Geo3K test problems; the
+dashed line is the base model (58.2%, 350/601). Every 48 updates is one pass
+over the 1,532 training questions. Accuracy reaches 70.2% (422/601) after 4
+passes, then fluctuates between 71.0% and 75.4% (best, 453/601 at update 368)
+and ends at 73.5% (442/601). One evaluation's standard error is about ±2
+points, so neighboring checkpoints differ mostly by noise.
 
 ![Training reward and mean answer length](images/geo3k-v3-training.svg)
 

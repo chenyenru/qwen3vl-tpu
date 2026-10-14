@@ -56,47 +56,29 @@ def moving_average(values, window=WINDOW):
   return out
 
 
-def centered_mean(xs, ys, half_width):
-  """Mean of the points within +-half_width updates of each point.
-
-  Only where the whole window lies inside the run: truncated windows at the
-  ends would average just a couple of points.
-  """
-  inside = [x for x in xs if xs[0] + half_width <= x <= xs[-1] - half_width]
-  means = [
-      sum(y for x2, y in zip(xs, ys) if abs(x2 - x) <= half_width)
-      / sum(1 for x2 in xs if abs(x2 - x) <= half_width)
-      for x in inside
-  ]
-  return inside, means
-
-
 def save(fig, name):
   for suffix in ('pdf', 'svg'):
     fig.savefig(HERE / f'{name}.{suffix}', bbox_inches='tight', pad_inches=0.02)
   plt.close(fig)
 
 
-# Figure 1: held-out accuracy.
+# Figure 1: held-out accuracy, one point per evaluated checkpoint (unsmoothed).
+total = DATA['heldout_total']
 steps = sorted(int(step) for step in DATA['heldout_correct'])
-correct = [DATA['heldout_correct'][str(step)] for step in steps]
+accuracy = [100 * DATA['heldout_correct'][str(step)] / total for step in steps]
 fig, ax = plt.subplots(figsize=(7.0, 3.0))
-# Evaluations are 8 updates apart in the first pass and 16 after; a window in
-# updates (one pass, centered) weights the passes evenly.
-ax.plot(*centered_mean(steps, correct, half_width=24), color=ORANGE,
-        linewidth=2.2, label='1-pass centered mean')
-ax.plot(steps, correct, color=PURPLE, linewidth=1.6, marker='o', markersize=3.5,
-        label='evaluation')
-ax.annotate('base model: 350', (0, 350), xytext=(24, 326), fontsize=10,
+ax.axhline(accuracy[0], color='black', linewidth=0.8, linestyle='--')
+ax.text(384, accuracy[0] + 0.6, f'base model ({accuracy[0]:.1f}%)', fontsize=10,
+        ha='right', va='bottom')
+ax.plot(steps, accuracy, color=PURPLE, linewidth=1.6, marker='o', markersize=3.5)
+best = accuracy.index(max(accuracy))
+ax.annotate(f'best: {accuracy[best]:.1f}%', (steps[best], accuracy[best]),
+            xytext=(steps[best] - 76, 77.2), fontsize=10,
             arrowprops={'arrowstyle': '-', 'color': 'black', 'linewidth': 0.6})
-best = steps[correct.index(max(correct))]
-ax.annotate(f'best: {max(correct)}', (best, max(correct)), xytext=(best - 70, 452),
+ax.annotate(f'final: {accuracy[-1]:.1f}%', (384, accuracy[-1]), xytext=(318, 68.5),
             fontsize=10, arrowprops={'arrowstyle': '-', 'color': 'black', 'linewidth': 0.6})
-ax.annotate(f'final: {correct[-1]}', (384, correct[-1]), xytext=(330, 418),
-            fontsize=10, arrowprops={'arrowstyle': '-', 'color': 'black', 'linewidth': 0.6})
-style(ax, [320, 340, 360, 380, 400, 420, 440, 460])
-ax.set_ylabel(f'Held-out correct (of {DATA["heldout_total"]})')
-ax.legend(loc='lower right', frameon=False)
+style(ax, [55, 60, 65, 70, 75, 80])
+ax.set_ylabel('Held-out accuracy (%)')
 save(fig, 'geo3k-v3-heldout')
 
 # Figure 2: training reward and answer length.
