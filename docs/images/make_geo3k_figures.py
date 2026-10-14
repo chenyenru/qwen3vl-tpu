@@ -56,6 +56,21 @@ def moving_average(values, window=WINDOW):
   return out
 
 
+def centered_mean(xs, ys, half_width):
+  """Mean of the points within +-half_width updates of each point.
+
+  Only where the whole window lies inside the run: truncated windows at the
+  ends would average just a couple of points.
+  """
+  inside = [x for x in xs if xs[0] + half_width <= x <= xs[-1] - half_width]
+  means = [
+      sum(y for x2, y in zip(xs, ys) if abs(x2 - x) <= half_width)
+      / sum(1 for x2 in xs if abs(x2 - x) <= half_width)
+      for x in inside
+  ]
+  return inside, means
+
+
 def save(fig, name):
   for suffix in ('pdf', 'svg'):
     fig.savefig(HERE / f'{name}.{suffix}', bbox_inches='tight', pad_inches=0.02)
@@ -66,7 +81,12 @@ def save(fig, name):
 steps = sorted(int(step) for step in DATA['heldout_correct'])
 correct = [DATA['heldout_correct'][str(step)] for step in steps]
 fig, ax = plt.subplots(figsize=(7.0, 3.0))
-ax.plot(steps, correct, color=PURPLE, linewidth=1.8, marker='o', markersize=3.5)
+# Evaluations are 8 updates apart in the first pass and 16 after; a window in
+# updates (one pass, centered) weights the passes evenly.
+ax.plot(*centered_mean(steps, correct, half_width=24), color=ORANGE,
+        linewidth=2.2, label='1-pass centered mean')
+ax.plot(steps, correct, color=PURPLE, linewidth=1.6, marker='o', markersize=3.5,
+        label='evaluation')
 ax.annotate('base model: 350', (0, 350), xytext=(24, 326), fontsize=10,
             arrowprops={'arrowstyle': '-', 'color': 'black', 'linewidth': 0.6})
 best = steps[correct.index(max(correct))]
@@ -76,6 +96,7 @@ ax.annotate(f'final: {correct[-1]}', (384, correct[-1]), xytext=(330, 418),
             fontsize=10, arrowprops={'arrowstyle': '-', 'color': 'black', 'linewidth': 0.6})
 style(ax, [320, 340, 360, 380, 400, 420, 440, 460])
 ax.set_ylabel(f'Held-out correct (of {DATA["heldout_total"]})')
+ax.legend(loc='lower right', frameon=False)
 save(fig, 'geo3k-v3-heldout')
 
 # Figure 2: training reward and answer length.

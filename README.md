@@ -30,7 +30,8 @@ Held-out accuracy is greedy decoding with a 4,096-token answer budget on all
 Held-out accuracy over training (greedy decoding, 4,096-token budget, all 601
 test problems; 48 updates = one pass over the training questions). After about
 5 passes, scores fluctuate between 427 and 453; one evaluation's standard error
-is about ±12. The final answers had no truncations and no extraction failures. To run it yourself, follow the quickstart below and
+is about ±12. The orange line, a one-pass centered mean of the evaluations,
+shows the plateau at about 434–444. The final answers had no truncations and no extraction failures. To run it yourself, follow the quickstart below and
 [docs/03-grpo.md](docs/03-grpo.md#geo3k-the-reference-recipe), which also
 shows the training reward and answer-length curves to expect.
 

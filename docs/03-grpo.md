@@ -42,7 +42,9 @@ budget on all 601 Geo3K test problems; every 48 updates is one pass over the
 1,532 training questions. Accuracy rises from 350 (the base model) to 422
 after 4 passes, then fluctuates between 427 and 453 (best, update 368) and
 ends at 442. One evaluation's standard error is about ±12, so neighboring
-points differ mostly by noise.
+points differ mostly by noise. The orange line averages the evaluations
+within one pass (±24 updates) of each point, drawn only where that whole
+window fits inside the run. It flattens at about 434–444 from update 240 on.
 
 ![Training reward and mean answer length](images/geo3k-v3-training.svg)
 
