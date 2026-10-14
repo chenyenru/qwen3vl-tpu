@@ -125,10 +125,18 @@ class Qwen3VLVanillaRollout(base_rollout.BaseRollout):
         flat_images.append(image_or_row)
     if not flat_images:
       raise ValueError('Vision shape measurement requires at least one image.')
+    # GRPO repeats each prompt's image object once per generation; process
+    # each distinct object once and count it as often as it appears.
+    distinct = {}
+    for image in flat_images:
+      distinct.setdefault(id(image), image)
     inputs = self._processor.image_processor(
-        images=flat_images, return_tensors=None
+        images=list(distinct.values()), return_tensors=None
     )
-    grid = np.asarray(inputs['image_grid_thw'], dtype=np.int64)
+    position = {key: index for index, key in enumerate(distinct)}
+    grid = np.asarray(inputs['image_grid_thw'], dtype=np.int64)[
+        [position[id(image)] for image in flat_images]
+    ]
     if grid.ndim != 2 or grid.shape[1] != 3 or np.any(grid < 1):
       raise ValueError(
           f'Processor returned invalid image_grid_thw {grid.tolist()}.'

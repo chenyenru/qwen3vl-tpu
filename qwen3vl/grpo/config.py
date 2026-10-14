@@ -295,6 +295,8 @@ class PerformanceSettings:
   vision_window_max: int | None = None
   # Smallest actor vision patch bucket (fewer compiled shapes).
   actor_vision_min_patches: int | None = None
+  # Encode and prefill each GRPO prompt once for all its generations.
+  prefill_once: bool | None = None
   # Train each host's micro-batches longest-first.
   sort_micro_by_length: bool | None = None
   # Decode rollout chunks in groups of this many (1 = off).
@@ -318,6 +320,7 @@ _PERFORMANCE_ENV_NAMES = {
     'causal_mask': 'QWEN3VL_CAUSAL_MASK',
     'vision_window_max': 'QWEN3VL_VISION_WINDOW_MAX',
     'actor_vision_min_patches': 'QWEN3VL_ACTOR_VISION_MIN_PATCHES',
+    'prefill_once': 'QWEN3VL_PREFILL_ONCE',
     'sort_micro_by_length': 'QWEN3VL_SORT_MICRO_BY_LENGTH',
     'decode_group': 'QWEN3VL_DECODE_GROUP',
     'decode_cb_slots': 'QWEN3VL_DECODE_CB_SLOTS',
@@ -348,6 +351,7 @@ _PERFORMANCE_DEFAULTS = {
     'causal_mask': 'index',
     'vision_window_max': 0,
     'actor_vision_min_patches': 0,
+    'prefill_once': False,
     'sort_micro_by_length': False,
     'decode_group': 1,
     'decode_cb_slots': 0,

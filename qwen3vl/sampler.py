@@ -64,6 +64,50 @@ from qwen3vl.vision import VisionGridData
 
 logger = logging.getLogger(__name__)
 
+# QWEN3VL_PREFILL_ONCE=1: rows of one batch with the same prompt text and the
+# same image objects (the generations of a GRPO prompt) are encoded and
+# prefilled once; the logits and KV cache are copied to each of them before
+# the first token is sampled, so per-row seeds still give distinct samples.
+PREFILL_ONCE = os.environ.get('QWEN3VL_PREFILL_ONCE', '0') == '1'
+
+
+def _shared_prompt_rows(
+    prompts: Sequence[str], image_lists: Sequence[Sequence[Any]]
+) -> tuple[np.ndarray, np.ndarray] | None:
+  """Find rows that repeat one prompt and image objects equally often.
+
+  Returns ``(unique_rows, inverse)``: the first row of each distinct input
+  and, for every row, the position of its input in ``unique_rows``. Returns
+  None when every row is distinct, or when inputs repeat unequally (then a
+  scaled vision target would not bound the distinct images).
+  """
+  first: dict[tuple[Any, ...], int] = {}
+  unique_rows, inverse = [], []
+  for row, (prompt, images) in enumerate(zip(prompts, image_lists)):
+    key = (prompt, tuple(id(image) for image in images))
+    if key not in first:
+      first[key] = len(unique_rows)
+      unique_rows.append(row)
+    inverse.append(first[key])
+  if len(unique_rows) == len(inverse):
+    return None
+  counts = np.bincount(np.asarray(inverse))
+  if np.any(counts != counts[0]):
+    return None
+  return np.asarray(unique_rows, np.int32), np.asarray(inverse, np.int32)
+
+
+def _scale_vision_target(
+    target: tuple[int, int, int], unique: int, rows: int
+) -> tuple[int, int, int] | None:
+  """Shrink a ``rows``-row vision target to ``unique`` equally repeated rows."""
+  patches, windows, hw = target
+  if (patches * unique) % rows or (hw * unique) % rows or (
+      (windows - 1) * unique) % rows:
+    return None
+  return (patches * unique // rows, (windows - 1) * unique // rows + 1,
+          hw * unique // rows)
+
 
 def _log_rollout_stage(stage: str, start: float | None = None, **fields) -> None:
   parts = [
@@ -407,6 +451,9 @@ class Qwen3VLSampler:
     # top-level JIT, just like decode, and pass parameters dynamically so
     # sync_from_actor() can update weights without rebuilding the callable.
     self._compiled_prefill_model_fn = jax.jit(self._prefill_model_fn)
+    self._compiled_expand_rows = jax.jit(
+        lambda logits, cache, index: (
+            logits[index], jax.tree.map(lambda x: x[index], cache)))
     self._compiled_decode_fn = jax.jit(self._decode_fn)
 
   @property
@@ -475,11 +522,15 @@ class Qwen3VLSampler:
       include_logits: bool,
       include_sampled_logprobs: bool,
       cache_size: int | None = None,
+      shared_rows: tuple[np.ndarray, np.ndarray] | None = None,
   ) -> _SamplingState:
     """Run the prefill pass and initialise the sampling state.
 
     ``cache_size`` overrides the sampler's KV cache length for this batch
     (continuous batching sizes its ring to prompt + max_new_tokens).
+    ``shared_rows`` = (unique_rows, inverse) from ``_shared_prompt_rows``:
+    the model runs on ``unique_rows`` only (``pixel_values``/``vision_grid``
+    hold just their images) and its logits and cache are copied to every row.
     """
     prefill_start = time.perf_counter()
     batch_size, seq_len = input_ids.shape
@@ -509,8 +560,15 @@ class Qwen3VLSampler:
     token_valid_mask[:, :seq_len] = np.asarray(attention_mask, dtype=bool)
     token_valid_mask_jax = jnp.asarray(token_valid_mask, dtype=jnp.bool_)
 
+    model_ids, model_mask, model_positions = (
+        input_ids_jax, attn_mask_jax, positions_3d)
+    if shared_rows is not None:
+      unique_rows = jnp.asarray(shared_rows[0])
+      model_ids = input_ids_jax[unique_rows]
+      model_mask = attn_mask_jax[unique_rows]
+      model_positions = positions_3d[:, unique_rows]
     cache = self._model.init_cache(
-        batch_size, cache_size or self._cache_size, self._dtype)
+        int(model_ids.shape[0]), cache_size or self._cache_size, self._dtype)
 
     stop_prefill_heartbeat = _start_rollout_heartbeat(
         'prefill_jit_execute',
@@ -522,13 +580,16 @@ class Qwen3VLSampler:
     try:
       logits, cache = self._run_compiled_prefill_model(
           self._flattened_model_state,
-          input_ids_jax,
-          positions_3d,
+          model_ids,
+          model_positions,
           pixel_values_jax,
           vision_grid,
           cache,
-          attn_mask_jax.astype(jnp.bool_),
+          model_mask.astype(jnp.bool_),
       )
+      if shared_rows is not None:
+        logits, cache = self._compiled_expand_rows(
+            logits, cache, jnp.asarray(shared_rows[1]))
       _block_until_ready((logits, cache))
     finally:
       stop_prefill_heartbeat()
@@ -890,6 +951,23 @@ class Qwen3VLSampler:
     eos_ids = jnp.array(eos_tokens if eos_tokens else [eos_id])
 
     image_lists = normalize_image_rows(images, len(prompts))
+    shared_rows = (
+        _shared_prompt_rows(prompts, image_lists)
+        if PREFILL_ONCE and not paged_decode.ENABLED else None
+    )
+    if shared_rows is not None and forced_vision_length is not None and any(
+        image_lists):
+      scaled = _scale_vision_target(
+          (forced_vision_length, forced_vision_windows, forced_vision_hw),
+          len(shared_rows[0]), len(prompts))
+      if scaled is None:
+        shared_rows = None
+      else:
+        forced_vision_length, forced_vision_windows, forced_vision_hw = scaled
+    all_prompts = prompts
+    if shared_rows is not None:
+      prompts = [prompts[row] for row in shared_rows[0]]
+      image_lists = [image_lists[row] for row in shared_rows[0]]
     encode_kwargs = dict(
         vcfg=self._config.vision_config,
         truncation=False,
@@ -953,6 +1031,16 @@ class Qwen3VLSampler:
           target_hw=forced_vision_hw,
       )
 
+    if shared_rows is not None:
+      # Every row's tokens, mask and positions; the model sees unique rows.
+      inverse = shared_rows[1]
+      batch = batch.replace(
+          input_tokens=np.asarray(batch.input_tokens)[inverse],
+          input_mask=np.asarray(batch.input_mask)[inverse],
+          completion_mask=np.asarray(batch.completion_mask)[inverse],
+          positions=np.asarray(batch.positions)[:, inverse],
+      )
+      prompts = all_prompts
     seq_len = batch.input_tokens.shape[1]
     total_sampling_steps = seq_len + max_new_tokens
     cache_size = cache_size or self._cache_size
@@ -979,6 +1067,7 @@ class Qwen3VLSampler:
         include_logits=False,
         include_sampled_logprobs=return_logprobs,
         cache_size=cache_size,
+        shared_rows=shared_rows,
     )
 
     return dict(
