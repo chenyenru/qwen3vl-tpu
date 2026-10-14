@@ -182,6 +182,18 @@ On the real native prefill (prefill once, warm, every host; `scripts/profile_rol
 From the first profile to here, a native 8-row prefill went from 135 s to
 6.1 s per host.
 
+The smoke runs again with both (commit 10ee904; rank 0, warm second step):
+
+| | Original | `prefill_once` | + skip + blocks |
+| --- | --- | --- | --- |
+| Native rollout step | 139 s (prefill 128 s) | 34 s (prefill 28.5 s) | **12.0 s (prefill 4.9 s)** |
+| 1024² rollout step | 31 s (prefill 15.0 s) | 11.6 s (prefill 2.6 s) | **9.7 s (prefill 1.9 s)** |
+| Trainer start to exit, native / 1024² | 36.6 / 13.2 min | 33.2 / 13.5 min | 29.0 / 13.3 min |
+
+Both exited 0 on 8/8 hosts with healthy updates (gradient norms 1.1–1.9);
+peak HBM was unchanged (53.9 and 80.2 GiB). Decode time depends on how long
+the sampled answers are, so the 1024² steps vary more than their prefill.
+
 What is left is small: the dense vision layers, the decoder prefill and about
 1 s of host image processing. Further options are splitting each window over
 a host's 4 chips (every chip still computes all of it) and the same block
