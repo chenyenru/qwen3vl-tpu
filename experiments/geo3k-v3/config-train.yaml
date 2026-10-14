@@ -11,12 +11,12 @@ data:
   system_prompt: You are a helpful assistant.
 rollout:
   engine: vanilla
-  prompts_per_process: 48
+  prompts_per_process: 4
   generations_per_prompt: 8
   max_new_tokens: 4096
   prompt_length: 384
   cache_size: 5120
-  batch_size: 64
+  batch_size: 32
   fsdp: true
   temperature: 1.0
   top_p: 1.0
@@ -33,9 +33,9 @@ training:
   learning_rate: 2.0e-06
   kl_coefficient: 0.0
   reward_alpha: 0.1
-  prompt_micro_batch_size: 96
+  prompt_micro_batch_size: 32
   completion_micro_batch_size: 2
-  max_steps: 240
+  max_steps: 384
   weight_decay: 0.01
   grad_clip: 1.0
   advantage_epsilon: 1.0e-06
@@ -57,7 +57,7 @@ vision:
   forced_hw: 65536
 checkpoint:
   directory: gs://rebecca_central1/qwen3vl-8b-geo3k-v3-v5p64-20261011/checkpoints
-  every_n_steps: 40
+  every_n_steps: 32
   max_to_keep: 2
 logging:
   wandb_enabled: true

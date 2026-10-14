@@ -59,7 +59,8 @@ export QWEN3VL_DEBUG_NONFINITE=0
 # reviews/review5-*, review6-*): a pool of 128 slots over a ring KV cache (prompt width + max_new = 4480 slots),
 # 16-row admissions, 32-step decode segments, pool shrinks to 32 once every row is admitted. Same per-row seeds as
 # grouped decode (QWEN3VL_DECODE_GROUP=2 still applies to any non-continuous caller). Held-out eval is unchanged.
-export QWEN3VL_DECODE_CB_SLOTS=128 QWEN3VL_DECODE_CB_ADMIT=16 QWEN3VL_DECODE_CB_SEGMENT=32 QWEN3VL_DECODE_CB_MIN_SLOTS=32
+# 2026-10-13 batch change: 32 answers per host per rollout -> a 32-slot pool (128 slots would decode empty rows).
+export QWEN3VL_DECODE_CB_SLOTS=32 QWEN3VL_DECODE_CB_ADMIT=16 QWEN3VL_DECODE_CB_SEGMENT=32 QWEN3VL_DECODE_CB_MIN_SLOTS=16
 # Training rollouts use rollout.prompt_length=384 (longest real prompt: 350 train / 345 test tokens); the held-out
 # eval keeps its 1024-token prompt width (user, 2026-10-13), so its shapes match every earlier v3 eval design.
 export QWEN3VL_EVAL_PROMPT_LEN=1024

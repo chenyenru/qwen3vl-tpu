@@ -23,15 +23,19 @@ def test_manifest_and_order_hashes():
 
 def test_config_matches_protocol():
     c=yaml.safe_load((R/'config-train.yaml').read_text())
-    assert c['training']['max_steps']==240 and c['rollout']['dynamic_sampling_rounds']==1 and c['training']['learning_rate']==2e-6 and c['training']['lr_warmup_steps']==10 and c['training']['clip_epsilon_high']==0.28 and c['training']['loss_aggregation']=='token-mean' and c['rollout']['prompts_per_process']==48 and c['rollout']['generations_per_prompt']==8 and c['training']['prompt_micro_batch_size']==96 and c['training']['kl_coefficient']==0.0 and c['training']['master_weights_dtype']=='float32' and c['training']['geo3k_single_boxed'] is True and c['checkpoint']['every_n_steps']==40 and c['checkpoint']['max_to_keep']==2
-    P=json.loads((R/'protocol-train.json').read_text());assert P['recovery']['save_every_optimizer_updates']==c['checkpoint']['every_n_steps']==40
+    assert c['training']['max_steps']==384 and c['rollout']['dynamic_sampling_rounds']==1 and c['training']['learning_rate']==2e-6 and c['training']['lr_warmup_steps']==10 and c['training']['clip_epsilon_high']==0.28 and c['training']['loss_aggregation']=='token-mean' and c['rollout']['prompts_per_process']==4 and c['rollout']['generations_per_prompt']==8 and c['training']['prompt_micro_batch_size']==32 and c['training']['kl_coefficient']==0.0 and c['training']['master_weights_dtype']=='float32' and c['training']['geo3k_single_boxed'] is True and c['checkpoint']['every_n_steps']==32 and c['checkpoint']['max_to_keep']==2
+    P=json.loads((R/'protocol-train.json').read_text());assert P['recovery']['save_every_optimizer_updates']==c['checkpoint']['every_n_steps']==32
     assert c['checkpoint']['directory']=='gs://rebecca_central1/qwen3vl-8b-geo3k-v3-v5p64-20261011/checkpoints'
-    assert c['rollout']['max_new_tokens']==4096 and c['rollout']['batch_size']==64 and c['rollout']['fsdp'] is True and c['training']['completion_micro_batch_size']==2
+    assert c['rollout']['max_new_tokens']==4096 and c['rollout']['batch_size']==32 and c['rollout']['fsdp'] is True and c['training']['completion_micro_batch_size']==2
     assert (c['vision']['forced_length'],c['vision']['forced_windows'],c['vision']['forced_hw'])==(65536,65,65536)
     assert c['training']['sequence_buckets']==[1024,1536,3072,4096,4480] and c['training']['max_sequence_length']==4480
     assert c['rollout']['prompt_length']==384 and c['rollout']['cache_size']==5120
     L=(R/'launch_worker_train.sh').read_text()
-    assert 'export QWEN3VL_DECODE_CB_SLOTS=128 QWEN3VL_DECODE_CB_ADMIT=16 QWEN3VL_DECODE_CB_SEGMENT=32 QWEN3VL_DECODE_CB_MIN_SLOTS=32' in L
+    P2=json.loads((R/'protocol-train.json').read_text());T=P2['training']
+    assert (T['prompts_per_host'],T['prompts_per_update'],T['rollout_batches'],T['optimizer_updates'])==(4,32,384,384)
+    assert P2['evaluation']['batches']==[0,8,16,24,32,40,48,64,80,96,112,128,144,160,176,192,208,224,240,256,272,288,304,320,336,352,368,384] and c['rollout']['dynamic_sampling_rounds']==1
+    import supervisor as _S;assert _S.TOTAL==384
+    assert 'export QWEN3VL_DECODE_CB_SLOTS=32 QWEN3VL_DECODE_CB_ADMIT=16 QWEN3VL_DECODE_CB_SEGMENT=32 QWEN3VL_DECODE_CB_MIN_SLOTS=16' in L
     assert 'export QWEN3VL_EVAL_PROMPT_LEN=1024' in L and 1024+c['rollout']['max_new_tokens']<=c['rollout']['cache_size']
     assert c['training']['dapo_overlong_buffer_length']==1024 and c['logging']['wandb_enabled'] is True
 
@@ -52,10 +56,10 @@ def test_classifier():
     assert S.classify(_rows(t,{3:dict(error='ssh')}),t)[0]=='incomplete'
     assert S.classify(_rows(t,{2:dict(identity_matches=False)}),t)[0]=='incomplete'
     assert S.classify(_rows(t,{5:dict(heartbeat_at=t-S.HEARTBEAT_STALE_S-5)}),t)[0]=='incomplete'
-    done={w:dict(wrapper_exists=False,child_exists=False,state='SUCCEEDED',optimizer_step=240,latest_durable_step=240) for w in range(8)}
+    done={w:dict(wrapper_exists=False,child_exists=False,state='SUCCEEDED',optimizer_step=S.TOTAL,latest_durable_step=S.TOTAL) for w in range(8)}
     assert S.classify(_rows(t,done),t)[0]=='succeeded'
-    short={w:dict(wrapper_exists=False,child_exists=False,state='SUCCEEDED',optimizer_step=236) for w in range(8)}
-    assert S.classify(_rows(t,short),t)[0]=='exited'  # success flag without reaching 240 is not completion
+    short={w:dict(wrapper_exists=False,child_exists=False,state='SUCCEEDED',optimizer_step=S.TOTAL-4) for w in range(8)}
+    assert S.classify(_rows(t,short),t)[0]=='exited'  # success flag without reaching TOTAL is not completion
     failed={w:dict(wrapper_exists=False,child_exists=False,state='FAILED',exit_code=1) for w in range(8)}
     assert S.classify(_rows(t,failed),t)[0]=='exited'
     part={w:dict(wrapper_exists=False,child_exists=False,state='FAILED') for w in range(4)}
@@ -138,14 +142,14 @@ def _tick_with(db,ex,rows=None,start=True,describe=None,describe_result=None):
     return s,calls
 
 def test_completion_reconciled_after_crash():
-    db=_DB('ACTIVE');ex=_EX([dict(run_id='aaaa1111',shard_id='train-seed0',state='SUCCEEDED',claim_token='t',created_at=0,output_uri='gs://x')])
+    db=_DB('ACTIVE');ex=_EX([dict(run_id='aaaa1111',shard_id='train-seed0-cont384',state='SUCCEEDED',claim_token='t',created_at=0,output_uri='gs://x')])
     s,_=_tick_with(db,ex);assert db.lifecycles==['COMPLETED'] and s['phase']=='completed'
     db=_DB('COMPLETED');s,_=_tick_with(db,_EX([]));assert s['phase']=='completed' and db.lifecycles==[]
 
 def test_adoption_and_no_fence_while_child_alive():
     t=time.time()
     rows=_rows(t,{w:dict(wrapper_exists=False,child_exists=(w==2),heartbeat_at=t-3600,identity_matches=True) for w in range(8)})
-    db=_DB('ACTIVE');ex=_EX([dict(run_id='bbbb2222',shard_id='train-seed0',state='RUNNING',claim_token='t',created_at=t-7200)])
+    db=_DB('ACTIVE');ex=_EX([dict(run_id='bbbb2222',shard_id='train-seed0-cont384',state='RUNNING',claim_token='t',created_at=t-7200)])
     s,calls=_tick_with(db,ex,rows)
     assert s['attempt']=='bbbb2222' and s['phase'] in {'observation-incomplete','partial-exit'}
     assert 'ABSENT' not in ex.observed and not calls  # a live child blocks fencing; no absence probe was even needed
@@ -158,7 +162,7 @@ def test_cloud_absence_never_fences_live_process():
     over={w:dict(wrapper_exists=False,child_exists=False,heartbeat_at=t-3600) for w in range(8)}
     over[0]=dict(error='ssh timeout');over[4]=dict(wrapper_exists=False,child_exists=True,heartbeat_at=t-3600)
     rows=_rows(t,over)
-    run=dict(run_id='dddd4444',shard_id='train-seed0',state='RUNNING',claim_token='t',created_at=t-7200)
+    run=dict(run_id='dddd4444',shard_id='train-seed0-cont384',state='RUNNING',claim_token='t',created_at=t-7200)
     nf=_R(1,'');nf.stderr='ERROR: NOT_FOUND: node not found'
     for kw in (dict(describe_result=nf),dict(describe={'state':'PREEMPTED','id':'1'})):
         ex=_EX([run]);s,calls=_tick_with(_DB('ACTIVE'),ex,rows,**kw)
@@ -168,8 +172,21 @@ def test_cloud_absence_never_fences_live_process():
     ex=_EX([run]);s,_=_tick_with(_DB('ACTIVE'),ex,_rows(t,dead),describe_result=nf);assert ex.observed==['ABSENT'] and s['phase']=='pending-capacity'
 
 def test_completion_reconciled_without_start_authorization():
-    db=_DB('ACTIVE');ex=_EX([dict(run_id='eeee5555',shard_id='train-seed0',state='SUCCEEDED',claim_token='t',created_at=0,output_uri='gs://y')])
+    db=_DB('ACTIVE');ex=_EX([dict(run_id='eeee5555',shard_id='train-seed0-cont384',state='SUCCEEDED',claim_token='t',created_at=0,output_uri='gs://y')])
     s,_=_tick_with(db,ex,start=False);assert db.lifecycles==['COMPLETED'] and s['phase']=='completed'
+
+
+def test_verify_completion_code_recovers_missing_final_receipt():
+    # 2026-10-13 (review 10): the remote check recreates a missing final receipt from the finalized checkpoint metadata.
+    import supervisor as S
+    saved=S.remote_python;seen=[]
+    S.remote_python=lambda w,code,timeout=90:seen.append(code) or _R(1,'')
+    try:
+        try:S.verify_completion()
+        except RuntimeError:pass
+    finally:S.remote_python=saved
+    assert len(seen)==8 and 'recovered_by' in seen[0] and '_CHECKPOINT_METADATA' in seen[0]
+    compile(seen[0],'verify_completion','exec')
 
 if __name__=='__main__':
     for name,fn in list(globals().items()):

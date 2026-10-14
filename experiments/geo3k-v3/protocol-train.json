@@ -1,6 +1,6 @@
 {
  "comparison": "qwen3vl-8b-geo3k-v2-v5p64-20261010 (fp32 master, LR 3e-6, KL 0): held-out 341,377,401,429,410,433,391,458,397,136,134,100,63 at steps 0..240 by 20; collapsed after step 160 by repeating the final \\boxed answer without stopping (greedy). Baseline 341-350. Held-out protocol unchanged.",
- "config_sha256": "9a2c8a509810ec72ce0b244de554565292d3bf1ea3f14753ee28c772ca25863e",
+ "config_sha256": "5a8f850e35d4fee62a9f49fd5b1d9fa6ff4545418220ea405b482ccbce634871",
  "coordination": "all error/decision exchange in train_entry.py uses runtime.gather_host_int_array (JAX coordination service KV, bounded timeout), not TPU collectives",
  "data_filter": {
   "excluded": 569,
@@ -21,6 +21,25 @@
  },
  "decision_record": {
   "at": "2026-10-09",
+  "batch_2026_10_13": {
+   "agent_choices": [
+    "LR 2e-6 and 10 warmup steps kept (last user LR decision; asked twice, not changed)",
+    "held-out eval every 8 updates (7 evals) instead of every 5 rollout batches (11 evals)",
+    "checkpoint cadence kept at 40 + final",
+    "CB pool 32 slots / min 16 for 32 answers per host per rollout; rollout.batch_size 32 (one chunk)",
+    "vision caps unchanged (65536/65/65536 bound 32-row chunks; admissions pad 16 rows to 32768)"
+   ],
+   "at": "2026-10-13",
+   "by": "user",
+   "decisions": [
+    "256 answers per optimizer update (32 prompts x 8 generations), 1 update per rollout (on-policy)",
+    "dynamic sampling off",
+    "one pass over the data: 48 updates (1,532/32 = 47.9)",
+    "start the run"
+   ],
+   "previous": "96 prompts x 8 = 768 answers per update, 4 updates per 384-prompt rollout, 240 updates (v2 time-budget choice; used by v3 attempts 08ea99c3 and 51eca75b)",
+   "untested": "first run of the 32-prompt geometry (1 chunk per host, 32-slot CB pool, 16 micro-steps per update); CB single-chunk dispatch is CPU-tested (tests/continuous_runtime_test.py)"
+  },
   "budget": 4096,
   "by": "user",
   "checkpoint_cadence": {
@@ -36,6 +55,34 @@
    "storage_test": "storage-test.json (8/8 hosts saved, restored and matched; scratch deleted)",
    "value": "Orbax directly to gs://rebecca_central1/qwen3vl-8b-geo3k-v5p64-20261009/checkpoints",
    "why": "NFS not viable (25 GB free on worker-0 boot disk vs ~79 GB per checkpoint; multi-host disk attach is read-only)"
+  },
+  "continuation_2026_10_13": {
+   "agent_choices": [
+    "held-out eval every 16 updates after 48 (9 more evals)",
+    "checkpoints every 32 updates + final (more often than 40, given the v2 collapse after ~9 passes)",
+    "continuation runs as a new Jobman shard train-seed0-cont192 (registered by launch_train.py via register_experiment_shards); its first launch resumes from the latest finished checkpoint (48); Jobman lifecycle set back to ACTIVE; supervisor completion logic unchanged",
+    "orbax max_to_keep 2 kept (user decision): saving 64 deletes 40, 96 deletes 48",
+    "supervisor.verify_completion recreates a missing final receipt from the finalized checkpoint metadata (review 10)",
+    "guard unchanged: logp_mean < -0.92, held-out extraction failures > 197 (user)"
+   ],
+   "at": "2026-10-13",
+   "by": "user",
+   "decisions": [
+    "continue v3 from checkpoint 48 for 4 passes in total (192 updates)"
+   ],
+   "first_attempt": "e78ceaa6: 48 updates, held-out 350, 338, 354, 377, 364, 361, 356/601 at 0..48; checkpoints 40, 48"
+  },
+  "continuation_384_2026_10_13": {
+   "agent_choices": [
+    "new Jobman shard train-seed0-cont384 (train-seed0-cont192 SUCCEEDED); first launch resumes from checkpoint 192",
+    "settings unchanged: eval every 16, checkpoints every 32 + final, max_to_keep 2, guard 197/-0.92"
+   ],
+   "at": "2026-10-13",
+   "by": "user",
+   "decisions": [
+    "continue v3 from checkpoint 192 to 384 updates in total (8 passes)"
+   ],
+   "previous_attempt": "25fad8d0: updates 48-192; held-out 356, 379, 381, 389, 392, 410, 408, 405, 397, 422/601 at 48..192"
   },
   "early_stop": "review held-out curve at each eval; stop early if it plateaus (user decision)",
   "evidence": {
@@ -154,7 +201,7 @@
   }
  },
  "decoding": {
-  "continuous_batching": "training rollouts: QWEN3VL_DECODE_CB_SLOTS=128 ADMIT=16 SEGMENT=32 MIN_SLOTS=32 (sampler.generate_continuous_with_tokens): finished rows leave the pool, 16-row prefills refill it, ring KV cache of prompt width + max_new (4480) slots with one shared write cursor; each row keys its sampler by its own step, so its random stream equals grouped/batch decode with the same row seeds. Distribution evidence: analysis/cb-check (3,072 answers, same seeds: 19.4% token-identical vs 20.5% for a slot-permutation control, shared-prefix |dlogp| 0.006, accuracy 55.86% vs 56.15% +- 0.57%), analysis/c4cb + c4p384 (per-token spread). Held-out eval keeps per-chunk greedy decode at prompt width 1024 (QWEN3VL_EVAL_PROMPT_LEN=1024).",
+  "continuous_batching": "training rollouts: QWEN3VL_DECODE_CB_SLOTS=32 ADMIT=16 SEGMENT=32 MIN_SLOTS=16 (2026-10-13 batch change; 128 / min 32 when each host generated 384 answers per rollout) (sampler.generate_continuous_with_tokens): finished rows leave the pool, 16-row prefills refill it, ring KV cache of prompt width + max_new (4480) slots with one shared write cursor; each row keys its sampler by its own step, so its random stream equals grouped/batch decode with the same row seeds. Distribution evidence: analysis/cb-check (3,072 answers, same seeds: 19.4% token-identical vs 20.5% for a slot-permutation control, shared-prefix |dlogp| 0.006, accuracy 55.86% vs 56.15% +- 0.57%), analysis/c4cb + c4p384 (per-token spread). Held-out eval keeps per-chunk greedy decode at prompt width 1024 (QWEN3VL_EVAL_PROMPT_LEN=1024).",
   "lm_head_logits": "float32 (QWEN3VL_LOGITS_F32=1) in rollout, evaluation and training",
   "max_new_tokens": 4096,
   "max_prompt_tokens": {
@@ -178,23 +225,38 @@
  "evaluation": {
   "batches": [
    0,
-   5,
-   10,
-   15,
-   20,
-   25,
-   30,
-   35,
+   8,
+   16,
+   24,
+   32,
    40,
-   45,
-   50,
-   55,
-   60
+   48,
+   64,
+   80,
+   96,
+   112,
+   128,
+   144,
+   160,
+   176,
+   192,
+   208,
+   224,
+   240,
+   256,
+   272,
+   288,
+   304,
+   320,
+   336,
+   352,
+   368,
+   384
   ],
   "evaluator_sha256": "4fa8759f044e1ef33ab71c555ce3e20acba710a41d73016ef046d94c0945a569",
   "max_new_tokens": 4096,
   "metric": "boxed-answer accuracy with mathruler; format reported separately",
-  "note": "greedy 4096-token held-out eval every 5 rollout batches (13 evals incl. step 0); shapes held fixed so scores are comparable",
+  "note": "greedy 4096-token held-out eval at prompt width 1024: every 8 updates through 48 (first attempt), then every 16 updates to 192; the resumed attempt re-runs the eval at its restored boundary (48) under the new manifest; continued to 384 (eval every 16 updates)",
   "results_prefix": "gs://rebecca_central1/qwen3vl-8b-geo3k-v3-v5p64-20261011/evaluation/train-<manifest_sha256[:16]>/update-<optimizer_step>/",
   "resume": "evaluator runs at the restored boundary on every start and skips steps whose summary exists",
   "seed": 0,
@@ -209,9 +271,9 @@
  "experiment_id": "qwen3vl-8b-geo3k-v3-v5p64-20261011",
  "file_sha256": {
   "checkpoint_archive.py": "7c00095ab4b27a81b2399003a393ec470d12dd799c59ada26ad24c365e4bfdd6",
-  "config-train.yaml": "9a2c8a509810ec72ce0b244de554565292d3bf1ea3f14753ee28c772ca25863e",
-  "launch_train.py": "be36aa5567c533f5a8a1796d6ae0901162745496f859830f9315f9ebb65fcaaf",
-  "launch_worker_train.sh": "4ab19593947e3c14b80292b6a2c905dbf21d0f60652406d733bba936031f3b2c",
+  "config-train.yaml": "5a8f850e35d4fee62a9f49fd5b1d9fa6ff4545418220ea405b482ccbce634871",
+  "launch_train.py": "3d81cd024cdbb3073013e1e869312da099f4e1f0b9c6294645e0e4f31463412e",
+  "launch_worker_train.sh": "cb6b656c7c9f8f30c8826d70a6fce1be67f7973db47e2885a8f08395d3b8b093",
   "source/qwen3vl/grpo/config.py": "cac2e450354292205dc3b43beb9b1d37e428df78dd9b64235e12e13054fd11c5",
   "source/qwen3vl/grpo/data.py": "4a50f4d5ec2865d5ab6e17e59673872b3e5bc80e2e2fe6adb84580d0533922d3",
   "source/qwen3vl/grpo/dynamic_sampling.py": "98f675008f7cf1a7a8cf101f0a07be627a487d36e4a3b7c9f39ffe3fa13ec166",
@@ -243,10 +305,10 @@
   "source/tests/remat_mode_test.py": "898bfc1f07099cde62d92f60d211d3239a68d1e3186ffe076b420a0798b10ff3",
   "source/tests/single_boxed_reward_test.py": "74ff27dcd67e7552eab4f3916a3219e1576e12ca83a698fc461f2f1924c39398",
   "source/tests/vision_rows_test.py": "a01ceb1001e0dee72b60f8225382880c05141e89687c5b5399b24ec1a6fb72be",
-  "supervisor.py": "3f6bf850babdcd8de7d8f07a7f62360b9168c5d3282d40ad469bd25c2a280064",
-  "test_preflight.py": "6ccbc84723652426d8d103d4ee260a51a0b75459f3c2438c3bed79908f8e219b",
+  "supervisor.py": "4f3f2170e118cee257b40eda59be09df03f3f22aae1618dffa057c9bb0a50b81",
+  "test_preflight.py": "47d038ac9ebaef5ecfdfe3593fe9270f19a9f9f04e52f37a9db09c7dc81dac01",
   "train-excluded-always-right.json": "0044eda3a149b206c7a61ea720d71d4994c676f807b276388fb87480adc76f35",
-  "train_entry.py": "483fc1c1dfe05e375e2d823b5c0916bf9dc4dbc809125c0a420a7fb84eb8a0cd",
+  "train_entry.py": "c896ae3a18240d96bf996eab1673e9e1861190a37160793050ca20069fda52ab",
   "train_worker.py": "b1c2210a2579bf11b7c2afcf7a16a16315e2c6029aa7edbc0db83c3fe54a420d"
  },
  "image": {
@@ -267,7 +329,7 @@
   "evidence": "analysis/mask-test: 8B fp32 logits on 4 Geo3K test prompts vs HF transformers 4.57.1 -- legacy position mask mean KL 0.120 / top-1 93.7%; index mask with bf16 vision 0.017 / 98.4%; index mask with fp32 vision ~0 / 100% (max |dlogit| 0.0012). Vision tower stays bf16 compute (same in rollout, training and eval).",
   "logits_2026_10_12": "float32 LM-head output changes only rounding: per-token logp error vs an fp32 forward drops ~35% (analysis/correctness2); greedy held-out decoding may differ on near-ties from earlier v3 attempts."
  },
- "parent_manifest_sha256": "9b2d458caf5857b0592bda763088c2e441342dd6b543cde243b82a30c8f0336c",
+ "parent_manifest_sha256": "d57ecd3f1fe2d39befcdaee1fc5ded36886e5449e37bed0e97a91cd6d89d7a30",
  "performance": {
   "at": "2026-10-09",
   "changes": [
@@ -303,26 +365,33 @@
  "purpose": "Qwen3-VL-8B Geo3K GRPO v3: v2 recipe with LR 2e-6, single-boxed training reward and 40-step checkpoints",
  "recovery": {
   "bucket": "rebecca_central1",
-  "checkpoint_cadence": "every 40 optimizer updates; max_to_keep 2",
+  "checkpoint_cadence": "every 32 optimizer updates + final (384); earlier saves from previous attempts; max_to_keep 2",
   "checkpoint_size_note": "fp32 params + fp32 Adam moments: ~96 GB per checkpoint (bf16 was ~48 GB); 2 kept",
   "checkpoint_uri": "gs://rebecca_central1/qwen3vl-8b-geo3k-v3-v5p64-20261011/checkpoints",
   "claims": "launch_train.py runs all preflight before claiming; a failed launch records a first ABSENT only on positive per-host wrapper absence (else UNKNOWN); Jobman frees the claim after a second absence >=30 s later and >=10 min after the claim (recovery supervisor)",
   "hf_repository": null,
-  "lost_progress_target": "user decision 2026-10-11: checkpoints every 40 updates (~10 rollout batches, ~1 h at ~4.5 min/step); a restart before step 40 begins from the original model",
+  "lost_progress_target": "user decision 2026-10-11: checkpoints every 40 updates (~1 h); at ~90 s per update (2026-10-13 batch change) 40 updates is still ~1 h. A restart before step 40 begins from the original model.",
   "max_to_keep": 2,
   "prefix": "qwen3vl-8b-geo3k-v3-v5p64-20261011",
   "public": false,
   "region": "us-central1",
   "resume": "launch_worker_train.sh <worker> <coordinator> <attempt> <deadline> <resume_step>",
   "resume_guard": "at every attempt start (rank 0 decides, all hosts act): unfinished step folders (partial saves of a dead attempt) are deleted; finished checkpoints newer than the resume step, or any on a fresh start, stop the run with a clear message; Orbax skipped saves fail loudly",
-  "save_every_optimizer_updates": 40,
+  "save_every_optimizer_updates": 32,
   "saves": [
    40,
-   80,
-   120,
+   48,
+   64,
+   96,
+   128,
    160,
-   200,
-   240
+   192,
+   224,
+   256,
+   288,
+   320,
+   352,
+   384
   ],
   "tier": "Orbax full state written directly to gs://rebecca_central1/qwen3vl-8b-geo3k-v3-v5p64-20261011/checkpoints (same region as zhuangl-v5p-64); commit verified and receipt written to checkpoint-receipts/ after each save"
  },
@@ -469,30 +538,31 @@
   "file": "train-order-v2-240.json",
   "generator": "Python Random(0) epoch permutations of the 1532 kept question indices",
   "length": 23040,
-  "sha256": "4a2b3c19d94dd2caa8c13dfa109fc538b90402f1edf516e7607e798c9b90a41c"
+  "sha256": "4a2b3c19d94dd2caa8c13dfa109fc538b90402f1edf516e7607e798c9b90a41c",
+  "used": "first 12288 entries (384 rollout batches x 32 prompts): 8 passes over the 1,532 kept questions + the first 32 of pass 9; each optimizer update = one contiguous 32-prompt slice"
  },
  "train_order_sha256": "4a2b3c19d94dd2caa8c13dfa109fc538b90402f1edf516e7607e798c9b90a41c",
  "training": {
-  "answers_per_host_per_rollout": 384,
+  "answers_per_host_per_rollout": 32,
   "completion_micro_batch_size": 2,
   "dynamic_sampling": {
    "note": "off in v2",
    "rounds": 1
   },
   "generations_per_prompt": 8,
-  "global_prompts": 384,
+  "global_prompts": 32,
   "max_sequence_length": 4480,
   "mesh_shape": [
    8,
    4
   ],
-  "optimizer_updates": 240,
-  "passes_over_train": 15.04,
-  "prompts_per_host": 48,
-  "prompts_per_update": 96,
-  "rollout_batch_size": 64,
-  "rollout_batches": 60,
-  "rollout_chunks_per_host": 6,
+  "optimizer_updates": 384,
+  "passes_over_train": 8.0209,
+  "prompts_per_host": 4,
+  "prompts_per_update": 32,
+  "rollout_batch_size": 32,
+  "rollout_batches": 384,
+  "rollout_chunks_per_host": 1,
   "rollout_layout": "fsdp4 (rollout.fsdp=true)",
   "sequence_buckets": [
    1024,

@@ -1,0 +1,74 @@
+model:
+  path: /home/rebecca/geo3k-8b-v5-v5p64-20261013/model
+  size: 8b
+  decoder_attention: xla
+data:
+  id: /home/rebecca/geo3k-8b-v5-v5p64-20261013/dataset
+  split: train
+  task: geo3k
+  train_epochs: 16
+  shuffle_seed: null
+  system_prompt: You are a helpful assistant.
+rollout:
+  engine: vanilla
+  prompts_per_process: 12
+  generations_per_prompt: 8
+  max_new_tokens: 4096
+  prompt_length: 384
+  cache_size: 5120
+  batch_size: 32
+  fsdp: true
+  temperature: 1.0
+  top_p: 1.0
+  dynamic_sampling_rounds: 1
+training:
+  iterations: 1
+  max_sequence_length: 4480
+  sequence_buckets:
+  - 1024
+  - 1536
+  - 3072
+  - 4096
+  - 4480
+  learning_rate: 3.0e-06
+  kl_coefficient: 0.0
+  reward_alpha: 0.1
+  prompt_micro_batch_size: 96
+  completion_micro_batch_size: 2
+  max_steps: 64
+  weight_decay: 0.01
+  grad_clip: 1.0
+  advantage_epsilon: 1.0e-06
+  clip_ratio_c: 3.0
+  dapo_overlong_buffer_length: 1024
+  dapo_overlong_buffer_penalty: 1.0
+  dapo_overlong_max_response_length: 4096
+  lr_warmup_steps: 10
+  clip_epsilon_low: 0.2
+  clip_epsilon_high: 0.28
+  loss_aggregation: token-mean
+  master_weights_dtype: float32
+  geo3k_single_boxed: true
+vision:
+  max_image_size: 512
+  max_image_pixels: 262144
+  forced_length: 65536
+  forced_windows: 65
+  forced_hw: 65536
+checkpoint:
+  directory: gs://rebecca_central1/qwen3vl-8b-geo3k-v5-v5p64-20261013/checkpoints
+  every_n_steps: 16
+  max_to_keep: 2
+logging:
+  wandb_enabled: true
+  wandb_project: qwen3vl-8b-geo3k
+  wandb_run_name: qwen3vl-8b-geo3k-v5-v5p64-20261013-train-seed0
+  wandb_entity: yec01764
+  wandb_run_id: qwen3vl-8b-geo3k-v5-v5p64-20261013-train-seed0
+  wandb_resume: allow
+  sample_dump_directory: /home/rebecca/geo3k-8b-v5-v5p64-20261013/samples
+runtime:
+  run_id: qwen3vl-8b-geo3k-v5-v5p64-20261013
+  mesh_shape:
+  - 8
+  - 4
