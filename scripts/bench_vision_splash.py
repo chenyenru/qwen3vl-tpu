@@ -107,7 +107,7 @@ def main():
   parser.add_argument('--repeats', type=int, default=5)
   parser.add_argument('--actor', action='store_true')
   args = parser.parse_args()
-  if args.patches > args.window:
+  if not args.actor and args.patches > args.window:
     parser.error('--patches must not exceed --window (one image per window)')
   runtime_lib.initialize_jax(rollout_engine='vanilla')
   rank, count = jax.process_index(), jax.process_count()
