@@ -1,4 +1,5 @@
-# Qwen3-VL-8B GRPO on Geo3K: the "v3" recipe (held-out 350 -> 444 of 601).
+# Qwen3-VL-8B GRPO on Geo3K: the "v3" recipe (held-out 350 -> 442 of 601 after
+# 384 updates; best 453 at update 368).
 #   bash scripts/run_rl_vanilla.sh --config config/grpo/geo3k-8b.yaml
 
 model:
@@ -14,7 +15,7 @@ data:
   shuffle_seed: 0
   replicate_prompts: false
   system_prompt: You are a helpful assistant.
-  # for heldout dataset
+  # Drop the 569 training questions the base model always answered correctly.
   exclude_indices_file: config/geo3k/always-right-excluded.json
 
 rollout:
