@@ -16,7 +16,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 DATA = json.loads((HERE / 'geo3k-v3-curves.json').read_text())
-PURPLE, BLUE, ORANGE = '#483e8c', '#1b76d2', '#dc8969'
+BLUE, TERRACOTTA = '#1b76d2', '#c0583a'
 WINDOW = 16  # moving-average window for per-update training metrics
 
 plt.rcParams.update({
@@ -70,7 +70,7 @@ fig, ax = plt.subplots(figsize=(7.0, 3.0))
 ax.axhline(accuracy[0], color='black', linewidth=0.8, linestyle='--')
 ax.text(384, accuracy[0] + 0.6, f'base model ({accuracy[0]:.1f}%)', fontsize=10,
         ha='right', va='bottom')
-ax.plot(steps, accuracy, color=PURPLE, linewidth=1.6, marker='o', markersize=3.5)
+ax.plot(steps, accuracy, color=BLUE, linewidth=1.6, marker='o', markersize=3.5)
 best = accuracy.index(max(accuracy))
 ax.annotate(f'best: {accuracy[best]:.1f}%', (steps[best], accuracy[best]),
             xytext=(steps[best] - 76, 77.2), fontsize=10,
@@ -84,7 +84,7 @@ save(fig, 'geo3k-v3-heldout')
 # Figure 2: training reward and answer length.
 updates = list(range(1, len(DATA['train']['reward']) + 1))
 fig, (left, right) = plt.subplots(1, 2, figsize=(7.0, 2.7))
-for key, color, label in (('answer_accuracy', ORANGE, 'answer accuracy'),
+for key, color, label in (('answer_accuracy', TERRACOTTA, 'answer accuracy'),
                           ('reward', BLUE, 'total reward')):
   values = DATA['train'][key]
   left.plot(updates, values, color=color, linewidth=0.6, alpha=0.3)
@@ -97,8 +97,8 @@ left.legend(loc='lower right', frameon=False)
 left.set_title('(a) Training reward', fontsize=11)
 
 lengths = DATA['train']['mean_length']
-right.plot(updates, lengths, color=PURPLE, linewidth=0.6, alpha=0.3)
-right.plot(updates, moving_average(lengths), color=PURPLE, linewidth=1.8)
+right.plot(updates, lengths, color=BLUE, linewidth=0.6, alpha=0.3)
+right.plot(updates, moving_average(lengths), color=BLUE, linewidth=1.8)
 style(right, [0, 1000, 2000, 3000])
 right.set_xticks(range(0, 385, 96))
 right.set_yticklabels(['0', '1k', '2k', '3k'])
