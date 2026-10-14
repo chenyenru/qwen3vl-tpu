@@ -45,18 +45,59 @@ _VISION_SPLASH_BLOCK_SIZE = 128
 VISION_WINDOW_MAX = int(os.environ.get('QWEN3VL_VISION_WINDOW_MAX', '0'))
 
 
-def parse_splash_blocks(text: str) -> tuple[int, int, int] | None:
-  """Parse 'block_q,block_kv,block_kv_compute' (empty: Splash defaults)."""
+def parse_splash_blocks(
+    text: str, lengths: tuple[int, ...] = (3,)
+) -> tuple[int, ...] | None:
+  """Parse comma-separated Splash block sizes (empty: Splash defaults).
+
+  3 values: block_q,block_kv,block_kv_compute (forward). 6 values add
+  block_q_dkv,block_kv_dkv,block_kv_dkv_compute for a fused backward kernel
+  (dq computed in the dkv kernel); 8 values add block_q_dq,block_kv_dq for
+  separate dq and dkv kernels. ``lengths`` lists the accepted counts.
+  """
   if not text.strip():
     return None
   blocks = tuple(int(value) for value in text.split(','))
-  if (len(blocks) != 3 or any(value <= 0 or value % 128 for value in blocks)
-      or blocks[1] % blocks[2]):
+  if (len(blocks) not in lengths
+      or any(value <= 0 or value % 128 for value in blocks)
+      or blocks[1] % blocks[2]
+      or (len(blocks) >= 6 and blocks[4] % blocks[5])):
     raise ValueError(
-        'vision Splash blocks must be three positive multiples of 128, '
-        'block_q,block_kv,block_kv_compute with block_kv a multiple of '
-        f'block_kv_compute; got {text!r}.')
+        f'vision Splash blocks must be {"/".join(map(str, lengths))} positive '
+        'multiples of 128 (block_q,block_kv,block_kv_compute[,block_q_dkv,'
+        'block_kv_dkv,block_kv_dkv_compute[,block_q_dq,block_kv_dq]]), each '
+        f'kv block a multiple of its compute block; got {text!r}.')
   return blocks
+
+
+def _splash_block_sizes(blocks: tuple[int, ...] | None) -> Any:
+  """Splash BlockSizes for parse_splash_blocks output; unset ones keep 128."""
+  default = splash_attention.BlockSizes.get_default()
+  if blocks is None:
+    return default
+  fields = dict(block_q=blocks[0], block_kv=blocks[1],
+                block_kv_compute=blocks[2])
+  if len(blocks) == 3:
+    fields.update(
+        block_q_dkv=default.block_q_dkv, block_kv_dkv=default.block_kv_dkv,
+        block_kv_dkv_compute=default.block_kv_dkv_compute,
+        block_q_dq=default.block_q_dq, block_kv_dq=default.block_kv_dq)
+  else:
+    fields.update(block_q_dkv=blocks[3], block_kv_dkv=blocks[4],
+                  block_kv_dkv_compute=blocks[5])
+    if len(blocks) == 8:
+      fields.update(block_q_dq=blocks[6], block_kv_dq=blocks[7])
+    else:
+      fields.update(use_fused_bwd_kernel=True)
+  return splash_attention.BlockSizes(**fields)
+
+
+def splash_sequence_unit(blocks: tuple[int, ...] | None) -> int:
+  """Sequence lengths must be a multiple of every q and kv block."""
+  if blocks is None:
+    return _VISION_SPLASH_BLOCK_SIZE
+  sizes = [blocks[0], blocks[1]] + list(blocks[3:5]) + list(blocks[6:8])
+  return math.lcm(*sizes)
 
 
 # Forward Splash block sizes of the rollout's per-window vision attention
@@ -64,6 +105,13 @@ def parse_splash_blocks(text: str) -> tuple[int, int, int] | None:
 # Splash's 128 defaults). Windows are rounded up to a multiple of both blocks.
 VISION_SPLASH_BLOCKS = parse_splash_blocks(
     os.environ.get('QWEN3VL_VISION_SPLASH_BLOCKS', ''))
+# Splash block sizes of the actor's (row-owned, rank-4) vision attention,
+# forward and backward: QWEN3VL_ACTOR_VISION_SPLASH_BLOCKS with 3, 6 or 8
+# values (see parse_splash_blocks). Rows are padded to a multiple of every
+# block; empty keeps Splash's 128 defaults.
+ACTOR_VISION_SPLASH_BLOCKS = parse_splash_blocks(
+    os.environ.get('QWEN3VL_ACTOR_VISION_SPLASH_BLOCKS', ''),
+    lengths=(3, 6, 8))
 # The rollout's per-window attention skips the structural padding window of
 # pad_vision_inputs, whose outputs are discarded. Exact; a switch only so the
 # profile script can compare against the full computation.
@@ -101,14 +149,9 @@ def _vision_splash_kernel(
     mask = splash_attention.MultiHeadMask(
         tuple(full for _ in range(num_heads))
     )
-    block_sizes = (
-        splash_attention.BlockSizes.get_default() if blocks is None
-        else splash_attention.BlockSizes(
-            block_q=blocks[0], block_kv=blocks[1],
-            block_kv_compute=blocks[2]))
     return splash_attention.make_splash_mha(
         mask,
-        block_sizes=block_sizes,
+        block_sizes=_splash_block_sizes(blocks),
         head_shards=1,
         q_seq_shards=1,
         interpret=interpret,
@@ -200,7 +243,7 @@ def _vision_splash_shard_map(
       if interpret
       else _local_splash_vision_attention_compiled
   )
-  if role != 'default':
+  if role != 'default' or blocks is not None:
     local_attention = functools.partial(
         _local_splash_vision_attention, interpret=interpret, role=role,
         blocks=blocks,
@@ -310,12 +353,14 @@ def _splash_vision_attention(
     scale: float,
     data_axis: str | None = None,
     interpret: bool = False,
+    blocks: tuple[int, ...] | None = None,
 ) -> jax.Array:
   """Run memory-bounded full attention with dynamic frame segmentation.
 
   Splash requires block-aligned sequence lengths. Any internal alignment
   patches receive a fresh segment ID, just like the explicit structural
   padding produced by :func:`pad_vision_inputs`, and are removed afterward.
+  ``blocks`` (parse_splash_blocks) sets the forward/backward block sizes.
   """
   if q.ndim not in (3, 4) or k.shape != q.shape or v.shape != q.shape:
     raise ValueError(
@@ -323,11 +368,8 @@ def _splash_vision_attention(
         f'{q.shape}/{k.shape}/{v.shape}.'
     )
   sequence_length = int(q.shape[-2])
-  padded_length = (
-      (sequence_length + _VISION_SPLASH_BLOCK_SIZE - 1)
-      // _VISION_SPLASH_BLOCK_SIZE
-      * _VISION_SPLASH_BLOCK_SIZE
-  )
+  unit = splash_sequence_unit(blocks)
+  padded_length = (sequence_length + unit - 1) // unit * unit
   padding = padded_length - sequence_length
   if padding:
     pad_width = [(0, 0)] * q.ndim
@@ -347,7 +389,7 @@ def _splash_vision_attention(
       int(q.shape[0]) if q.ndim == 4 else 1,
   )
   out = _vision_splash_shard_map(
-      mesh, batch_axis, interpret=interpret
+      mesh, batch_axis, interpret=interpret, blocks=blocks
   )(q, k, v, segment_ids)
   return out[..., :sequence_length, :]
 
@@ -1226,6 +1268,7 @@ class VisionAttention(nnx.Module):
           cu_seqlens,
           scale=self.scale,
           data_axis=data_axis,
+          blocks=ACTOR_VISION_SPLASH_BLOCKS if q.ndim == 4 else None,
       )
     else:
       # QK in bfloat16, matching PyTorch eager: torch.matmul(query, key.T) in

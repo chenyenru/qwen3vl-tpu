@@ -87,3 +87,43 @@ def test_block_parsing():
   for bad in ('1024,1024', '1000,1024,512', '512,512,1024'):
     with pytest.raises(ValueError):
       vision.parse_splash_blocks(bad)
+
+
+@pytest.mark.parametrize('blocks', [
+    (256, 256, 128),                                # forward only
+    (256, 256, 128, 256, 256, 128, 256, 256),       # separate dq / dkv
+    (256, 256, 128, 256, 256, 128),                 # fused backward
+])
+def test_actor_blocks_keep_outputs_and_gradients(blocks):
+  """Row-owned actor attention: tuned blocks match the 128 defaults."""
+  keys = jax.random.split(jax.random.key(2), 4)
+  shape = (2, HEADS, 328, DIM)  # two owners, padded to 384 or 512 inside
+  q, k, v, cotangent = (jax.random.normal(key, shape, jnp.float32) for key in keys)
+  cu = jnp.asarray([[0, 200, 328], [0, 128, 328]], jnp.int32)
+
+  def loss(q, k, v, blocks):
+    out = vision._splash_vision_attention(
+        q, k, v, cu, scale=DIM ** -0.5, interpret=True, blocks=blocks)
+    return jnp.sum(out * cotangent), out
+
+  (_, want), want_grads = jax.value_and_grad(
+      loss, argnums=(0, 1, 2), has_aux=True)(q, k, v, None)
+  (_, got), got_grads = jax.value_and_grad(
+      loss, argnums=(0, 1, 2), has_aux=True)(q, k, v, blocks)
+  np.testing.assert_allclose(got, want, rtol=2e-5, atol=2e-5)
+  for name, a, b in zip('qkv', got_grads, want_grads):
+    np.testing.assert_allclose(a, b, rtol=2e-4, atol=2e-4, err_msg=f'd{name}')
+  assert vision.splash_sequence_unit(blocks) == 256
+
+
+def test_actor_block_parsing():
+  assert vision.parse_splash_blocks('1024,1024,512', lengths=(3, 6, 8)) == (1024, 1024, 512)
+  assert len(vision.parse_splash_blocks('512,512,512,512,512,256', lengths=(3, 6, 8))) == 6
+  with pytest.raises(ValueError):
+    vision.parse_splash_blocks('512,512,512,512,256,512', lengths=(3, 6, 8))  # kv_dkv % compute
+  with pytest.raises(ValueError):
+    vision.parse_splash_blocks('512,512,512,512', lengths=(3, 6, 8))
+  bs = vision._splash_block_sizes((512, 512, 256, 512, 512, 256))
+  assert bs.use_fused_bwd_kernel and bs.block_q_dq is None
+  bs = vision._splash_block_sizes((512, 512, 256))
+  assert bs.block_q_dkv == 128 and not bs.use_fused_bwd_kernel

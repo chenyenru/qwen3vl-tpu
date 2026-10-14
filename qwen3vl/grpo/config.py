@@ -299,6 +299,8 @@ class PerformanceSettings:
   prefill_once: bool | None = None
   # Rollout vision Splash blocks 'block_q,block_kv,block_kv_compute'.
   vision_splash_blocks: str | None = None
+  # Actor vision Splash blocks (forward/backward): 3, 6 or 8 values.
+  actor_vision_splash_blocks: str | None = None
   # Train each host's micro-batches longest-first.
   sort_micro_by_length: bool | None = None
   # Decode rollout chunks in groups of this many (1 = off).
@@ -324,6 +326,7 @@ _PERFORMANCE_ENV_NAMES = {
     'actor_vision_min_patches': 'QWEN3VL_ACTOR_VISION_MIN_PATCHES',
     'prefill_once': 'QWEN3VL_PREFILL_ONCE',
     'vision_splash_blocks': 'QWEN3VL_VISION_SPLASH_BLOCKS',
+    'actor_vision_splash_blocks': 'QWEN3VL_ACTOR_VISION_SPLASH_BLOCKS',
     'sort_micro_by_length': 'QWEN3VL_SORT_MICRO_BY_LENGTH',
     'decode_group': 'QWEN3VL_DECODE_GROUP',
     'decode_cb_slots': 'QWEN3VL_DECODE_CB_SLOTS',
@@ -356,6 +359,7 @@ _PERFORMANCE_DEFAULTS = {
     'actor_vision_min_patches': 0,
     'prefill_once': False,
     'vision_splash_blocks': '',
+    'actor_vision_splash_blocks': '',
     'sort_micro_by_length': False,
     'decode_group': 1,
     'decode_cb_slots': 0,
@@ -1148,18 +1152,24 @@ class TrainerConfig:
       value = getattr(self.performance, field)
       if value is not None and value < 0:
         raise ValueError(f'performance.{field} must be non-negative')
-    blocks = self.performance.vision_splash_blocks
-    if blocks:
+    for field, lengths in (('vision_splash_blocks', (3,)),
+                           ('actor_vision_splash_blocks', (3, 6, 8))):
+      blocks = getattr(self.performance, field)
+      if not blocks:
+        continue
       try:
         values = tuple(int(value) for value in blocks.split(','))
       except ValueError:
         values = ()
-      if (len(values) != 3 or any(v <= 0 or v % 128 for v in values)
-          or values[1] % values[2]):
+      if (len(values) not in lengths or any(v <= 0 or v % 128 for v in values)
+          or values[1] % values[2]
+          or (len(values) >= 6 and values[4] % values[5])):
         raise ValueError(
-            'performance.vision_splash_blocks must be "block_q,block_kv,'
-            'block_kv_compute": positive multiples of 128, block_kv a '
-            f'multiple of block_kv_compute; got {blocks!r}')
+            f'performance.{field} must be {"/".join(map(str, lengths))} '
+            'comma-separated positive multiples of 128 (block_q,block_kv,'
+            'block_kv_compute[,block_q_dkv,block_kv_dkv,block_kv_dkv_compute'
+            '[,block_q_dq,block_kv_dq]]), each kv block a multiple of its '
+            f'compute block; got {blocks!r}')
     window = self.performance.vision_window_max
     if window:
       if window % 128:
