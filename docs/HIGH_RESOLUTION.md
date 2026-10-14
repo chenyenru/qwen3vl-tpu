@@ -194,6 +194,64 @@ Both exited 0 on 8/8 hosts with healthy updates (gradient norms 1.1–1.9);
 peak HBM was unchanged (53.9 and 80.2 GiB). Decode time depends on how long
 the sampled answers are, so the 1024² steps vary more than their prefill.
 
+### Actor vision attention blocks
+
+Training (the actor) runs the row-owned vision attention forward and
+backward, also with the 128 defaults. `performance.actor_vision_splash_blocks`
+sets its forward, dK/dV and dQ blocks (3, 6 or 8 values; 6 fuses the dQ and
+dK/dV backward). Rows are padded to a multiple of every block.
+`scripts/bench_vision_splash.py --actor`, one row and layer on one v5p chip:
+
+| Blocks: fwd / dkv / dq | 39,204 patches, fwd + bwd | 4,096 patches |
+| --- | --- | --- |
+| 128 everywhere (default) | 2.187 s | 23.9 ms |
+| fwd 1024, 1024, 512; bwd 128 | 1.841 s | 19.8 ms |
+| fwd + dkv + dq all 1024 / 512 | 0.261 s | 3.2 ms |
+| **fwd 1024, 1024, 512 + fused bwd 1024, 1024, 512** (both configs) | **0.202 s** | **2.5 ms** |
+
+Gradients differ from the defaults by 0.02–0.27% relative RMS (dq is the
+largest, with the fused backward).
+
+Both smoke configs, default vs tuned actor blocks (`QWEN3VL_MICRO_TIMING=1`,
+commit 7e309b5, rank 0):
+
+| | Native, default | Native, tuned | 1024², default | 1024², tuned |
+| --- | --- | --- | --- | --- |
+| Update 1 (with compile) | 793 s | 375 s | 405 s | 398 s |
+| Warm update | 626 s | **216 s** | 25.3 s | **13.8 s** |
+| Trainer start to exit | 29.2 min | **15.3 min** | 13.4 min | 13.1 min |
+| Peak HBM per chip | 53.9 GiB | 54.3 GiB | 80.2 GiB | 80.5 GiB |
+
+Step-1 rollouts are deterministic and were identical in each pair, so update
+1 trained on the same batch. Its loss agreed to 1e-4 (native −0.00420 vs
+−0.00407; 1024² 0.170106 vs 0.170093). The gradient norm moved more (native
+1.10 → 1.31, 1024² 1.47 → 0.76). It is set by a few tokens whose policy ratio
+against the sampler is extreme (up to 5.9), and rounding alone moves those:
+padding the actor rows further, which is exact in real arithmetic, moved it
+to 1.17 (native, 65,536 patches) and to 1.04 (1024², 8,192 patches). The
+unfused backward gave 0.761754 against the fused 0.761759, so the backward
+kernel is not the cause. The tuned blocks stay at the rounding level; a
+longer run would show any effect on learning.
+
+What is left at native resolution is mostly decode, the remaining actor
+update (decoder forward/backward for 11k-token rows) and about 1 s of host
+image processing. Further options: split each vision window over a host's 4
+chips (every chip computes all of it, in rollout and in the actor's
+tensor-parallel group), and share one vision encoding across a prompt's 8
+actor rows.
+
+The smoke runs again with both (commit 10ee904; rank 0, warm second step):
+
+| | Original | `prefill_once` | + skip + blocks |
+| --- | --- | --- | --- |
+| Native rollout step | 139 s (prefill 128 s) | 34 s (prefill 28.5 s) | **12.0 s (prefill 4.9 s)** |
+| 1024² rollout step | 31 s (prefill 15.0 s) | 11.6 s (prefill 2.6 s) | **9.7 s (prefill 1.9 s)** |
+| Trainer start to exit, native / 1024² | 36.6 / 13.2 min | 33.2 / 13.5 min | 29.0 / 13.3 min |
+
+Both exited 0 on 8/8 hosts with healthy updates (gradient norms 1.1–1.9);
+peak HBM was unchanged (53.9 and 80.2 GiB). Decode time depends on how long
+the sampled answers are, so the 1024² steps vary more than their prefill.
+
 What is left is small: the dense vision layers, the decoder prefill and about
 1 s of host image processing. Further options are splitting each window over
 a host's 4 chips (every chip still computes all of it) and the same block
