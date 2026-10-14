@@ -422,9 +422,9 @@ def resolve_actor_vision_padding_targets(
 
   ``gathered_shapes`` is ``[process, micro_batch, 3]`` and stores raw patch,
   ``cu_seqlens``, and positional-HW widths. Patch/HW values are rounded up to
-  a small immutable bucket set so variable VERO images do not compile a new
+  a small immutable bucket set so variable-size images do not compile a new
   actor graph for every exact resolution. Window widths are already tiny for
-  the one-image VERO rows and use the exact cross-host maximum.
+  one-image rows and use the exact cross-host maximum.
   """
   shapes = np.asarray(gathered_shapes, dtype=np.int64)
   if shapes.ndim != 3 or shapes.shape[-1] != 3 or shapes.shape[1] < 1:
@@ -480,7 +480,7 @@ def resolve_process_actor_vision_targets(
     max_hw: int,
     spatial_merge_size: int,
 ) -> tuple[tuple[int, int, int], ...]:
-  """Resolve synchronized, bucketed host shapes for VERO actor batches.
+  """Resolve synchronized, bucketed host shapes for actor batches.
 
   One shape all-gather covers every encoded micro-batch in the rollout. This
   must run before any globally sharded actor call: non-FSDP dimensions passed
@@ -493,20 +493,20 @@ def resolve_process_actor_vision_targets(
   for index, encoded in enumerate(encoded_batches):
     if encoded.pixel_values is None or encoded.vision_grid is None:
       raise ValueError(
-          f'VERO actor micro-batch {index} is missing vision inputs.'
+          f'Actor micro-batch {index} is missing vision inputs.'
       )
     pixels = np.asarray(encoded.pixel_values)
     grid = encoded.vision_grid
     counts = np.asarray(grid.row_token_counts, dtype=np.int64)
     if pixels.ndim != 2 or counts.ndim != 1 or counts.size < 1:
       raise ValueError(
-          'VERO actor vision alignment requires one or more image-owning '
+          'Actor vision alignment requires one or more image-owning '
           f'rows per micro-batch; pixels={pixels.shape} owners={counts.shape}.'
       )
     owner_token_count = int(counts.sum())
     if owner_token_count * unit != int(pixels.shape[0]):
       raise ValueError(
-          'VERO actor row token counts do not match their raw patches: '
+          'Actor row token counts do not match their raw patches: '
           f'{owner_token_count}*{unit} != {pixels.shape[0]}.'
       )
     if counts.size > 1:
@@ -758,7 +758,7 @@ def generate_in_chunks(
       and vision_hard_caps is not None
       and images
   ):
-    # Measure only unique image-object groups. VERO repeats each prompt image
+    # Measure only unique image-object groups. GRPO repeats each prompt image
     # G times, so this preprocesses 16 rather than 128 images per host. One
     # all-gather then resolves every chunk's cross-host bucket up front.
     shape_cache: dict[tuple[int, ...], tuple[int, int, int]] = {}

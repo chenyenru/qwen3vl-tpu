@@ -1,0 +1,121 @@
+# Qwen3-VL-8B GRPO on Geo3K: the "v3" recipe (held-out 350 -> 444 of 601).
+#   bash scripts/run_rl_vanilla.sh --config config/grpo/geo3k-8b.yaml
+
+model:
+  path: ${MODEL_DIR}
+  size: 8b
+  decoder_attention: xla
+
+data:
+  id: hiyouga/geometry3k
+  split: train
+  task: geo3k
+  train_epochs: 9
+  shuffle_seed: 0
+  replicate_prompts: false
+  system_prompt: You are a helpful assistant.
+  # for heldout dataset
+  exclude_indices_file: config/geo3k/always-right-excluded.json
+
+rollout:
+  engine: vanilla
+  prompts_per_process: 4
+  generations_per_prompt: 8
+  max_new_tokens: 4096
+  # Tuned for speed. Geo3K training prompt is 350 tokens.
+  prompt_length: 384
+  cache_size: 5120
+  batch_size: 32
+  fsdp: true
+  temperature: 1.0
+  top_p: 1.0
+  top_k: null
+  dynamic_sampling_rounds: 1
+
+training:
+  iterations: 1
+  max_sequence_length: 4480
+  sequence_buckets: [1024, 1536, 3072, 4096, 4480]
+  learning_rate: 2.0e-6
+  lr_warmup_steps: 10
+  lr_schedule_updates_per_step: 1
+  weight_decay: 0.01
+  grad_clip: 1.0
+  # DAPO-style clipping and loss: clip-higher, dual clip, token mean, no KL.
+  clip_epsilon_low: 0.2
+  clip_epsilon_high: 0.28
+  clip_ratio_c: 3.0
+  advantage_epsilon: 1.0e-6
+  kl_coefficient: 0.0
+  loss_aggregation: token-mean
+  # fp32 master weights: bf16 parameters absorb only ~2-4% of these updates.
+  master_weights_dtype: float32
+  # Training reward counts an answer only with exactly one \boxed{}.
+  geo3k_single_boxed: true
+  reward_alpha: 0.1
+  dapo_overlong_buffer_length: 1024
+  dapo_overlong_buffer_penalty: 1.0
+  dapo_overlong_max_response_length: 4096
+  # One on-policy optimizer update per rollout of 32 prompts.
+  prompt_micro_batch_size: 32
+  completion_micro_batch_size: 2
+  max_steps: 384
+
+vision:
+  max_image_size: 512
+  max_image_pixels: 262144
+  forced_length: 65536
+  forced_windows: 65
+  forced_hw: 65536
+
+checkpoint:
+  directory: ${BUCKET_MOUNT}/qwen3vl-8b-geo3k/checkpoints
+  every_n_steps: 32
+  disabled: false
+  max_to_keep: 2
+  resume_from: null
+  resume_step: null
+
+evaluation:
+  # Greedy held-out eval.
+  # Results saved to ${BUCKET_MOUNT}/qwen3vl-8b-geo3k/heldout.
+  every_n_updates: 16
+  split: test
+  max_examples: null
+  max_new_tokens: 4096
+  prompt_length: 1024
+  output_dir: null
+
+logging:
+  sample_dump_directory: ${REMOTE_HOME}/qwen3vl-8b-geo3k-samples
+  # Enable after `wandb login` on the worker that runs JAX process 0.
+  wandb_enabled: false
+  wandb_entropy_every_n_rollouts: 10
+  wandb_resume: allow
+  wandb_project: qwen3vl-8b-geo3k
+  wandb_entity: null
+  wandb_mode: online
+  wandb_run_name: qwen3vl-8b-geo3k
+  wandb_run_id: null
+
+runtime:
+  run_id: qwen3vl-8b-geo3k
+  mesh_shape: [8, 4]
+  overfit: false
+
+# Speed and numerics switches used by v3 (docs/OPTIMIZATION.md).
+performance:
+  logits_f32: true
+  gc: update
+  grad_sharding: param
+  kv_write: shared_cond
+  causal_mask: index
+  vision_window_max: 1024
+  actor_vision_min_patches: 1024
+  sort_micro_by_length: true
+  decode_group: 2
+  decode_cb_slots: 32
+  decode_cb_admit: 16
+  decode_cb_segment: 32
+  decode_cb_min_slots: 16
+  debug_nonfinite: '0'

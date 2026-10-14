@@ -29,7 +29,7 @@ class ImageProcessorLimitsTest(unittest.TestCase):
         load_processor(directory)
       return processor.call_args.kwargs['image_processor']
 
-  def _vero_config(self):
+  def _large_area_config(self):
     return {
         'image_processor_type': 'Qwen2VLImageProcessorFast',
         'size': {'shortest_edge': 65536, 'longest_edge': 16777216},
@@ -39,7 +39,7 @@ class ImageProcessorLimitsTest(unittest.TestCase):
     }
 
   def test_saved_size_survives_null_legacy_limits(self):
-    processor = self._load(self._vero_config())
+    processor = self._load(self._large_area_config())
     self.assertEqual(processor.size, {
         'shortest_edge': 65536, 'longest_edge': 16777216,
     })
@@ -57,7 +57,7 @@ class ImageProcessorLimitsTest(unittest.TestCase):
     self.assertEqual(processor.max_pixels, 4194304)
 
   def test_non_null_legacy_limits_override_size(self):
-    config = self._vero_config()
+    config = self._large_area_config()
     config.update(min_pixels=4096, max_pixels=2000000)
     processor = self._load(config)
     self.assertEqual(processor.size, {
@@ -66,7 +66,7 @@ class ImageProcessorLimitsTest(unittest.TestCase):
     self.assertEqual(processor.max_pixels, 2000000)
 
   def test_partial_legacy_override_preserves_other_saved_limit(self):
-    config = self._vero_config()
+    config = self._large_area_config()
     config['max_pixels'] = 22000000
     processor = self._load(config)
     self.assertEqual(processor.size, {
@@ -92,19 +92,19 @@ class ImageProcessorLimitsTest(unittest.TestCase):
       })
 
   def test_real_image_above_old_cap_is_not_downscaled(self):
-    processor = self._load(self._vero_config())
+    processor = self._load(self._large_area_config())
     # 1.44 MP, above the erroneous 1,003,520 cap but below saved 16.78 MP.
     encoded = processor(images=[Image.new('RGB', (800, 1792))])
     np.testing.assert_array_equal(encoded['image_grid_thw'], [[1, 112, 50]])
     self.assertEqual(encoded['pixel_values'].shape, (5600, 1536))
 
   def test_real_small_image_uses_saved_minimum(self):
-    processor = self._load(self._vero_config())
+    processor = self._load(self._large_area_config())
     encoded = processor(images=[Image.new('RGB', (64, 64))])
     np.testing.assert_array_equal(encoded['image_grid_thw'], [[1, 16, 16]])
 
   def test_processor_save_reload_preserves_limits(self):
-    processor = self._load(self._vero_config())
+    processor = self._load(self._large_area_config())
     with tempfile.TemporaryDirectory() as directory:
       processor.save_pretrained(directory)
       saved = json.loads((Path(directory) / 'preprocessor_config.json').read_text())

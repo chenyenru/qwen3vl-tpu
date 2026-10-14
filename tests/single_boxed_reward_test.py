@@ -34,11 +34,11 @@ def test_heldout_answer_reward_is_lenient() -> None:
 
 
 def test_config_flag() -> None:
-  base = str(Path(__file__).resolve().parents[2] / 'config-train.yaml')
+  base = str(Path(__file__).resolve().parents[1] / 'config/grpo/geo3k-8b.yaml')
   off = config_lib.load_config(
       ['--config', base, '--set', 'training.geo3k_single_boxed=false']
   )
   assert off.geo3k_single_boxed is False
-  cfg = config_lib.load_config(['--config', base])  # this experiment enables it
+  cfg = config_lib.load_config(['--config', base])  # the Geo3K recipe enables it
   assert cfg.geo3k_single_boxed is True
   assert cfg.to_dict()['training']['geo3k_single_boxed'] is True

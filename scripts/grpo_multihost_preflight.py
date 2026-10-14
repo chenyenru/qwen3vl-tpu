@@ -17,7 +17,7 @@ from typing import Any
 
 REPORT_PREFIX = 'QWEN3VL_PREFLIGHT_JSON='
 COLLECTIVE_PREFIX = 'QWEN3VL_PREFLIGHT_COLLECTIVE='
-RUNTIME_SUBMODULES = ('vendor/tunix', 'vendor/tpu-vero-eval')
+RUNTIME_SUBMODULES = ('vendor/tunix',)
 
 
 def _run(repo: Path, *command: str) -> str:
@@ -54,8 +54,6 @@ def _import_identity(repo: Path, dataset_task: str) -> dict[str, Any]:
   task_modules = {
       'chartqa': 'qwen3vl.reward_fn.chartqa',
       'geo3k': 'qwen3vl.reward_fn.geo3k',
-      'chartqapro': 'lmms_eval.tasks.chartqa_pro.utils',
-      'vero_chart_ocr': 'qwen3vl.reward_fn.vero',
   }
   module_names = (
       'datasets',
@@ -91,11 +89,7 @@ def _import_identity(repo: Path, dataset_task: str) -> dict[str, Any]:
       'tunix': repo / 'vendor' / 'tunix' / 'tunix',
   }
   task_module = task_modules[dataset_task]
-  expected_roots[task_module] = (
-      repo / 'vendor' / 'tpu-vero-eval' / 'lmms_eval'
-      if dataset_task == 'chartqapro'
-      else repo / 'qwen3vl'
-  )
+  expected_roots[task_module] = repo / 'qwen3vl'
   for name, root in expected_roots.items():
     imported = Path(result['modules'][name]['path']).resolve()
     if not imported.is_relative_to(root.resolve()):
@@ -370,7 +364,7 @@ def parser() -> argparse.ArgumentParser:
   result.add_argument('--dataset-id')
   result.add_argument('--dataset-split')
   result.add_argument(
-      '--dataset-task', choices=('chartqa', 'chartqapro', 'vero_chart_ocr', 'geo3k')
+      '--dataset-task', choices=('chartqa', 'geo3k')
   )
   result.add_argument('--dataset-cache', type=Path)
   result.add_argument('--process-count', type=int)

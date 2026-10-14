@@ -156,15 +156,13 @@ class DataSettings:
   split: str = 'train'
   task: str = 'chartqa'
   train_epochs: int = 1
-  chartqapro_partition: str = 'all'
-  chartqapro_train_fraction: float = 0.8
-  chartqapro_split_seed: int = 42
   shuffle_seed: int | None = None
   replicate_prompts: bool = False
   system_prompt: str = DEFAULT_SYSTEM_PROMPT
-  vero_prompt_audit_sha256: str | None = None
-  vero_prompt_audit_max_tokens: int | None = None
-  vero_prompt_audit_selected_rows: int | None = None
+  # Geo3K only: JSON list of train indices to drop before scheduling (or a
+  # mapping with an ``excluded`` list), e.g. questions the base model always
+  # answers correctly. Relative paths resolve against the working directory.
+  exclude_indices_file: str | None = None
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -248,6 +246,168 @@ class LoggingSettings:
   wandb_mode: str = 'online'
   wandb_run_name: str = 'qwen3vl-grpo'
   wandb_run_id: str | None = None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class EvaluationSettings:
+  """Held-out evaluation during training (Geo3K scorer, greedy decoding).
+
+  Runs at step 0 (or the resume boundary), every ``every_n_updates`` optimizer
+  updates and at the final update. 0 disables it.
+  """
+
+  every_n_updates: int = 0
+  split: str = 'test'
+  # Evaluate only the first N examples of the split (None = all).
+  max_examples: int | None = None
+  # Defaults to rollout.max_new_tokens.
+  max_new_tokens: int | None = None
+  # Prompt width for the evaluation rollout; defaults to rollout.prompt_length.
+  prompt_length: int | None = None
+  # Per-host generations and per-update summaries (local path or gs://).
+  # Defaults to a ``heldout`` directory next to the checkpoint directory.
+  output_dir: str | None = None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class PerformanceSettings:
+  """Speed and numerics switches, exported as the env vars the modules read.
+
+  ``None`` leaves a switch at its module default. See docs/OPTIMIZATION.md.
+  """
+
+  # fp32 LM-head logits (needed for completion micro-batch 2).
+  logits_f32: bool | None = None
+  # 'update': pause Python's cyclic GC during optimizer updates.
+  gc: str | None = None
+  # 'param': reduce-scatter gradients into the parameter sharding.
+  grad_sharding: str | None = None
+  # Decoder rematerialization: 'block', 'dots' or 'none'.
+  remat: str | None = None
+  # KV-cache write: 'per_row', 'shared' or 'shared_cond'.
+  kv_write: str | None = None
+  # Causal mask: 'index' or 'position'.
+  causal_mask: str | None = None
+  # Per-image vision attention window for rollouts (patches; 0 = off).
+  vision_window_max: int | None = None
+  # Smallest actor vision patch bucket (fewer compiled shapes).
+  actor_vision_min_patches: int | None = None
+  # Train each host's micro-batches longest-first.
+  sort_micro_by_length: bool | None = None
+  # Decode rollout chunks in groups of this many (1 = off).
+  decode_group: int | None = None
+  # Continuous batching: slot pool size (0 = off), admission group, decode
+  # segment length and the smallest pool after every row is admitted.
+  decode_cb_slots: int | None = None
+  decode_cb_admit: int | None = None
+  decode_cb_segment: int | None = None
+  decode_cb_min_slots: int | None = None
+  # Per-micro-step NaN probe: '0' off, '1' synchronous, 'lagged' async.
+  debug_nonfinite: str | None = None
+
+
+_PERFORMANCE_ENV_NAMES = {
+    'logits_f32': 'QWEN3VL_LOGITS_F32',
+    'gc': 'QWEN3VL_GC',
+    'grad_sharding': 'QWEN3VL_GRAD_SHARDING',
+    'remat': 'QWEN3VL_REMAT',
+    'kv_write': 'QWEN3VL_KV_WRITE',
+    'causal_mask': 'QWEN3VL_CAUSAL_MASK',
+    'vision_window_max': 'QWEN3VL_VISION_WINDOW_MAX',
+    'actor_vision_min_patches': 'QWEN3VL_ACTOR_VISION_MIN_PATCHES',
+    'sort_micro_by_length': 'QWEN3VL_SORT_MICRO_BY_LENGTH',
+    'decode_group': 'QWEN3VL_DECODE_GROUP',
+    'decode_cb_slots': 'QWEN3VL_DECODE_CB_SLOTS',
+    'decode_cb_admit': 'QWEN3VL_DECODE_CB_ADMIT',
+    'decode_cb_segment': 'QWEN3VL_DECODE_CB_SEGMENT',
+    'decode_cb_min_slots': 'QWEN3VL_DECODE_CB_MIN_SLOTS',
+    'debug_nonfinite': 'QWEN3VL_DEBUG_NONFINITE',
+}
+
+_PERFORMANCE_CHOICES = {
+    'gc': ('update',),
+    'grad_sharding': ('param',),
+    'remat': ('block', 'dots', 'none'),
+    'kv_write': ('per_row', 'shared', 'shared_cond'),
+    'causal_mask': ('index', 'position'),
+    'debug_nonfinite': ('0', '1', 'lagged'),
+}
+
+
+# Module defaults for unset performance variables (see the modules named in
+# PerformanceSettings); used to compare effective values.
+_PERFORMANCE_DEFAULTS = {
+    'logits_f32': False,
+    'gc': '',
+    'grad_sharding': '',
+    'remat': 'block',
+    'kv_write': 'per_row',
+    'causal_mask': 'index',
+    'vision_window_max': 0,
+    'actor_vision_min_patches': 0,
+    'sort_micro_by_length': False,
+    'decode_group': 1,
+    'decode_cb_slots': 0,
+    'decode_cb_admit': 16,
+    'decode_cb_segment': 32,
+    'decode_cb_min_slots': 16,
+    'debug_nonfinite': '0',
+}
+
+
+def _effective_performance(field: str, raw: object) -> object:
+  """Value a module acts on for one performance switch (env text or config)."""
+  default = _PERFORMANCE_DEFAULTS[field]
+  if raw is None or raw == '':
+    return default
+  if isinstance(default, bool):
+    # The modules enable boolean switches only for the exact text '1'.
+    return raw is True or raw == '1'
+  if isinstance(default, int):
+    return int(raw)
+  if field == 'debug_nonfinite':
+    return raw if raw in ('1', 'lagged') else '0'
+  return raw
+
+
+def check_performance_environment(
+    config: 'TrainerConfig', environ: Mapping[str, str]
+) -> None:
+  """Fail if the environment disagrees with the config's performance section.
+
+  The modules read these switches from the environment at import time, so a
+  YAML value only takes effect when it was exported before the process
+  started. ``scripts/run_rl_vanilla.sh`` does that; for a direct
+  ``python -m qwen3vl.grpo --config ...`` run, export the output of
+  ``python -m qwen3vl.grpo.config --config ...`` first.
+  """
+  mismatched = {}
+  for field, name in _PERFORMANCE_ENV_NAMES.items():
+    value = getattr(config.performance, field)
+    if value is None:
+      continue
+    wanted = _effective_performance(field, value)
+    actual = _effective_performance(field, environ.get(name))
+    if wanted != actual:
+      mismatched[name] = (wanted, environ.get(name))
+  if mismatched:
+    raise ValueError(
+        'performance settings in the config are not in effect (config value, '
+        f'environment value): {mismatched}. Export them before starting the '
+        'trainer, e.g. eval "$(python -m qwen3vl.grpo.config --config ...)".'
+    )
+
+
+def _performance_from_env(env: Mapping[str, str]) -> dict[str, object]:
+  """Read the performance env vars that are set, as the modules interpret them.
+
+  Unset variables stay None (module default).
+  """
+  return {
+      field: _effective_performance(field, env[name])
+      for field, name in _PERFORMANCE_ENV_NAMES.items()
+      if env.get(name) not in (None, '')
+  }
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -364,9 +524,6 @@ _FLAT_PATHS = {
     'dataset_split': ('data', 'split'),
     'dataset_task': ('data', 'task'),
     'train_epochs': ('data', 'train_epochs'),
-    'chartqapro_partition': ('data', 'chartqapro_partition'),
-    'chartqapro_train_fraction': ('data', 'chartqapro_train_fraction'),
-    'chartqapro_split_seed': ('data', 'chartqapro_split_seed'),
     'num_prompts': ('rollout', 'prompts_per_process'),
     'num_generations': ('rollout', 'generations_per_prompt'),
     'num_iterations': ('training', 'iterations'),
@@ -377,9 +534,6 @@ _FLAT_PATHS = {
     'rollout_prompt_len': ('rollout', 'prompt_length'),
     'max_image_size': ('vision', 'max_image_size'),
     'max_image_pixels': ('vision', 'max_image_pixels'),
-    'vero_prompt_audit_sha256': ('data', 'vero_prompt_audit_sha256'),
-    'vero_prompt_audit_max_tokens': ('data', 'vero_prompt_audit_max_tokens'),
-    'vero_prompt_audit_selected_rows': ('data', 'vero_prompt_audit_selected_rows'),
     'learning_rate': ('training', 'learning_rate'),
     'weight_decay': ('training', 'weight_decay'),
     'grad_clip': ('training', 'grad_clip'),
@@ -429,6 +583,13 @@ _FLAT_PATHS = {
     'overfit': ('runtime', 'overfit'),
     'mesh_shape': ('runtime', 'mesh_shape'),
     'system_prompt': ('data', 'system_prompt'),
+    'data_exclude_indices_file': ('data', 'exclude_indices_file'),
+    'eval_every_n_updates': ('evaluation', 'every_n_updates'),
+    'eval_split': ('evaluation', 'split'),
+    'eval_max_examples': ('evaluation', 'max_examples'),
+    'eval_max_new_tokens': ('evaluation', 'max_new_tokens'),
+    'eval_prompt_len': ('evaluation', 'prompt_length'),
+    'eval_output_dir': ('evaluation', 'output_dir'),
     'temperature': ('rollout', 'temperature'),
     'top_p': ('rollout', 'top_p'),
     'top_k': ('rollout', 'top_k'),
@@ -443,9 +604,6 @@ _LEGACY_ENV_NAMES = {
     'dataset_split': 'QWEN3VL_DATASET_SPLIT',
     'dataset_task': 'QWEN3VL_DATASET_TASK',
     'train_epochs': 'QWEN3VL_TRAIN_EPOCHS',
-    'chartqapro_partition': 'QWEN3VL_CHARTQAPRO_PARTITION',
-    'chartqapro_train_fraction': 'QWEN3VL_CHARTQAPRO_TRAIN_FRACTION',
-    'chartqapro_split_seed': 'QWEN3VL_CHARTQAPRO_SPLIT_SEED',
     'num_prompts': 'QWEN3VL_NUM_PROMPTS',
     'num_generations': 'QWEN3VL_NUM_GENERATIONS',
     'num_iterations': 'QWEN3VL_NUM_ITERATIONS',
@@ -456,9 +614,6 @@ _LEGACY_ENV_NAMES = {
     'rollout_prompt_len': 'QWEN3VL_ROLLOUT_PROMPT_LEN',
     'max_image_size': 'QWEN3VL_MAX_IMAGE_SIZE',
     'max_image_pixels': 'QWEN3VL_MAX_IMAGE_PIXELS',
-    'vero_prompt_audit_sha256': 'QWEN3VL_VERO_PROMPT_AUDIT_SHA256',
-    'vero_prompt_audit_max_tokens': 'QWEN3VL_VERO_PROMPT_AUDIT_MAX_TOKENS',
-    'vero_prompt_audit_selected_rows': 'QWEN3VL_VERO_PROMPT_AUDIT_SELECTED_ROWS',
     'learning_rate': 'QWEN3VL_LR',
     'weight_decay': 'QWEN3VL_WEIGHT_DECAY',
     'grad_clip': 'QWEN3VL_GRAD_CLIP',
@@ -506,6 +661,13 @@ _LEGACY_ENV_NAMES = {
     'overfit': 'QWEN3VL_OVERFIT',
     'mesh_shape': 'QWEN3VL_MESH_SHAPE',
     'system_prompt': 'QWEN3VL_SYSTEM_PROMPT',
+    'data_exclude_indices_file': 'QWEN3VL_DATA_EXCLUDE_INDICES_FILE',
+    'eval_every_n_updates': 'QWEN3VL_EVAL_EVERY_N_UPDATES',
+    'eval_split': 'QWEN3VL_EVAL_SPLIT',
+    'eval_max_examples': 'QWEN3VL_EVAL_MAX_EXAMPLES',
+    'eval_max_new_tokens': 'QWEN3VL_EVAL_MAX_NEW_TOKENS',
+    'eval_prompt_len': 'QWEN3VL_EVAL_PROMPT_LEN',
+    'eval_output_dir': 'QWEN3VL_EVAL_OUTPUT_DIR',
     'temperature': 'QWEN3VL_TEMPERATURE',
     'top_p': 'QWEN3VL_TOP_P',
     'top_k': 'QWEN3VL_TOP_K',
@@ -524,6 +686,12 @@ class TrainerConfig:
   checkpoint: CheckpointSettings = dataclasses.field(default_factory=CheckpointSettings)
   logging: LoggingSettings = dataclasses.field(default_factory=LoggingSettings)
   runtime: RuntimeSettings = dataclasses.field(default_factory=RuntimeSettings)
+  evaluation: EvaluationSettings = dataclasses.field(
+      default_factory=EvaluationSettings
+  )
+  performance: PerformanceSettings = dataclasses.field(
+      default_factory=PerformanceSettings
+  )
 
   def __getattr__(self, name: str) -> object:
     """Expose legacy flat reads while call sites migrate to grouped fields."""
@@ -627,6 +795,12 @@ class TrainerConfig:
         ),
         logging=_build_group(LoggingSettings, raw.get('logging'), 'logging'),
         runtime=_build_group(RuntimeSettings, raw.get('runtime'), 'runtime'),
+        evaluation=_build_group(
+            EvaluationSettings, raw.get('evaluation'), 'evaluation'
+        ),
+        performance=_build_group(
+            PerformanceSettings, raw.get('performance'), 'performance'
+        ),
     )
     if config.rollout.top_k is not None and config.rollout.top_k <= 0:
       config = dataclasses.replace(
@@ -640,11 +814,7 @@ class TrainerConfig:
             size=config.model.size.lower(),
             decoder_attention=config.model.decoder_attention.lower(),
         ),
-        data=dataclasses.replace(
-            config.data,
-            task=config.data.task.lower(),
-            chartqapro_partition=config.data.chartqapro_partition.lower(),
-        ),
+        data=dataclasses.replace(config.data, task=config.data.task.lower()),
         rollout=dataclasses.replace(
             config.rollout, engine=config.rollout.engine.lower()
         ),
@@ -699,24 +869,11 @@ class TrainerConfig:
             'split': env.get('QWEN3VL_DATASET_SPLIT', 'train'),
             'task': env.get('QWEN3VL_DATASET_TASK', 'chartqa'),
             'train_epochs': int(env.get('QWEN3VL_TRAIN_EPOCHS', '1')),
-            'chartqapro_partition': env.get('QWEN3VL_CHARTQAPRO_PARTITION', 'all'),
-            'chartqapro_train_fraction': float(
-                env.get('QWEN3VL_CHARTQAPRO_TRAIN_FRACTION', '0.8')
-            ),
-            'chartqapro_split_seed': int(
-                env.get('QWEN3VL_CHARTQAPRO_SPLIT_SEED', '42')
-            ),
             'shuffle_seed': _optional_int(env, 'QWEN3VL_DATA_SHUFFLE_SEED'),
             'replicate_prompts': _bool(env, 'QWEN3VL_REPLICATE_PROMPTS'),
             'system_prompt': env.get('QWEN3VL_SYSTEM_PROMPT', DEFAULT_SYSTEM_PROMPT),
-            'vero_prompt_audit_sha256': (
-                env.get('QWEN3VL_VERO_PROMPT_AUDIT_SHA256') or None
-            ),
-            'vero_prompt_audit_max_tokens': _optional_int(
-                env, 'QWEN3VL_VERO_PROMPT_AUDIT_MAX_TOKENS'
-            ),
-            'vero_prompt_audit_selected_rows': _optional_int(
-                env, 'QWEN3VL_VERO_PROMPT_AUDIT_SELECTED_ROWS'
+            'exclude_indices_file': (
+                env.get('QWEN3VL_DATA_EXCLUDE_INDICES_FILE') or None
             ),
         },
         'rollout': {
@@ -821,6 +978,17 @@ class TrainerConfig:
             ),
             'overfit': _bool(env, 'QWEN3VL_OVERFIT'),
         },
+        'evaluation': {
+            'every_n_updates': int(
+                env.get('QWEN3VL_EVAL_EVERY_N_UPDATES') or '0'
+            ),
+            'split': env.get('QWEN3VL_EVAL_SPLIT') or 'test',
+            'max_examples': _optional_int(env, 'QWEN3VL_EVAL_MAX_EXAMPLES'),
+            'max_new_tokens': _optional_int(env, 'QWEN3VL_EVAL_MAX_NEW_TOKENS'),
+            'prompt_length': _optional_int(env, 'QWEN3VL_EVAL_PROMPT_LEN'),
+            'output_dir': env.get('QWEN3VL_EVAL_OUTPUT_DIR') or None,
+        },
+        'performance': _performance_from_env(env),
     }
     return cls.from_dict(raw)
 
@@ -840,6 +1008,15 @@ class TrainerConfig:
         result[env_name] = ','.join(str(item) for item in value)
       else:
         result[env_name] = str(value)
+    # Unset performance switches are not exported: the modules then use their
+    # own defaults (an empty value is not a valid setting for several of them).
+    for field, env_name in _PERFORMANCE_ENV_NAMES.items():
+      value = getattr(self.performance, field)
+      if value is None:
+        continue
+      result[env_name] = (
+          ('1' if value else '0') if isinstance(value, bool) else str(value)
+      )
     return result
 
   def write_yaml(self, path: str | os.PathLike[str]) -> Path:
@@ -857,7 +1034,7 @@ class TrainerConfig:
       raise ValueError(
           'model.decoder_attention must be xla or splash-position-gqa-v1'
       )
-    if self.dataset_task not in {'chartqa', 'chartqapro', 'vero_chart_ocr', 'geo3k'}:
+    if self.dataset_task not in {'chartqa', 'geo3k'}:
       raise ValueError(f'unsupported dataset task: {self.dataset_task}')
     if self.train_epochs < 1:
       raise ValueError('data.train_epochs must be positive')
@@ -909,6 +1086,39 @@ class TrainerConfig:
       raise ValueError('resume path and step must be set together')
     if len(self.mesh_shape) != 2 or min(self.mesh_shape) < 1:
       raise ValueError('mesh_shape must contain positive fsdp,tp sizes')
+    if self.data_exclude_indices_file and self.dataset_task != 'geo3k':
+      raise ValueError('data.exclude_indices_file is supported only for geo3k')
+    evaluation = self.evaluation
+    if evaluation.every_n_updates < 0:
+      raise ValueError('evaluation.every_n_updates must be non-negative')
+    if evaluation.every_n_updates:
+      if self.dataset_task != 'geo3k':
+        raise ValueError('held-out evaluation is implemented for geo3k only')
+      for field in ('max_examples', 'max_new_tokens', 'prompt_length'):
+        value = getattr(evaluation, field)
+        if value is not None and value < 1:
+          raise ValueError(f'evaluation.{field} must be positive')
+      eval_prompt = evaluation.prompt_length or self.rollout_prompt_len
+      eval_new = evaluation.max_new_tokens or self.max_new_tokens
+      if eval_prompt + eval_new > self.rollout_cache_size:
+        raise ValueError(
+            'evaluation prompt_length + max_new_tokens exceeds '
+            'rollout.cache_size'
+        )
+    for field, choices in _PERFORMANCE_CHOICES.items():
+      value = getattr(self.performance, field)
+      if value is not None and value not in choices:
+        raise ValueError(
+            f'performance.{field} must be one of {choices}; got {value!r}'
+        )
+    for field in (
+        'vision_window_max', 'actor_vision_min_patches', 'decode_group',
+        'decode_cb_slots', 'decode_cb_admit', 'decode_cb_segment',
+        'decode_cb_min_slots',
+    ):
+      value = getattr(self.performance, field)
+      if value is not None and value < 0:
+        raise ValueError(f'performance.{field} must be non-negative')
 
 
 def load_config(

@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================================================
-# grpo_launch.sh — shared launcher for multi-host Qwen3-VL GRPO on ChartQA.
+# grpo_launch.sh — shared launcher for multi-host Qwen3-VL GRPO.
 # The supported entry point is run_rl_vanilla.sh.
 #
 # Fans the trainer (qwen3vl.grpo) out to ALL workers with pure-JAX
@@ -15,6 +15,7 @@
 set -euo pipefail
 DEFAULT_CONFIG="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/config.sh"
 source "${QWEN3VL_CONFIG_FILE:-$DEFAULT_CONFIG}"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/forward_env.sh"
 
 # The remote launcher still transports settings as environment variables.
 # Resolve YAML once on the controller, then feed that compatibility transport;
@@ -54,9 +55,6 @@ QWEN3VL_MODEL_DIR="${QWEN3VL_MODEL_DIR:-$MODEL_DIR}"
 QWEN3VL_DATASET="${QWEN3VL_DATASET:-HuggingFaceM4/ChartQA}"
 QWEN3VL_DATASET_SPLIT="${QWEN3VL_DATASET_SPLIT:-train}"
 QWEN3VL_DATASET_TASK="${QWEN3VL_DATASET_TASK:-chartqa}"
-QWEN3VL_CHARTQAPRO_PARTITION="${QWEN3VL_CHARTQAPRO_PARTITION:-all}"
-QWEN3VL_CHARTQAPRO_TRAIN_FRACTION="${QWEN3VL_CHARTQAPRO_TRAIN_FRACTION:-0.8}"
-QWEN3VL_CHARTQAPRO_SPLIT_SEED="${QWEN3VL_CHARTQAPRO_SPLIT_SEED:-42}"
 QWEN3VL_MESH_SHAPE="${QWEN3VL_MESH_SHAPE:-${NUM_WORKERS},${CHIPS_PER_HOST}}"
 QWEN3VL_NUM_PROMPTS="${QWEN3VL_NUM_PROMPTS:-2}"
 QWEN3VL_NUM_GENERATIONS="${QWEN3VL_NUM_GENERATIONS:-4}"
@@ -108,7 +106,7 @@ fi
 
 # Resolve fixed vision caps from the configured maximum image area for the
 # vanilla rollout unless the caller supplied explicit values. ChartQA uses a
-# fixed square; Vero preserves aspect ratio and lets Qwen smart-resize under
+# fixed square; Geo3K preserves aspect ratio and lets Qwen smart-resize under
 # this area cap.
 # Qwen3-VL uses 16x16 spatial patches; cu_seqlens has one frame boundary per
 # image, plus one extra isolated padding window required by pad_vision_inputs.
@@ -144,15 +142,14 @@ SOURCE_GIT_COMMIT="$(git -C "$CONTROLLER_REPO_DIR" rev-parse HEAD 2>/dev/null ||
 SOURCE_MANIFEST_HASH="$(
   {
     git -C "$CONTROLLER_REPO_DIR" rev-parse HEAD
-    git -C "$CONTROLLER_REPO_DIR" submodule status -- \
-      vendor/tunix vendor/tpu-vero-eval
+    git -C "$CONTROLLER_REPO_DIR" submodule status -- vendor/tunix
   } | sha256sum | awk '{print $1}'
 )"
 mkdir -p "$LOCAL_LOG_DIR"
 
 echo "[grpo] TPU=$TPU_NAME zone=$ZONE  engine=$ENGINE  venv=$VENV_PYTHON"
 echo "[grpo] model=$QWEN3VL_MODEL_DIR size=$QWEN3VL_MODEL_SIZE  mesh=$QWEN3VL_MESH_SHAPE"
-echo "[grpo] dataset=$QWEN3VL_DATASET split=$QWEN3VL_DATASET_SPLIT task=$QWEN3VL_DATASET_TASK partition=$QWEN3VL_CHARTQAPRO_PARTITION train_fraction=$QWEN3VL_CHARTQAPRO_TRAIN_FRACTION split_seed=$QWEN3VL_CHARTQAPRO_SPLIT_SEED"
+echo "[grpo] dataset=$QWEN3VL_DATASET split=$QWEN3VL_DATASET_SPLIT task=$QWEN3VL_DATASET_TASK"
 echo "[grpo] image_side_bound=$QWEN3VL_MAX_IMAGE_SIZE image_area_cap=$QWEN3VL_MAX_IMAGE_PIXELS"
 echo "[grpo] semantics=tunix-v1  iterations=$QWEN3VL_NUM_ITERATIONS  loss_agg=$QWEN3VL_LOSS_AGG_MODE"
 echo "[grpo] N_prompts=$QWEN3VL_NUM_PROMPTS  G=$QWEN3VL_NUM_GENERATIONS  steps=$QWEN3VL_MAX_STEPS  lr=$QWEN3VL_LR  weight_decay=$QWEN3VL_WEIGHT_DECAY  clip=$QWEN3VL_GRAD_CLIP  overfit=${QWEN3VL_OVERFIT:-0}"
@@ -252,10 +249,7 @@ for name in \
   QWEN3VL_ACTOR_TRAIN_COMPLETION_MICRO_BATCH_SIZE \
   QWEN3VL_TRAIN_SEQ_LEN_BUCKETS \
   QWEN3VL_DATA_SHUFFLE_SEED \
-  QWEN3VL_TRAIN_EPOCHS \
-  QWEN3VL_VERO_PROMPT_AUDIT_SHA256 \
-  QWEN3VL_VERO_PROMPT_AUDIT_MAX_TOKENS \
-  QWEN3VL_VERO_PROMPT_AUDIT_SELECTED_ROWS; do
+  QWEN3VL_TRAIN_EPOCHS; do
   if [ -n "${!name:-}" ]; then
     TUNIX_BATCH_EXPORTS="${TUNIX_BATCH_EXPORTS} export ${name}='${!name}';"
     echo "[grpo] ${name}=${!name}"
@@ -309,21 +303,22 @@ for name in \
     WANDB_OPTIONAL_EXPORTS="${WANDB_OPTIONAL_EXPORTS} export ${name}=${WANDB_QUOTED_VALUE};"
   fi
 done
+# Every QWEN3VL_* setting reaches the workers; the explicit exports below
+# (same values) keep the launcher's own defaults visible in this script.
+QWEN3VL_FORWARD_EXPORTS="$(qwen3vl_forward_exports)"
 REMOTE_CMD="set -uo pipefail; \
   unset WANDB_API_KEY WANDB_IDENTITY_TOKEN_FILE; \
   unset WANDB_PROJECT WANDB_ENTITY WANDB_MODE WANDB_RUN_ID WANDB_RESUME; \
   if [ ! -r '${QWEN3VL_MODEL_DIR}/config.json' ]; then echo '[grpo] model config preflight failed: ${QWEN3VL_MODEL_DIR}' >&2; exit 2; fi; \
   if [ ! -r '${QWEN3VL_MODEL_DIR}/model.safetensors.index.json' ] && [ ! -r '${QWEN3VL_MODEL_DIR}/model.safetensors' ]; then echo '[grpo] model weights preflight failed: ${QWEN3VL_MODEL_DIR}' >&2; exit 2; fi; \
   export TUNIX_JAX_DISTRIBUTED_AUTO_INIT=1; \
+  ${QWEN3VL_FORWARD_EXPORTS} \
   export QWEN3VL_MODEL_DIR='${QWEN3VL_MODEL_DIR}'; \
   export QWEN3VL_MODEL_SIZE='${QWEN3VL_MODEL_SIZE}'; \
   export QWEN3VL_ROLLOUT_ENGINE='${ENGINE}'; \
   export QWEN3VL_DATASET='${QWEN3VL_DATASET}'; \
   export QWEN3VL_DATASET_SPLIT='${QWEN3VL_DATASET_SPLIT}'; \
   export QWEN3VL_DATASET_TASK='${QWEN3VL_DATASET_TASK}'; \
-  export QWEN3VL_CHARTQAPRO_PARTITION='${QWEN3VL_CHARTQAPRO_PARTITION}'; \
-  export QWEN3VL_CHARTQAPRO_TRAIN_FRACTION='${QWEN3VL_CHARTQAPRO_TRAIN_FRACTION}'; \
-  export QWEN3VL_CHARTQAPRO_SPLIT_SEED='${QWEN3VL_CHARTQAPRO_SPLIT_SEED}'; \
   export QWEN3VL_MESH_SHAPE='${QWEN3VL_MESH_SHAPE}'; \
   export QWEN3VL_NUM_PROMPTS='${QWEN3VL_NUM_PROMPTS}'; \
   export QWEN3VL_NUM_GENERATIONS='${QWEN3VL_NUM_GENERATIONS}'; \

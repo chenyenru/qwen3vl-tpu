@@ -20,6 +20,7 @@ from qwen3vl import decoder_attention
 from qwen3vl.grpo import config as config_lib
 from qwen3vl.grpo import data as data_lib
 from qwen3vl.grpo import dynamic_sampling
+from qwen3vl.grpo import heldout_eval
 from qwen3vl.grpo import runtime as runtime_lib
 from qwen3vl.grpo import tracking
 from qwen3vl.grpo import training
@@ -215,6 +216,9 @@ def _global_actor_loss_inputs(
 def main(argv: Sequence[str] | None = None):
   # Parse at execution time so importing this module has no config side effects.
   CONFIG = config_lib.load_config(argv)
+  # Performance switches are read from the environment when the model and
+  # runtime modules are imported, before this config is parsed.
+  config_lib.check_performance_environment(CONFIG, os.environ)
   MODEL_ID = CONFIG.model_id
   MODEL_SIZE = CONFIG.model_size
   ROLLOUT_ENGINE = CONFIG.rollout_engine
@@ -334,8 +338,6 @@ def main(argv: Sequence[str] | None = None):
   if DYNAMIC_SAMPLING_ROUNDS > 1:
     if OVERFIT:
       raise ValueError('dynamic sampling cannot be combined with overfit mode')
-    if CONFIG.dataset_task == 'vero_chart_ocr':
-      raise ValueError('dynamic sampling does not support VERO sample weights')
     logger.info(
         '[dynamic_sampling] rounds=%d generated_prompts=%d kept_prompts=%d '
         'criterion=total-reward-not-constant fill=zero-variance-groups',
@@ -391,49 +393,22 @@ def main(argv: Sequence[str] | None = None):
     )
     if MAX_STEPS > epoch_updates:
       raise ValueError(f'Geo3K max_steps={MAX_STEPS} exceeds finite epoch schedule {epoch_updates}')
+    # A short final epoch batch is padded with zero-weight copies, which the
+    # loss does not mask; stop before it.
+    if sampling_manifest['prompt_dataset_target_padding_samples']:
+      full_batch_updates = (
+          sampling_manifest['prompt_dataset_target_real_samples']
+          // sampling_manifest['prompt_dataset_target_global_batch']
+          // DYNAMIC_SAMPLING_ROUNDS
+          * optimizer_updates_per_outer_step
+      )
+      if MAX_STEPS > full_batch_updates:
+        raise ValueError(
+            f'Geo3K max_steps={MAX_STEPS} reaches the padded final prompt '
+            f'batch (last full-batch update {full_batch_updates}); raise '
+            'data.train_epochs or lower training.max_steps'
+        )
     logger.info('[geo3k] epoch_target_updates=%d requested_updates=%d', epoch_updates, MAX_STEPS)
-  if CONFIG.dataset_task == 'vero_chart_ocr':
-    if (
-        CONFIG.lr_schedule_updates_per_step
-        != optimizer_updates_per_outer_step
-    ):
-      raise RuntimeError(
-          'VERO advances its LR scheduler once per outer rollout, so '
-          'QWEN3VL_LR_SCHEDULE_UPDATES_PER_STEP must equal the resolved '
-          'optimizer updates per outer step: '
-          f'{CONFIG.lr_schedule_updates_per_step} != '
-          f'{optimizer_updates_per_outer_step}.'
-      )
-    if (
-        CONFIG.vero_prompt_audit_sha256 is None
-        or CONFIG.vero_prompt_audit_max_tokens is None
-        or CONFIG.vero_prompt_audit_selected_rows
-        != data_lib.VERO_CHART_OCR_FREE_RESPONSE_ROWS
-    ):
-      raise RuntimeError(
-          'VERO training requires a complete exact prompt-expansion audit '
-          f'for all {data_lib.VERO_CHART_OCR_FREE_RESPONSE_ROWS} selected rows.'
-      )
-    if CONFIG.vero_prompt_audit_max_tokens > ROLLOUT_PROMPT_LEN:
-      raise RuntimeError(
-          'VERO prompt audit exceeds QWEN3VL_ROLLOUT_PROMPT_LEN: '
-          f'{CONFIG.vero_prompt_audit_max_tokens} > {ROLLOUT_PROMPT_LEN}.'
-      )
-  if CONFIG.dataset_task == 'vero_chart_ocr' and not DISABLE_CHECKPOINTS:
-    expected_updates = (
-        sampling_manifest['prompt_dataset_target_rollouts']
-        * optimizer_updates_per_outer_step
-    )
-    if MAX_STEPS != expected_updates:
-      raise ValueError(
-          'Exact VERO epoch accounting requires QWEN3VL_MAX_STEPS='
-          f'{expected_updates}; received {MAX_STEPS}. '
-          f'epochs={CONFIG.train_epochs} '
-          'selected_rows='
-          f'{sampling_manifest["prompt_dataset_selected_rows"]} '
-          'global_prompt_batch='
-          f'{sampling_manifest["prompt_dataset_target_global_batch"]}.'
-      )
   logger.info(
       '[preload] proc=%d local_devices=%s',
       jax.process_index(),
@@ -573,18 +548,29 @@ def main(argv: Sequence[str] | None = None):
         total_updates,
     )
 
-  from qwen3vl.grpo.parity_eval import evaluate as parity_evaluate
-  # Evaluate at the starting boundary: step 0 on a fresh run, or the restored
-  # boundary on resume, so an evaluation interrupted after its checkpoint save
-  # (including the final one) is completed. The evaluator skips completed ones.
-  # Held-out evaluation may keep its own prompt width (QWEN3VL_EVAL_PROMPT_LEN)
-  # when training rollouts use a shorter one: its shapes stay fixed.
+  # Held-out evaluation (evaluation.every_n_updates > 0). It runs at the
+  # starting boundary too: step 0 on a fresh run, or the restored boundary on
+  # resume, so an evaluation interrupted after its checkpoint save (including
+  # the final one) is completed; completed ones are skipped. It may keep its
+  # own prompt width and token budget, so its shapes stay fixed when training
+  # rollouts use a shorter prompt.
   eval_rollout_config = copy.copy(rollout_config)
-  eval_rollout_config.max_prompt_length = int(
-      os.environ.get('QWEN3VL_EVAL_PROMPT_LEN') or rollout_config.max_prompt_length)
-  if eval_rollout_config.max_prompt_length + rollout_config.max_tokens_to_generate > CONFIG.rollout_cache_size:
-    raise ValueError('QWEN3VL_EVAL_PROMPT_LEN + max_new_tokens exceeds rollout.cache_size.')
-  parity_evaluate(CONFIG, rollout, eval_rollout_config, processor, wandb, rollout_step=restored_rollout_step, optimizer_step=total_updates)
+  eval_rollout_config.max_prompt_length = (
+      CONFIG.evaluation.prompt_length or rollout_config.max_prompt_length
+  )
+  eval_rollout_config.max_tokens_to_generate = (
+      CONFIG.evaluation.max_new_tokens or rollout_config.max_tokens_to_generate
+  )
+  heldout_eval.evaluate(
+      CONFIG, rollout, eval_rollout_config, processor, wandb,
+      rollout_step=restored_rollout_step, optimizer_step=total_updates,
+      previous_step=(
+          None if total_updates == 0
+          else max(total_updates - optimizer_updates_per_outer_step, 0)
+      ),
+      max_steps=MAX_STEPS,
+  )
+  eval_previous_step = total_updates
 
   rollout_step_iterator = itertools.count(restored_rollout_step + 1)
   for step in rollout_step_iterator:
@@ -613,18 +599,6 @@ def main(argv: Sequence[str] | None = None):
     questions = [b['question'] for b in batch for _ in range(NUM_GENERATIONS)]
     images = [b['image'] for b in batch for _ in range(NUM_GENERATIONS)]
     labels = [b['label'] for b in batch for _ in range(NUM_GENERATIONS)]
-    reward_types = [
-        b.get('reward_type') for b in batch for _ in range(NUM_GENERATIONS)
-    ]
-    tolerances = [
-        b.get('tolerance') for b in batch for _ in range(NUM_GENERATIONS)
-    ]
-    prompt_sample_weights = np.asarray(
-        [b.get('sample_weight', 1.0) for b in batch], dtype=np.float32
-    )
-    reward_documents = [
-        b.get('reward_document') for b in batch for _ in range(NUM_GENERATIONS)
-    ]
     prompt_strs = [
         data_lib.apply_chat_template(processor, question, SYSTEM_PROMPT)
         for question in questions
@@ -748,19 +722,6 @@ def main(argv: Sequence[str] | None = None):
         labels,
         REWARD_ALPHA,
         dataset_task=CONFIG.dataset_task,
-        reward_documents=(
-            reward_documents if CONFIG.dataset_task == 'chartqapro' else None
-        ),
-        reward_types=(
-            reward_types
-            if CONFIG.dataset_task == 'vero_chart_ocr'
-            else None
-        ),
-        tolerances=(
-            tolerances
-            if CONFIG.dataset_task == 'vero_chart_ocr'
-            else None
-        ),
         geo3k_single_boxed=CONFIG.geo3k_single_boxed,
     )
     dapo_overlong_rewards = data_lib.dapo_overlong_rewards(
@@ -845,12 +806,9 @@ def main(argv: Sequence[str] | None = None):
       )
       total_completions = len(rollout_out.tokens)
       batch = dynamic_sampling.take(batch, kept_groups)
-      prompt_sample_weights = prompt_sample_weights[kept_groups]
-      (questions, images, labels, reward_types, tolerances, reward_documents,
-       prompt_strs) = (
+      (questions, images, labels, prompt_strs) = (
            dynamic_sampling.take(values, kept)
-           for values in (questions, images, labels, reward_types,
-                          tolerances, reward_documents, prompt_strs)
+           for values in (questions, images, labels, prompt_strs)
        )
       (raw_answer_rewards, answer_rewards, raw_format_rewards, format_rewards,
        dapo_overlong_rewards, rewards, completion_lengths,
@@ -891,35 +849,6 @@ def main(argv: Sequence[str] | None = None):
     advantages_np = training.compute_advantages(
         rewards, NUM_GENERATIONS, epsilon=ADVANTAGE_EPSILON
     )
-    if CONFIG.dataset_task == 'vero_chart_ocr':
-      gathered_prompt_weights = np.asarray(
-          multihost_utils.process_allgather(
-              jnp.asarray(prompt_sample_weights, dtype=jnp.float32)
-          ),
-          dtype=np.float32,
-      ).reshape((-1, NUM_PROMPTS))
-      (
-          advantages_np,
-          global_real_prompts_per_chunk,
-          padding_loss_scales,
-      ) = data_lib.apply_prompt_sample_weights(
-          advantages_np,
-          prompt_sample_weights,
-          gathered_prompt_weights,
-          num_generations=NUM_GENERATIONS,
-          local_prompts_per_logical_batch=train_micro_batch_local,
-      )
-      if np.any(prompt_sample_weights == 0) or is_primary:
-        logger.info(
-            '[step %d] VERO real_prompts_per_logical_batch=%s '
-            'padding_loss_scales=%s local_real_prompts=%d/%d',
-            step,
-            global_real_prompts_per_chunk,
-            tuple(round(value, 8) for value in padding_loss_scales),
-            int(prompt_sample_weights.sum()),
-            NUM_PROMPTS,
-        )
-
     logger.info(
         '[step %d] rewards mean=%.3f min=%.3f max=%.3f advantages |range|=[%.3f, %.3f]',
         step,
@@ -1039,7 +968,7 @@ def main(argv: Sequence[str] | None = None):
         )
       chunks.append({'micro_chunks': micro_chunks})
 
-    if CONFIG.dataset_task == 'vero_chart_ocr' or (
+    if (
         CONFIG.dataset_task == 'geo3k'
         and CONFIG.forced_vision_length is not None
     ):
@@ -1648,7 +1577,12 @@ def main(argv: Sequence[str] | None = None):
           optimizer=optimizer,
           force=force_ckpt_save,
       )
-    parity_evaluate(CONFIG, rollout, eval_rollout_config, processor, wandb, rollout_step=step, optimizer_step=total_updates)
+    heldout_eval.evaluate(
+        CONFIG, rollout, eval_rollout_config, processor, wandb,
+        rollout_step=step, optimizer_step=total_updates,
+        previous_step=eval_previous_step, max_steps=MAX_STEPS,
+    )
+    eval_previous_step = total_updates
     if reached_update_limit:
       break
 

@@ -1,17 +1,15 @@
 #!/bin/bash
 # ============================================================================
-# setup_env.sh — build the environment for supported vanilla GRPO and pass@k.
+# setup_env.sh — build the GRPO training environment on every TPU worker.
 #
 #   bash scripts/setup_env.sh            # from the controller; fans out to all workers
 #
-# It clones this repo onto each worker, initializes the pinned Tunix runtime
-# and lmms-eval scorer reference, then builds a uv venv at $VENV with the
-# vanilla JAX stack.
+# It clones this repo onto each worker, initializes the pinned Tunix runtime,
+# then builds a uv venv at $VENV with the JAX/TPU stack.
 #
 # See docs/ENVIRONMENTS.md. libtpu is installed explicitly from the JAX
 # release index. Submodules resolve inside this repo's own .git tree, so the
-# per-worker step clones the superproject before initializing the two
-# vanilla-relevant pins.
+# per-worker step clones the superproject before initializing the Tunix pin.
 #
 # Takes ~15-25 min per worker on a cold host (compiles nothing — all wheels).
 # ============================================================================
@@ -83,7 +81,6 @@ fi
 echo "=== $(hostname) ==="
 REPO_DIR="$REPO_ROOT/qwen3vl-tpu"
 TUNIX_DIR="$REPO_DIR/vendor/tunix"
-VERO_DIR="$REPO_DIR/vendor/tpu-vero-eval"
 echo "[config] repo=$REPO_URL@$REPO_REF"
 echo "[config] venv=$VENV  repos=$REPO_ROOT"
 
@@ -107,10 +104,10 @@ git remote set-url origin "$REPO_URL" 2>/dev/null || true
 git fetch --quiet origin "$REPO_REF" 2>/dev/null || git fetch --quiet origin 2>/dev/null || true
 git checkout --quiet "$REPO_REF"
 git pull --quiet origin "$REPO_REF" 2>/dev/null || true   # no-op for a detached commit
-git submodule sync -- vendor/tunix vendor/tpu-vero-eval
-git submodule update --init --force vendor/tunix vendor/tpu-vero-eval
-echo "[config] vanilla submodules:"
-git submodule status -- vendor/tunix vendor/tpu-vero-eval
+git submodule sync -- vendor/tunix
+git submodule update --init --force vendor/tunix
+echo "[config] submodules:"
+git submodule status -- vendor/tunix
 cd - >/dev/null
 
 # 3. venv.
@@ -130,14 +127,6 @@ uv pip install --python "$VENV/bin/python" --index-strategy unsafe-best-match \
   -e "$TUNIX_DIR" -e "$REPO_DIR" tensorboard absl-py gcsfs importlib_resources \
   'kagglesdk<0.1.24' math-verify==0.9.0 wandb==0.28.0 2>&1 | tail -3
 
-# Install the pinned ChartQAPro prompt/scorer source without its GPU-oriented
-# evaluation dependency closure. The GRPO adapter needs only these two small
-# runtime dependencies in addition to math-verify above.
-echo "[install] pinned ChartQAPro scorer (editable, no-deps)"
-uv pip install --python "$VENV/bin/python" --no-deps -e "$VERO_DIR" \
-  2>&1 | tail -2
-uv pip install --python "$VENV/bin/python" sacrebleu loguru pytz 2>&1 | tail -2
-
 # 5. libtpu is not pulled by the resolver (no [tpu] extra index) — install it.
 echo "[install] libtpu (jax-releases find-links)"
 uv pip install --python "$VENV/bin/python" libtpu==0.0.39 \
@@ -156,7 +145,7 @@ import flax, transformers
 print("flax", flax.__version__, "transformers", transformers.__version__)
 import tunix; print("tunix OK")
 import qwen3vl; print("qwen3vl OK")
-import qwen3vl.chartqa_passk; print("ChartQA scorer OK")
+import qwen3vl.grpo.data, qwen3vl.reward_fn.geo3k; print("qwen3vl.grpo OK")
 import wandb; print("wandb", wandb.__version__)
 PY
 df -h / | tail -1

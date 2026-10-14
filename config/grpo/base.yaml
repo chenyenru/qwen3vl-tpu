@@ -10,9 +10,6 @@ data:
   split: train
   task: chartqa
   train_epochs: 1
-  chartqapro_partition: all
-  chartqapro_train_fraction: 0.8
-  chartqapro_split_seed: 42
   shuffle_seed: null
   replicate_prompts: false
 

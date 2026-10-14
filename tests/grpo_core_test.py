@@ -23,7 +23,7 @@ from tunix.rl import common as tunix_common
 from tunix.rl.grpo import grpo_learner
 
 
-def test_vero_lr_schedule_groups_both_updates_per_outer_rollout() -> None:
+def test_lr_schedule_groups_both_updates_per_outer_rollout() -> None:
   config = config_lib.TrainerConfig.from_env({
       'QWEN3VL_LR': '1e-6',
       'QWEN3VL_LR_WARMUP_STEPS': '40',
@@ -77,59 +77,6 @@ def test_load_hf_dataset_uses_load_from_disk_for_saved_dataset(
   assert data_lib._load_hf_dataset(str(tmp_path), 'train') is expected
 
 
-def test_chartqapro_split_is_deterministic_and_chart_disjoint() -> None:
-  red = Image.new('RGB', (2, 2), 'red')
-  blue = Image.new('RGB', (2, 2), 'blue')
-  green = Image.new('RGB', (2, 2), 'green')
-  rows = [
-      {'image': red},
-      {'image': red.copy()},
-      {'image': blue},
-      {'image': blue.copy()},
-      {'image': green},
-  ]
-
-  train, heldout = data_lib.chartqapro_partition_indices(
-      rows, train_fraction=0.6, seed=42
-  )
-  repeated = data_lib.chartqapro_partition_indices(
-      rows, train_fraction=0.6, seed=42
-  )
-
-  assert (train, heldout) == repeated
-  assert set(train).isdisjoint(heldout)
-  assert sorted(train + heldout) == list(range(len(rows)))
-  assert ({0, 1} <= set(train)) or ({0, 1} <= set(heldout))
-  assert ({2, 3} <= set(train)) or ({2, 3} <= set(heldout))
-
-
-def test_chartqapro_prepare_and_official_reward() -> None:
-  pytest.importorskip('torch')
-  row = {
-      'image': Image.new('RGB', (8, 8), 'white'),
-      'Question': ['What is shown?', 'What is the value?'],
-      'Answer': ['A chart', '100'],
-      'Question Type': 'Conversational',
-      'Year': ['NO', 'NO'],
-  }
-  prepared = data_lib.PrepareChartQAPro(4).map(row)
-
-  assert prepared['image'].size == (4, 4)
-  assert 'What is shown?' in prepared['question']
-  assert 'What is the value?' in prepared['question']
-  rewards = data_lib.score_completions(
-      [prepared['question']] * 2,
-      [r'Reasoning. \boxed{100}', '100'],
-      [prepared['label']] * 2,
-      reward_alpha=0.2,
-      dataset_task='chartqapro',
-      reward_documents=[prepared['reward_document']] * 2,
-  )
-  np.testing.assert_array_equal(rewards[0], [1.0, 1.0])
-  np.testing.assert_array_equal(rewards[2], [1.0, 0.0])
-  np.testing.assert_allclose(rewards[-1], [1.0, 0.8])
-
-
 def test_reward_alpha_is_literal_answer_format_mixture() -> None:
   (
       raw_answer,
@@ -175,7 +122,7 @@ def test_disabled_dapo_overlong_reward_is_exactly_zero() -> None:
   np.testing.assert_array_equal(rewards, np.zeros(2, dtype=np.float32))
 
 
-def test_dapo_overlong_reward_allows_vero_rollout_above_reward_max() -> None:
+def test_dapo_overlong_reward_allows_rollout_above_reward_max() -> None:
   rewards = data_lib.dapo_overlong_rewards(
       [14_336, 15_360, 16_384, 18_432],
       buffer_length=2_048,
@@ -195,11 +142,11 @@ def test_compute_advantages_matches_tunix() -> None:
   )
 
 
-def test_compute_advantages_accepts_vero_epsilon() -> None:
+def test_compute_advantages_accepts_small_epsilon() -> None:
   rewards = np.asarray([0.0, 0.0, 0.0, 1e-5])
   default = training.compute_advantages(rewards, 4)
-  vero = training.compute_advantages(rewards, 4, epsilon=1e-6)
-  assert np.max(np.abs(vero)) > np.max(np.abs(default))
+  small = training.compute_advantages(rewards, 4, epsilon=1e-6)
+  assert np.max(np.abs(small)) > np.max(np.abs(default))
   with pytest.raises(ValueError, match='epsilon'):
     training.compute_advantages(rewards, 4, epsilon=0)
 
@@ -353,7 +300,7 @@ def test_single_iteration_stop_gradient_has_value_one_ratio_and_gradient() -> No
   assert np.any(np.asarray(gradient) != 0)
 
 
-def test_vero_dual_clip_caps_negative_advantage_loss() -> None:
+def test_dual_clip_caps_negative_advantage_loss() -> None:
   current = jnp.asarray([[np.log(20.0)]], dtype=jnp.float32)
   old = jnp.zeros_like(current)
   mask = jnp.ones_like(current)
@@ -375,7 +322,7 @@ def test_vero_dual_clip_caps_negative_advantage_loss() -> None:
   np.testing.assert_allclose(aux['pg_dual_clipfrac'], 1.0)
 
 
-def test_vero_log_ratio_clamp_is_finite_at_extreme_deltas() -> None:
+def test_log_ratio_clamp_is_finite_at_extreme_deltas() -> None:
   current = jnp.asarray([[1e6], [-1e6]], dtype=jnp.float32)
   old = jnp.zeros_like(current)
   loss, aux = training.grpo_objective(

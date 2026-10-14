@@ -826,8 +826,8 @@ def pad_vision_inputs(
         f'hw {hw}/{target_hw}. Raise the caps (they must bound the largest '
         'per-host image shard).'
     )
-  # This is deliberately host NumPy rather than jnp.pad. VERO supplies
-  # variable-resolution images; compiling seven padding graphs for every raw
+  # This is deliberately host NumPy rather than jnp.pad. Datasets such as
+  # Geo3K supply variable-resolution images; compiling seven padding graphs for every raw
   # input width would defeat the bounded output buckets and create thousands
   # of throwaway TPU executables before the actual model calls.
   dp = target_patches - n

@@ -1,11 +1,9 @@
-"""ChartQA input, prompt, reward, and exact trajectory helpers."""
+"""Dataset loading, prompt, reward and epoch-schedule helpers for GRPO."""
 
 from __future__ import annotations
 
-import glob
 import hashlib
 import importlib.metadata
-from collections import Counter
 from io import BytesIO
 import json
 import logging
@@ -24,7 +22,6 @@ from qwen3vl import model as model_lib
 from qwen3vl.grpo.config import TrainerConfig
 from qwen3vl.reward_fn import chartqa as chartqa_reward
 from qwen3vl.reward_fn import geo3k as geo3k_reward
-from qwen3vl.reward_fn import vero as vero_reward
 from qwen3vl.utils import EncodedBatch, encode_batch
 from qwen3vl.utils import normalize_image_rows
 
@@ -34,34 +31,9 @@ GRAIN_VERSION = importlib.metadata.version('grain')
 
 DATASET_SAMPLING_SEMANTICS = 'grain-shard-then-epoch-shuffle-v1'
 DATASET_NUM_EPOCHS = 1000
-VERO_CHART_OCR_TRAIN_ROWS = 100_000
-VERO_FREE_RESPONSE_REWARD_TYPES = frozenset({"numeric", "string_match"})
-VERO_CHART_OCR_FREE_RESPONSE_ROWS = 87_670
-VERO_CHART_OCR_SHARDS_BY_SOURCE = {
-    'CoSyn_400k_chart': 6,
-    'CoSyn_400k_diagram': 4,
-    'CoSyn_400k_table': 5,
-    'arxivqa_formatted': 21,
-    'chartqa_difficulty': 2,
-    'ecd_vqa': 2,
-    'evochart': 3,
-    'infographic_vqa': 28,
-    'reachqa': 11,
-}
-VERO_CHART_OCR_SOURCES = frozenset(VERO_CHART_OCR_SHARDS_BY_SOURCE)
-VERO_CHART_OCR_REWARD_TYPE_COUNTS = {
-    'multiple_choice': 12_330,
-    'numeric': 65_444,
-    'string_match': 22_226,
-}
-VERO_SELECTION_SEMANTICS = (
-    'reward_type-in-numeric|string_match-before-process-scheduling-v1'
-)
-VERO_SAMPLING_SEMANTICS = (
+EPOCH_SAMPLING_SEMANTICS = (
     'rollout-major-global-epoch-shuffle-final-batch-padding-v1'
 )
-VERO_SCORER_SEMANTICS = 'vero-free-response-typed-answer-v1'
-VERO_IMAGE_SEMANTICS = 'preserve-aspect-ratio-processor-max-area-v1'
 _IMAGE_MARKER_RE = re.compile(r'^\s*<image>\s*', flags=re.IGNORECASE)
 
 DATASET_RESUME_FIELDS = (
@@ -75,9 +47,6 @@ DATASET_RESUME_FIELDS = (
     'prompt_dataset_scorer_semantics',
     'prompt_dataset_image_semantics',
     'prompt_dataset_max_image_pixels',
-    'prompt_dataset_prompt_audit_sha256',
-    'prompt_dataset_prompt_audit_max_tokens',
-    'prompt_dataset_prompt_audit_selected_rows',
     'prompt_dataset_target_train_epochs',
     'prompt_dataset_target_real_samples',
     'prompt_dataset_target_global_batch',
@@ -149,242 +118,6 @@ class PrepareGeo3K(grain.MapTransform):
     return prepared
 
 
-class PrepareVeroChartOCR(grain.MapTransform):
-  """Normalize one audited VERO free-response chart/OCR record.
-
-  Unlike the legacy ChartQA transform, this deliberately does not resize the
-  image. Qwen's processor performs its aspect-ratio-preserving smart resize,
-  with ``TrainerConfig.max_image_pixels`` acting as the area cap.
-  """
-
-  def map(self, element: dict[str, Any]) -> dict[str, Any]:
-    source = str(element['data_source'])
-    extra_info = element['extra_info']
-    reward_type = str(extra_info.get('reward_type', '')).strip().lower()
-    if reward_type not in VERO_FREE_RESPONSE_REWARD_TYPES:
-      raise ValueError(f'Expected a free-response reward type, got {reward_type!r}.')
-    tolerance = float(extra_info.get('tolerance') or 0.0)
-
-    prompt = element['prompt']
-    roles = prompt.get('role')
-    contents = prompt.get('content')
-    user_contents = [
-        content
-        for role, content in zip(roles, contents, strict=True)
-        if role == 'user'
-    ]
-    question = _IMAGE_MARKER_RE.sub(
-        '', str(user_contents[0]), count=1
-    ).strip()
-    reward_model = element['reward_model']
-    ground_truth = reward_model.get('ground_truth')
-    sample_id = str(element['id']).strip()
-
-    prepared = {
-        'image': _decode_image(element['image']),
-        'question': question,
-        'label': [str(ground_truth)],
-        'reward_type': reward_type,
-        'tolerance': tolerance,
-        'source': source,
-        'id': sample_id,
-    }
-    # The exact-epoch data source injects these fields before this transform.
-    # Keeping the copy explicit prevents a future schema cleanup from silently
-    # dropping the padding mask required by the loss/reward path.
-    for key in ('sample_weight', 'source_index', 'epoch'):
-      if key in element:
-        prepared[key] = element[key]
-    return prepared
-
-
-def _chart_image_hash(value: Any) -> str:
-  """Return a storage-independent identity for chart-group splitting."""
-  image = _decode_image(value)
-  digest = hashlib.sha256()
-  digest.update(f'{image.mode}:{image.width}x{image.height}'.encode())
-  digest.update(b'\0')
-  digest.update(image.tobytes())
-  return digest.hexdigest()
-
-
-def chartqapro_partition_indices(
-    dataset: Sequence[dict[str, Any]],
-    *,
-    train_fraction: float,
-    seed: int,
-) -> tuple[list[int], list[int]]:
-  """Create deterministic chart-disjoint train and held-out row indices."""
-  groups: dict[str, list[int]] = {}
-  for index in range(len(dataset)):
-    chart_hash = _chart_image_hash(dataset[index]['image'])
-    groups.setdefault(chart_hash, []).append(index)
-
-  ordered = sorted(
-      groups,
-      key=lambda chart_hash: hashlib.sha256(
-          f'{seed}:{chart_hash}'.encode()
-      ).digest(),
-  )
-  heldout_target = round((1.0 - train_fraction) * len(dataset))
-  cumulative = 0
-  best_group_count = 1
-  best_distance = len(dataset)
-  for group_count, chart_hash in enumerate(ordered[:-1], start=1):
-    cumulative += len(groups[chart_hash])
-    distance = abs(cumulative - heldout_target)
-    if distance < best_distance:
-      best_distance = distance
-      best_group_count = group_count
-  heldout_hashes = set(ordered[:best_group_count])
-  heldout = sorted(
-      index
-      for chart_hash in heldout_hashes
-      for index in groups[chart_hash]
-  )
-  heldout_set = set(heldout)
-  train = [index for index in range(len(dataset)) if index not in heldout_set]
-  return train, heldout
-
-
-class PrepareChartQAPro(grain.MapTransform):
-  """Convert one official ChartQAPro row to the shared GRPO record."""
-
-  def __init__(self, image_size: int):
-    self._image_size = image_size
-
-  def map(self, element: dict[str, Any]) -> dict[str, Any]:
-    from lmms_eval.tasks.chartqa_pro import utils as chartqapro_utils
-
-    image = _decode_image(element['image'])
-    image = image.resize((self._image_size, self._image_size))
-    answers = element['Answer']
-    if not isinstance(answers, list):
-      answers = [answers]
-    reward_document = {
-        'Question': element['Question'],
-        'Answer': list(answers),
-        'Question Type': str(element['Question Type']),
-        'Year': element.get('Year', []),
-    }
-    question = chartqapro_utils.chartqa_pro_doc_to_text_alt(
-        reward_document, {'pre_prompt': '', 'post_prompt': ''}
-    )
-    return {
-        'image': image,
-        'question': question,
-        'label': list(answers),
-        'reward_document': reward_document,
-    }
-
-
-def discover_vero_chart_ocr_files(
-    dataset_id: str, split: str
-) -> list[str]:
-  """Return the exact canonical local VERO chart/OCR shard closure."""
-  if split != 'train':
-    raise ValueError('VERO chart/OCR supports only the train split.')
-  pattern = os.path.join(dataset_id, 'chart_ocr-*', 'train-*.parquet')
-  files = sorted(glob.glob(pattern))
-  if not files:
-    return []
-  expected = {
-      os.path.join(
-          dataset_id,
-          f'chart_ocr-{source}',
-          f'train-{index:05d}-of-{count:05d}.parquet',
-      )
-      for source, count in VERO_CHART_OCR_SHARDS_BY_SOURCE.items()
-      for index in range(count)
-  }
-  if set(files) != expected:
-    raise ValueError('VERO chart/OCR shard closure is incomplete or unexpected.')
-  return files
-
-
-def _nested_struct_field_values(
-    hf_ds: datasets.Dataset, column: str, field: str
-) -> list[Any]:
-  """Read one Arrow struct field without decoding unrelated image cells."""
-  struct_array = hf_ds.data.column(column).combine_chunks()
-  return struct_array.field(field).to_pylist()
-
-
-def _select_vero_free_response(
-    hf_ds: datasets.Dataset,
-) -> datasets.Dataset:
-  """Select numeric/string-match rows before any process scheduling."""
-  reward_types = _nested_struct_field_values(
-      hf_ds, 'extra_info', 'reward_type'
-  )
-  selected_indices = [
-      index
-      for index, reward_type in enumerate(reward_types)
-      if str(reward_type).strip().lower() in VERO_FREE_RESPONSE_REWARD_TYPES
-  ]
-  return hf_ds.select(selected_indices)
-
-
-def _validate_vero_chart_ocr_dataset(hf_ds: datasets.Dataset) -> None:
-  """Validate the small metadata columns before scheduling examples."""
-  if len(hf_ds) != VERO_CHART_OCR_TRAIN_ROWS:
-    raise ValueError(
-        f'Expected {VERO_CHART_OCR_TRAIN_ROWS} VERO rows, got {len(hf_ds)}.'
-    )
-  sources = set(map(str, hf_ds['data_source']))
-  if sources != VERO_CHART_OCR_SOURCES:
-    raise ValueError(f'Unexpected VERO sources: {sorted(sources)}.')
-  reward_types = Counter(map(
-      str, _nested_struct_field_values(hf_ds, 'extra_info', 'reward_type')
-  ))
-  if reward_types != Counter(VERO_CHART_OCR_REWARD_TYPE_COUNTS):
-    raise ValueError(f'Unexpected VERO reward types: {dict(reward_types)}.')
-
-
-def _load_vero_chart_ocr_dataset(
-    dataset_id: str, split: str
-) -> datasets.Dataset:
-  """Load, audit, and filter the canonical local VERO Parquet mixture."""
-  files = discover_vero_chart_ocr_files(dataset_id, split)
-  if not files:
-    raise FileNotFoundError(
-        'QWEN3VL_DATASET_TASK=vero_chart_ocr requires a local directory '
-        'containing the canonical chart_ocr-*/train-*.parquet closure; '
-        f'none was found under {dataset_id!r}.'
-    )
-  hf_ds = datasets.load_dataset(
-      'parquet', data_files={split: files}, split=split
-  )
-  _validate_vero_chart_ocr_dataset(hf_ds)
-  selected = _select_vero_free_response(hf_ds)
-  logger.info(
-      '[data] VERO source_rows=%d selected_rows=%d selection=%s',
-      len(hf_ds),
-      len(selected),
-      VERO_SELECTION_SEMANTICS,
-  )
-  return selected
-
-
-def load_vero_chart_ocr_example_by_id(
-    dataset_id: str, split: str, sample_id: str
-) -> dict[str, Any]:
-  """Load one uniquely identified example from the audited VERO selection."""
-  sample_id = sample_id.strip()
-  selected = _load_vero_chart_ocr_dataset(dataset_id, split)
-  matching_indices = [
-      index
-      for index, value in enumerate(selected['id'])
-      if str(value).strip() == sample_id
-  ]
-  if len(matching_indices) != 1:
-    raise ValueError(
-        f'VERO sample id {sample_id!r} must be unique; '
-        f'matches={len(matching_indices)}.'
-    )
-  return PrepareVeroChartOCR().map(dict(selected[matching_indices[0]]))
-
-
 def _load_hf_dataset(dataset_id: str, split: str) -> datasets.Dataset:
   """Load either a Hub dataset or a local ``save_to_disk`` artifact."""
   is_saved_to_disk = os.path.isdir(dataset_id) and any(
@@ -405,7 +138,45 @@ def _load_hf_dataset(dataset_id: str, split: str) -> datasets.Dataset:
   return saved
 
 
-def vero_epoch_schedule_counts(
+def load_excluded_indices(path: str) -> list[int]:
+  """Read a JSON list of row indices (or a mapping with an ``excluded`` list)."""
+  with open(path, encoding='utf-8') as handle:
+    payload = json.load(handle)
+  excluded = payload['excluded'] if isinstance(payload, dict) else payload
+  return sorted({int(index) for index in excluded})
+
+
+def load_geo3k_train_rows(
+    config: TrainerConfig,
+) -> tuple[datasets.Dataset, int, str]:
+  """Load the Geo3K split and drop ``data.exclude_indices_file`` rows.
+
+  Returns the kept rows, the source row count and the selection label
+  recorded in the sampling manifest.
+  """
+  hf_ds = _load_hf_dataset(config.dataset_id, config.dataset_split)
+  path = config.data_exclude_indices_file
+  if not path:
+    return hf_ds, len(hf_ds), 'all'
+  excluded = load_excluded_indices(path)
+  out_of_range = [index for index in excluded if not 0 <= index < len(hf_ds)]
+  if out_of_range:
+    raise ValueError(
+        f'{path} lists indices outside the {len(hf_ds)}-row split: '
+        f'{out_of_range[:5]}'
+    )
+  excluded_set = set(excluded)
+  kept = [index for index in range(len(hf_ds)) if index not in excluded_set]
+  with open(path, 'rb') as handle:
+    digest = hashlib.sha256(handle.read()).hexdigest()
+  logger.info(
+      '[data] excluded %d of %d rows listed in %s (sha256 %s)',
+      len(excluded), len(hf_ds), path, digest[:16],
+  )
+  return hf_ds.select(kept), len(hf_ds), f'exclude-indices-sha256:{digest}'
+
+
+def epoch_schedule_counts(
     *,
     num_records: int,
     train_epochs: int,
@@ -413,7 +184,7 @@ def vero_epoch_schedule_counts(
     process_count: int,
     replicated: bool = False,
 ) -> dict[str, int]:
-  """Return exact real/padded counts for the rollout-major VERO stream."""
+  """Return exact real/padded counts for the rollout-major epoch stream."""
   effective_process_count = 1 if replicated else process_count
   global_batch = local_num_prompts * effective_process_count
   real_samples = num_records * train_epochs
@@ -428,8 +199,8 @@ def vero_epoch_schedule_counts(
   }
 
 
-class VeroEpochDataSource(Sequence[dict[str, Any]]):
-  """A finite, exact-epoch, rollout-major process-local VERO schedule.
+class EpochDataSource(Sequence[dict[str, Any]]):
+  """A finite, exact-epoch, rollout-major process-local prompt schedule.
 
   Each real selected row occurs once per epoch globally. Only the final
   distributed prompt batch is padded. Padding rows are deterministic copies
@@ -454,7 +225,7 @@ class VeroEpochDataSource(Sequence[dict[str, Any]]):
     self._local_num_prompts = local_num_prompts
     self._process_count = 1 if replicated else process_count
     self._process_index = 0 if replicated else process_index
-    self._counts = vero_epoch_schedule_counts(
+    self._counts = epoch_schedule_counts(
         num_records=self._num_records,
         train_epochs=train_epochs,
         local_num_prompts=local_num_prompts,
@@ -520,40 +291,26 @@ def dataset_sampling_manifest(
 ) -> dict[str, Any]:
   """Return all fields required to reproduce prompt order after resume."""
   replicated = config.overfit or config.replicate_prompts or process_count == 1
-  if config.dataset_task in {'vero_chart_ocr', 'geo3k'}:
-    geo3k = config.dataset_task == 'geo3k'
-    num_records = (
-        len(_load_hf_dataset(config.dataset_id, config.dataset_split))
-        if geo3k else VERO_CHART_OCR_FREE_RESPONSE_ROWS
-    )
-    counts = vero_epoch_schedule_counts(
+  if config.dataset_task == 'geo3k':
+    rows, source_rows, selection = load_geo3k_train_rows(config)
+    num_records = len(rows)
+    counts = epoch_schedule_counts(
         num_records=num_records,
         train_epochs=config.train_epochs,
         local_num_prompts=config.num_prompts,
         process_count=process_count,
         replicated=replicated,
     )
-    selection = 'all' if geo3k else VERO_SELECTION_SEMANTICS
-    source_rows = num_records if geo3k else VERO_CHART_OCR_TRAIN_ROWS
     selected_rows = num_records
-    reward_types = (
-        'mathruler-boxed' if geo3k
-        else '|'.join(sorted(VERO_FREE_RESPONSE_REWARD_TYPES))
-    )
-    scorer_semantics = (
-        'verl-geo3k-mathruler-boxed-format-v1' if geo3k
-        else VERO_SCORER_SEMANTICS
-    )
-    image_semantics = (
-        'processor-aspect-ratio-area-cap-v1' if geo3k
-        else VERO_IMAGE_SEMANTICS
-    )
+    reward_types = 'mathruler-boxed'
+    scorer_semantics = 'verl-geo3k-mathruler-boxed-format-v1'
+    image_semantics = 'processor-aspect-ratio-area-cap-v1'
     target_real_samples = counts['real_samples']
     target_global_batch = counts['global_batch']
     target_rollouts = counts['rollouts']
     target_padding_samples = counts['padded_samples']
     padding = 'final-global-prompt-batch-zero-weight-v1'
-    sampling = VERO_SAMPLING_SEMANTICS
+    sampling = EPOCH_SAMPLING_SEMANTICS
     sampler_num_epochs = config.train_epochs
     sharding = (
         'replicated-rollout-major'
@@ -562,19 +319,11 @@ def dataset_sampling_manifest(
     )
   else:
     counts = None
-    selection = (
-        f'chartqapro-partition:{config.chartqapro_partition}'
-        if config.dataset_task == 'chartqapro'
-        else 'all'
-    )
+    selection = 'all'
     source_rows = None
     selected_rows = None
     reward_types = None
-    scorer_semantics = (
-        'chartqapro-lmms-eval-v1'
-        if config.dataset_task == 'chartqapro'
-        else 'chartqa-relaxed-correctness-v1'
-    )
+    scorer_semantics = 'chartqa-relaxed-correctness-v1'
     image_semantics = 'square-resize-side-v1'
     target_real_samples = None
     target_global_batch = None
@@ -597,18 +346,6 @@ def dataset_sampling_manifest(
       'prompt_dataset_scorer_semantics': scorer_semantics,
       'prompt_dataset_image_semantics': image_semantics,
       'prompt_dataset_max_image_pixels': config.max_image_pixels,
-      'prompt_dataset_prompt_audit_sha256': (
-          config.vero_prompt_audit_sha256
-          if config.dataset_task == 'vero_chart_ocr' else None
-      ),
-      'prompt_dataset_prompt_audit_max_tokens': (
-          config.vero_prompt_audit_max_tokens
-          if config.dataset_task == 'vero_chart_ocr' else None
-      ),
-      'prompt_dataset_prompt_audit_selected_rows': (
-          config.vero_prompt_audit_selected_rows
-          if config.dataset_task == 'vero_chart_ocr' else None
-      ),
       'prompt_dataset_target_train_epochs': config.train_epochs,
       'prompt_dataset_target_real_samples': target_real_samples,
       'prompt_dataset_target_global_batch': target_global_batch,
@@ -633,18 +370,12 @@ def dataset_sampling_manifest(
 
 def create_dataset(config: TrainerConfig) -> grain.DataLoader:
   """Create a deterministic prompt stream for the selected dataset task."""
-  if config.dataset_task in {'vero_chart_ocr', 'geo3k'}:
-    loader = (
-        _load_hf_dataset if config.dataset_task == 'geo3k'
-        else _load_vero_chart_ocr_dataset
-    )
-    hf_ds = loader(
-        config.dataset_id, config.dataset_split
-    )
+  if config.dataset_task == 'geo3k':
+    hf_ds, _, _ = load_geo3k_train_rows(config)
     replicated = (
         config.overfit or config.replicate_prompts or jax.process_count() == 1
     )
-    data_source = VeroEpochDataSource(
+    data_source = EpochDataSource(
         hf_ds,
         train_epochs=config.train_epochs,
         local_num_prompts=config.num_prompts,
@@ -653,7 +384,7 @@ def create_dataset(config: TrainerConfig) -> grain.DataLoader:
         shuffle_seed=config.data_shuffle_seed,
         replicated=replicated,
     )
-    counts = vero_epoch_schedule_counts(
+    counts = epoch_schedule_counts(
         num_records=len(hf_ds),
         train_epochs=config.train_epochs,
         local_num_prompts=config.num_prompts,
@@ -670,7 +401,7 @@ def create_dataset(config: TrainerConfig) -> grain.DataLoader:
         counts['global_batch'],
         counts['rollouts'],
         counts['padded_samples'],
-        VERO_SAMPLING_SEMANTICS,
+        EPOCH_SAMPLING_SEMANTICS,
         config.data_shuffle_seed is not None,
         config.data_shuffle_seed,
         jax.process_index(),
@@ -685,27 +416,12 @@ def create_dataset(config: TrainerConfig) -> grain.DataLoader:
             shard_options=grain.NoSharding(),
             shuffle=False,
         ),
-        operations=[
-            PrepareGeo3K() if config.dataset_task == 'geo3k'
-            else PrepareVeroChartOCR()
-        ],
+        operations=[PrepareGeo3K()],
         worker_count=0,
     )
 
   hf_ds = _load_hf_dataset(config.dataset_id, config.dataset_split)
-  if config.dataset_task == 'chartqapro':
-    train_indices, heldout_indices = chartqapro_partition_indices(
-        hf_ds,
-        train_fraction=config.chartqapro_train_fraction,
-        seed=config.chartqapro_split_seed,
-    )
-    if config.chartqapro_partition == 'train':
-      hf_ds = hf_ds.select(train_indices)
-    elif config.chartqapro_partition == 'heldout':
-      hf_ds = hf_ds.select(heldout_indices)
-    prepare = PrepareChartQAPro(config.max_image_size)
-  else:
-    prepare = PrepareChartQA(config.max_image_size)
+  prepare = PrepareChartQA(config.max_image_size)
   if config.overfit or config.replicate_prompts or jax.process_count() == 1:
     shard_options = grain.NoSharding()
   else:
@@ -773,9 +489,6 @@ def score_completions(
     reward_alpha: float,
     *,
     dataset_task: str = 'chartqa',
-    reward_documents: Sequence[dict[str, Any]] | None = None,
-    reward_types: Sequence[str] | None = None,
-    tolerances: Sequence[float | None] | None = None,
     geo3k_single_boxed: bool = False,
 ) -> tuple[
     np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
@@ -786,28 +499,6 @@ def score_completions(
     )
     raw_answer_rewards = np.asarray(raw_accuracy, dtype=np.float32)
     raw_format_rewards = np.asarray(raw_format, dtype=np.float32)
-  elif dataset_task == 'vero_chart_ocr':
-    raw_accuracy, raw_format = vero_reward.score(
-        completions, labels, reward_types, tolerances
-    )
-    raw_answer_rewards = np.asarray(raw_accuracy, dtype=np.float32)
-    raw_format_rewards = np.asarray(raw_format, dtype=np.float32)
-  elif dataset_task == 'chartqapro':
-    from lmms_eval.tasks._task_utils.answer_extraction import (
-        extract_final_answer,
-    )
-    from lmms_eval.tasks.chartqa_pro import utils as chartqapro_utils
-
-    raw_answer_rewards = np.asarray([
-        chartqapro_utils.relaxed_correctness(
-            extract_final_answer(completion), document['Answer'], doc=document
-        )
-        for completion, document in zip(completions, reward_documents)
-    ], dtype=np.float32)
-    raw_format_rewards = np.asarray([
-        float(_has_balanced_boxed_answer(completion))
-        for completion in completions
-    ], dtype=np.float32)
   elif dataset_task == 'chartqa':
     raw_answer_rewards = np.asarray(
         chartqa_reward.check_answer(
@@ -834,28 +525,6 @@ def score_completions(
   )
 
 
-def _has_balanced_boxed_answer(text: str) -> bool:
-  r"""Return whether ``text`` has ``\boxed{...}``."""
-  start = 0
-  found = False
-  while True:
-    boxed = text.find('\\boxed{', start)
-    if boxed < 0:
-      return found
-    depth = 1
-    position = boxed + len('\\boxed{')
-    while position < len(text) and depth:
-      if text[position] == '{':
-        depth += 1
-      elif text[position] == '}':
-        depth -= 1
-      position += 1
-    if depth:
-      return found
-    found = True
-    start = position
-
-
 def dapo_overlong_rewards(
     completion_token_counts: Sequence[int],
     *,
@@ -873,54 +542,6 @@ def dapo_overlong_rewards(
       -exceed_length / buffer_length * buffer_penalty,
       0.0,
   ).astype(np.float32)
-
-
-def apply_prompt_sample_weights(
-    advantages: Sequence[float],
-    prompt_weights: Sequence[float],
-    global_prompt_weights: np.ndarray,
-    *,
-    num_generations: int,
-    local_prompts_per_logical_batch: int,
-) -> tuple[np.ndarray, tuple[int, ...], tuple[float, ...]]:
-  """Mask padded prompts and preserve the real-example mean per update.
-
-  The fixed-shape multi-host loop pads only the last VERO prompt batch. A
-  zero advantage makes a padded completion gradient-free. Rescaling the real
-  advantages by ``global slots / global real prompts`` makes the objective
-  equal to an average over the real prompts instead of diluting the final
-  update with padding.
-  """
-  advantage_array = np.asarray(advantages, dtype=np.float32)
-  local_weights = np.asarray(prompt_weights, dtype=np.float32)
-  gathered_weights = np.asarray(global_prompt_weights, dtype=np.float32)
-  if not (
-      np.isin(local_weights, (0.0, 1.0)).all()
-      and np.isin(gathered_weights, (0.0, 1.0)).all()
-  ):
-    raise ValueError('Prompt sample weights should be binary zero/one values.')
-
-  weighted = advantage_array.copy()
-  real_counts = []
-  scales = []
-  for prompt_lo in range(
-      0, local_weights.size, local_prompts_per_logical_batch
-  ):
-    prompt_hi = prompt_lo + local_prompts_per_logical_batch
-    global_chunk = gathered_weights[:, prompt_lo:prompt_hi]
-    global_real = int(global_chunk.sum())
-    global_slots = int(global_chunk.size)
-    if not global_real:
-      raise ValueError("padding-only batch")
-    scale = global_slots / global_real
-    completion_weights = np.repeat(
-        local_weights[prompt_lo:prompt_hi], num_generations
-    )
-    lo, hi = prompt_lo * num_generations, prompt_hi * num_generations
-    weighted[lo:hi] *= completion_weights * scale
-    real_counts.append(global_real)
-    scales.append(scale)
-  return weighted, tuple(real_counts), tuple(scales)
 
 
 def dump_step_samples(

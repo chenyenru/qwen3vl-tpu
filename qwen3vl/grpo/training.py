@@ -619,8 +619,8 @@ def create_learning_rate_schedule(
         boundaries=[config.lr_warmup_steps],
     )
     # Some upstream recipes advance their scheduler once after a group of
-    # optimizer mutations (for example, Vero performs two mini-batch updates
-    # and then one scheduler step per outer rollout). Floor-dividing the
+    # optimizer mutations (for example, two mini-batch updates and then one
+    # scheduler step per outer rollout). Floor-dividing the
     # restored optimizer counter reproduces that staircase exactly and keeps
     # resume behavior deterministic.
     schedule = lambda count: outer_schedule(

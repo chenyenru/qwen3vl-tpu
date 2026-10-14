@@ -110,7 +110,7 @@ def test_rollout_param_view_casts_to_bf16() -> None:
 
 
 def test_config_field_validates() -> None:
-  base = str(Path(__file__).resolve().parents[2] / 'config-train.yaml')
+  base = str(Path(__file__).resolve().parents[1] / 'config/grpo/geo3k-8b.yaml')
   cfg = config_lib.load_config(
       ['--config', base, '--set', 'training.master_weights_dtype=float32']
   )
