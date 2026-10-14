@@ -25,7 +25,8 @@ def _flat(grids=GRIDS):
 
 
 def _fields(grid):
-  return {f.name: np.asarray(getattr(grid, f.name)) for f in dataclasses.fields(grid)}
+  return {f.name: np.asarray(getattr(grid, f.name)) for f in dataclasses.fields(grid)
+          if f.metadata.get('pytree_node', True)}
 
 
 def test_split_rows_equals_per_row_grid_data() -> None:

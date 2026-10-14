@@ -1044,6 +1044,7 @@ def pad_vision_rows(
       row_token_counts=np.concatenate(
           [np.asarray(g.row_token_counts, dtype=np.int32) for g in grids]
       ),
+      structural_padding=True,
   )
 
 
