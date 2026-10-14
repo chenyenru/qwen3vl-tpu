@@ -11,7 +11,8 @@ Same rules as the TPU run (qwen3vl/reward_fn/geo3k.py, protocol 'reward'):
   the overlong penalty min(-(L - 3072) / 1024, 0) on top (run.sh).
 
 Report held-out accuracy from ``acc`` (verl logs it as
-val-aux/hiyouga/geometry3k/acc/mean@1), not ``score``.
+val-core/hiyouga/geometry3k/acc/mean@1). ``score`` is accuracy plus format;
+verl's ``reward`` adds the overlong penalty to it.
 """
 
 import re

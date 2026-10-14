@@ -48,6 +48,9 @@ EXPECTED = {
     'actor_rollout_ref.rollout.top_p': 1.0,
     'actor_rollout_ref.rollout.top_k': -1,
     'actor_rollout_ref.rollout.calculate_log_probs': True,
+    'actor_rollout_ref.rollout.max_model_len': 5120,
+    'actor_rollout_ref.rollout.agent.default_agent_loop': 'v3_single_turn',
+    'actor_rollout_ref.rollout.agent.agent_loop_config_path': str(HERE / 'agent_loop.yaml'),
     'actor_rollout_ref.rollout.val_kwargs.do_sample': False,
     'reward.reward_manager.name': 'dapo',
     'reward.reward_kwargs.overlong_buffer_cfg.len': 1024,
@@ -56,6 +59,7 @@ EXPECTED = {
     'trainer.total_training_steps': 384,
     'trainer.test_freq': 16,
     'trainer.val_before_train': True,
+    'trainer.max_actor_ckpt_to_keep': 2,
 }
 
 

@@ -1,0 +1,3 @@
+# verl agent loop registry entry (actor_rollout_ref.rollout.agent.agent_loop_config_path).
+- name: v3_single_turn
+  _target_: v3_agent_loop.StopTrimmedSingleTurnAgentLoop

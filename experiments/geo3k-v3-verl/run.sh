@@ -3,14 +3,18 @@
 #   MODEL_DIR=... DATA_DIR=... bash run.sh [extra hydra overrides]
 # Run from a verl v0.9.1 checkout's environment (README: Setup).
 set -Eeuo pipefail
-HERE=$(cd -- "$(dirname -- "$0")" && pwd)
+HERE=$(cd -- "$(dirname -- "$0")" && pwd -P)
 : "${MODEL_DIR:?set MODEL_DIR to the Qwen3-VL-8B-Instruct download}"
-DATA_DIR=${DATA_DIR:-$HERE/data}
-OUT_DIR=${OUT_DIR:-$HERE/out}
+# Absolute paths: verl's Ray workers read them, not necessarily from this cwd.
+MODEL_DIR=$(realpath -m -- "$MODEL_DIR")
+DATA_DIR=$(realpath -m -- "${DATA_DIR:-$HERE/data}")
+OUT_DIR=$(realpath -m -- "${OUT_DIR:-$HERE/out}")
 NGPUS=${NGPUS:-8}
 NNODES=${NNODES:-1}
 PROJECT=${WANDB_PROJECT:-qwen3vl-8b-geo3k-verl}
 NAME=${EXPERIMENT_NAME:-geo3k-v3-verl-seed0}
+# v3_agent_loop.py must be importable in verl's Ray workers.
+export PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}"
 
 python3 -m verl.trainer.main_ppo \
   `# GRPO: group-normalized advantages (r - mean) / (std + 1e-6), no KL.` \
@@ -66,6 +70,12 @@ python3 -m verl.trainer.main_ppo \
   actor_rollout_ref.rollout.calculate_log_probs=True \
   actor_rollout_ref.rollout.prompt_length=1024 \
   actor_rollout_ref.rollout.response_length=4096 \
+  `# Context = prompt + answer; verl's default is the model's 262,144 tokens,` \
+  `# whose KV cache does not fit next to the weights.` \
+  actor_rollout_ref.rollout.max_model_len=5120 \
+  `# As on TPU, the stop token is not part of the answer (v3_agent_loop.py).` \
+  actor_rollout_ref.rollout.agent.agent_loop_config_path="$HERE/agent_loop.yaml" \
+  actor_rollout_ref.rollout.agent.default_agent_loop=v3_single_turn \
   actor_rollout_ref.rollout.tensor_model_parallel_size=${ROLLOUT_TP:-1} \
   actor_rollout_ref.rollout.gpu_memory_utilization=${ROLLOUT_GPU_MEMORY:-0.6} \
   `# Held-out: greedy, one answer per test problem.` \
@@ -81,12 +91,14 @@ python3 -m verl.trainer.main_ppo \
   +reward.reward_kwargs.overlong_buffer_cfg.penalty_factor=1.0 \
   +reward.reward_kwargs.overlong_buffer_cfg.log=True \
   +reward.reward_kwargs.max_resp_len=4096 \
-  `# 384 updates; held-out at step 0 and every 16; checkpoints every 32.` \
+  `# 384 updates; held-out at step 0 and every 16; checkpoints every 32, the` \
+  `# last two kept (each holds fp32 weights and Adam moments, ~105 GB).` \
   trainer.total_epochs=1 \
   trainer.total_training_steps=384 \
   trainer.val_before_train=True \
   trainer.test_freq=16 \
   trainer.save_freq=32 \
+  trainer.max_actor_ckpt_to_keep=2 \
   trainer.balance_batch=False \
   trainer.n_gpus_per_node="$NGPUS" \
   trainer.nnodes="$NNODES" \
