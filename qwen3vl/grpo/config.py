@@ -716,7 +716,9 @@ class TrainerConfig:
     The Qwen processor resizes each image to sides that are multiples of 32
     (16-pixel patches, 2x2 merge) with an area of at most max_image_pixels,
     so an image holds at most floor(max_image_pixels / 32**2) merged tokens,
-    each 4 patches.
+    each 4 patches. The exception is an image below the processor's
+    min_pixels (65,536 for Qwen3-VL), which it upsamples to about 180k pixels
+    at most; that matters only for caps below that.
     """
     return self.vision.max_image_pixels // 32**2 * 4
 

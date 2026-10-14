@@ -484,6 +484,7 @@ def resolve_process_actor_vision_targets(
     max_windows: int,
     max_hw: int,
     spatial_merge_size: int,
+    patch_buckets: tuple[int, ...] = ACTOR_VISION_PATCH_BUCKETS,
 ) -> tuple[tuple[int, int, int], ...]:
   """Resolve synchronized, bucketed host shapes for actor batches.
 
@@ -544,6 +545,7 @@ def resolve_process_actor_vision_targets(
       max_patches=max_patches,
       max_windows=max_windows,
       max_hw=max_hw,
+      patch_buckets=patch_buckets,
   )
 
 

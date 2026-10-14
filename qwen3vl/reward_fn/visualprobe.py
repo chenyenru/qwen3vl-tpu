@@ -1,9 +1,11 @@
 """VisualProbe (Mini-o3) answer/format reward.
 
 VisualProbe answers are short free-form phrases ("blue", "2 o'clock",
-"YE OLDE."). Mini-o3 grades them with an LLM judge; this rule-based scorer is
-stricter: the last ``\\boxed{}`` must equal the label after lower-casing and
-dropping punctuation, apostrophes, articles and extra whitespace.
+"YE OLDE.") and sometimes read-off words or symbols ("THE", "A", "&").
+Mini-o3 grades them with an LLM judge; this rule-based scorer is stricter:
+the last ``\\boxed{}`` must equal the label after lower-casing and dropping
+punctuation, apostrophes, articles and extra whitespace, or, literally, after
+only lower-casing and dropping LaTeX escapes, spaces and a final period.
 """
 from __future__ import annotations
 
@@ -14,7 +16,7 @@ INSTRUCTION = (
     'Look closely at the image. Reason inside <think>...</think> tags, then '
     'put the final short answer inside \\boxed{}.'
 )
-SCORER_SEMANTICS = 'visualprobe-normalized-exact-last-boxed-v1'
+SCORER_SEMANTICS = 'visualprobe-normalized-or-literal-exact-last-boxed-v2'
 
 _ARTICLES = frozenset(('a', 'an', 'the'))
 
@@ -36,11 +38,21 @@ def last_boxed(text: str) -> str | None:
   return found
 
 
+def _unwrap(text: str) -> str:
+  return re.sub(r'\\text\{([^{}]*)\}', r'\1', text)
+
+
 def normalize(text: str) -> str:
-  text = re.sub(r'\\text\{([^{}]*)\}', r'\1', text).lower()
+  text = _unwrap(text).lower()
   text = re.sub(r"['\u2019`]", '', text)
   text = re.sub(r'[^\w\s]', ' ', text)
   return ' '.join(word for word in text.split() if word not in _ARTICLES)
+
+
+def literal(text: str) -> str:
+  """Lower case without LaTeX escapes, whitespace or a final period."""
+  text = re.sub(r'\\(?=[^\w\s])', '', _unwrap(text)).lower()
+  return re.sub(r'\s+', '', text).rstrip('.')
 
 
 def format_reward(text: str) -> float:
@@ -52,8 +64,12 @@ def answer_reward(text: str, answer: str) -> float:
   predicted = last_boxed(text)
   if predicted is None:
     return 0.0
-  predicted = normalize(predicted)
-  return float(bool(predicted) and predicted == normalize(answer))
+  normalized = normalize(predicted)
+  if normalized and normalized == normalize(answer):
+    return 1.0
+  # Labels such as "THE", "A" or "&" normalize to nothing.
+  exact = literal(predicted)
+  return float(bool(exact) and exact == literal(answer))
 
 
 def score(completions, labels):

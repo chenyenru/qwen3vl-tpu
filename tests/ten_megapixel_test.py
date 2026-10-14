@@ -332,15 +332,20 @@ def test_actor_batch_and_gradient(native, processor, monkeypatch):
   shape = vision.row_vision_shapes(
       encoded.pixel_values, encoded.vision_grid, spatial_merge_size=2)
   assert shape == (39204, 2, 39204)
-  cap = min(native.forced_vision_length, native.max_image_patches)
-  target = runtime.resolve_actor_vision_padding_targets(
-      np.asarray([[shape]]), max_patches=cap,
-      max_windows=native.forced_vision_windows, max_hw=cap)[0]
+  # The runner's actor targets: the per-image cap is an extra bucket.
+  def target_for(row_shape):
+    return runtime.resolve_actor_vision_padding_targets(
+        np.asarray([[row_shape]]), max_patches=native.forced_vision_length,
+        max_windows=native.forced_vision_windows,
+        max_hw=native.forced_vision_hw,
+        patch_buckets=(*runtime.ACTOR_VISION_PATCH_BUCKETS,
+                       native.max_image_patches))[0]
+  target = target_for(shape)
   assert target == (39204, 2, 39204)
-  # Smaller images pad to the same single actor shape.
-  assert runtime.resolve_actor_vision_padding_targets(
-      np.asarray([[[10920, 2, 10920]]]), max_patches=cap,
-      max_windows=native.forced_vision_windows, max_hw=cap)[0] == target
+  # Smaller images pad to the same single actor shape; an unexpectedly larger
+  # row takes the next bucket instead of failing.
+  assert target_for((10920, 2, 10920)) == target
+  assert target_for((39300, 2, 39300)) == (65536, 2, 65536)
   pixels, grid = vision.pad_vision_rows(
       encoded.pixel_values, encoded.vision_grid, target_patches=target[0],
       target_windows=target[1], target_hw=target[2], spatial_merge_size=2)

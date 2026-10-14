@@ -99,6 +99,15 @@ def test_reward_normalizes_short_answers():
   assert visualprobe.answer_reward(boxed('YE OLDE'), 'YE OLDE.') == 1.0
   assert visualprobe.answer_reward(boxed('blue'), 'light blue') == 0.0
   assert visualprobe.answer_reward(boxed('.'), '.') == 0.0
+  # Read-off words and symbols that normalize to nothing match literally
+  # (19 VisualProbe_train labels, one Hard label).
+  assert visualprobe.answer_reward(boxed('the'), 'THE') == 1.0
+  assert visualprobe.answer_reward(boxed('A.'), 'A') == 1.0
+  assert visualprobe.answer_reward(boxed('\\&'), '&') == 1.0
+  assert visualprobe.answer_reward(boxed('!"'), '!"') == 1.0
+  assert visualprobe.answer_reward(boxed('the cat'), 'The') == 0.0
+  assert visualprobe.answer_reward(boxed('a'), 'the') == 0.0
+  assert visualprobe.answer_reward(boxed(' '), 'The') == 0.0
   assert visualprobe.answer_reward('blue', 'blue') == 0.0
   # The last balanced box wins, including nested braces.
   text = '\\boxed{red} then \\boxed{{blue}}'
@@ -149,7 +158,7 @@ def test_eval_dataset_round_trips_through_the_launcher_environment(tmp_path):
   assert restored.evaluation.dataset_id == '/data/VisualProbe_Hard'
 
 
-def test_geo3k_recipe_actor_vision_cap_is_unchanged(monkeypatch):
+def test_geo3k_recipe_actor_vision_buckets_are_unchanged(monkeypatch):
   """Geo3K rows still pad to its single 1,024-patch actor bucket."""
   from qwen3vl.grpo import runtime
   monkeypatch.setenv('MODEL_DIR', '/models/m')
@@ -159,10 +168,11 @@ def test_geo3k_recipe_actor_vision_cap_is_unchanged(monkeypatch):
   assert recipe.max_image_patches == 1024
   monkeypatch.setattr(runtime, 'ACTOR_VISION_MIN_PATCHES', 1024)
   gathered = np.asarray([[[1024, 2, 1024], [612, 2, 612]]], dtype=np.int32)
-  cap = min(recipe.forced_vision_length, recipe.max_image_patches)
   new = runtime.resolve_actor_vision_padding_targets(
-      gathered, max_patches=cap, max_windows=recipe.forced_vision_windows,
-      max_hw=cap)
+      gathered, max_patches=recipe.forced_vision_length,
+      max_windows=recipe.forced_vision_windows, max_hw=recipe.forced_vision_hw,
+      patch_buckets=(*runtime.ACTOR_VISION_PATCH_BUCKETS,
+                     recipe.max_image_patches))
   old = runtime.resolve_actor_vision_padding_targets(
       gathered, max_patches=recipe.forced_vision_length,
       max_windows=recipe.forced_vision_windows, max_hw=recipe.forced_vision_hw)

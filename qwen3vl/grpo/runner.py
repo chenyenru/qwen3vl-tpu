@@ -979,20 +979,22 @@ def main(argv: Sequence[str] | None = None):
       runtime_lib.block_until_ready([
           micro['encoded'].positions for micro in flat_micros
       ])
-      # Every row owns one image, so a row's patches never exceed the
-      # per-image cap; capping there keeps a large image from padding up to
-      # the next power-of-two bucket (39,204 patches would pad to 65,536).
-      row_vision_cap = min(
-          CONFIG.forced_vision_length, CONFIG.max_image_patches
-      )
+      # Every row owns one image, so the per-image patch cap is a bucket:
+      # a 39,204-patch image pads to 39,204 instead of the next power of two
+      # (65,536). A rarer larger row (small images the processor upsamples)
+      # still falls through to the next bucket.
       vision_targets = (
           runtime_lib.resolve_process_actor_vision_targets(
               [micro['encoded'] for micro in flat_micros],
               config=CONFIG,
               phase=f'actor_vision_shapes_{step}',
-              max_patches=row_vision_cap,
+              max_patches=CONFIG.forced_vision_length,
               max_windows=CONFIG.forced_vision_windows,
-              max_hw=min(CONFIG.forced_vision_hw, CONFIG.max_image_patches),
+              max_hw=CONFIG.forced_vision_hw,
+              patch_buckets=(
+                  *runtime_lib.ACTOR_VISION_PATCH_BUCKETS,
+                  CONFIG.max_image_patches,
+              ),
               spatial_merge_size=config.vision_config.spatial_merge_size,
           )
       )

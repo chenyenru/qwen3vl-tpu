@@ -283,7 +283,7 @@ def evaluate(
       label = example['label'][0]
       if is_visualprobe:
         answer = visualprobe.last_boxed(text)
-        extraction_failed = answer is None or not visualprobe.normalize(answer)
+        extraction_failed = answer is None or not visualprobe.literal(answer)
         correct = visualprobe.answer_reward(text, label)
         formatted = visualprobe.format_reward(text)
       else:
