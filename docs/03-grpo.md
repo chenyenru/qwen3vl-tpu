@@ -30,29 +30,31 @@ held-out evaluation every 16 updates. The 384 updates take about 8 hours.
 
 ### What a run looks like
 
-Curves from the reference run (the same settings, on a v5p-64). The
-per-update training curves are noisy; the bold lines are 16-update moving
-averages.
+Figure 1 shows held-out accuracy over the reference run (the same settings,
+on a v5p-64); Figure 2 shows the training reward and answer length that go
+with it.
 
 ![Held-out accuracy on the 601 Geo3K test problems](images/geo3k-v3-heldout.svg)
 
-![Training reward and training answer accuracy](images/geo3k-v3-train-reward.svg)
+Figure 1: Held-out accuracy of Qwen3-VL-8B-Instruct trained with
+`config/grpo/geo3k-8b.yaml`. Each point is greedy decoding with a 4,096-token
+budget on all 601 Geo3K test problems; every 48 updates is one pass over the
+1,532 training questions. Accuracy rises from 350 (the base model) to 422
+after 4 passes, then fluctuates between 427 and 453 (best, update 368) and
+ends at 442. One evaluation's standard error is about ±12, so neighboring
+points differ mostly by noise.
 
-![Mean answer length of training rollouts](images/geo3k-v3-length.svg)
+![Training reward and mean answer length](images/geo3k-v3-training.svg)
 
-- **Held-out accuracy** goes from 350 of 601 (the base model) to 422 after 4
-  passes over the training questions, then fluctuates between 427 and 453.
-  It ends at 442 after 8 passes. One eval's standard error is about ±12, so
-  differences between neighboring points are mostly noise.
-- **Training reward** starts near zero. About a quarter of the base model's
-  answers run into the 4,096-token cap and get the overlong penalty. It
-  climbs to about 0.57 as answers stop being cut off. Training answer
-  accuracy rises from 0.33 to 0.63; its reward requires exactly one
-  `\boxed{}`, so it reads lower than the held-out score.
-- **Mean answer length** falls from about 2,050 to about 600 tokens during
-  the first pass, as truncation drops from 26% to near 0. It then grows
-  slowly back to 1,000–1,500 tokens as the model writes longer correct
-  solutions.
+Figure 2: Training rollouts of the same run, per update (light) and 16-update
+moving average (dark), each over 256 sampled answers. (a) Total reward
+(0.9 × answer + 0.1 × format + overlong penalty) starts near zero because
+about a quarter of the base model's answers hit the 4,096-token cap and are
+penalized. It climbs to about 0.57 as truncation disappears. Answer accuracy
+under the training reward, which requires exactly one `\boxed{}`, rises from
+0.33 to 0.63. (b) Mean answer length falls from about 2,050 to about 600
+tokens during the first pass, as truncation drops from 26% to near 0. It then
+grows back to 1,000–1,500 tokens.
 
 If held-out extraction failures climb instead of falling, or answer length
 keeps shrinking while held-out accuracy drops, stop and check the reward
