@@ -9,7 +9,9 @@ xprof trace of the last repeat on JAX process 0.
 
 ``--compare`` runs both prefill paths (every row, and once per repeated
 prompt: performance.prefill_once) and reports how far their first sampled
-tokens, first-token log-probabilities and KV caches differ.
+tokens, first-token log-probabilities and KV caches (real prompt positions,
+relative RMS) differ. As a yardstick it also reruns the per-row path with one
+extra, empty vision padding window, which changes only bf16 rounding.
 
 Run on every worker together (it initializes distributed JAX like the trainer;
 each host then works alone):
@@ -114,13 +116,20 @@ def main():
       if sampler._prefill_mesh is not None  # pylint: disable=protected-access
       else contextlib.nullcontext())
 
-  modes = (False, True) if args.compare else (sampler_lib.PREFILL_ONCE,)
+  modes = ((False, True, 'padded') if args.compare
+           else (sampler_lib.PREFILL_ONCE,))
+  padded_kwargs = dict(
+      kwargs, forced_vision_length=caps[0] + config.max_image_patches,
+      forced_vision_windows=caps[1] + 1,
+      forced_vision_hw=caps[2] + config.max_image_patches)
   results, finals = [], {}
   for prefill_once, repeat in (
       (mode, repeat) for mode in modes for repeat in range(args.repeats)):
-    sampler_lib.PREFILL_ONCE = prefill_once
+    if prefill_once == 'padded' and repeat < args.repeats - 1:
+      continue
+    sampler_lib.PREFILL_ONCE = prefill_once is True
     tracing = (args.trace_dir and rank == 0 and repeat == args.repeats - 1
-               and prefill_once == modes[-1])
+               and prefill_once == (True if args.compare else modes[-1]))
     if tracing:
       jax.profiler.start_trace(args.trace_dir)
     started = time.perf_counter()
@@ -143,7 +152,8 @@ def main():
     vision_sec = time.perf_counter() - started
 
     started = time.perf_counter()
-    pending = sampler._start_generation(**kwargs)  # pylint: disable=protected-access
+    pending = sampler._start_generation(  # pylint: disable=protected-access
+        **(padded_kwargs if prefill_once == 'padded' else kwargs))
     _block((pending['state'].token_buffer, pending['state'].cache))
     start_generation_sec = time.perf_counter() - started
     if tracing:
@@ -163,26 +173,36 @@ def main():
     del pending
   comparison = None
   if args.compare:
-    base, once = finals[False]['state'], finals[True]['state']
+    valid = np.asarray(finals[False]['batch'].input_mask, bool)
     seq_len = finals[False]['seq_len']
-    def diff(a, b):
-      a = np.asarray(a, np.float32); b = np.asarray(b, np.float32)
-      return float(np.max(np.abs(a - b)) / max(float(np.max(np.abs(a))), 1e-30))
-    last = f'layer_{model_config.num_layers - 1}'
+    layers = [0, model_config.num_layers // 2, model_config.num_layers - 1]
+
+    def compare(base, other):
+      base, other = base['state'], other['state']
+      def rel_rms(a, b):
+        a = np.asarray(a, np.float32)[:, :seq_len][valid]
+        b = np.asarray(b, np.float32)[:, :seq_len][valid]
+        return float(np.sqrt(np.mean((a - b) ** 2) / np.mean(a ** 2)))
+      return dict(
+          first_tokens_equal=float(np.mean(
+              np.asarray(base.token_buffer[:, seq_len])
+              == np.asarray(other.token_buffer[:, seq_len]))),
+          first_logprob_max_abs_diff=float(np.max(np.abs(
+              np.asarray(base.sampled_logprobs_buffer[:, seq_len])
+              - np.asarray(other.sampled_logprobs_buffer[:, seq_len])))),
+          **{f'k_layer{layer}_rel_rms': rel_rms(
+              base.cache[f'layer_{layer}']['k'],
+              other.cache[f'layer_{layer}']['k']) for layer in layers},
+          **{f'v_layer{layer}_rel_rms': rel_rms(
+              base.cache[f'layer_{layer}']['v'],
+              other.cache[f'layer_{layer}']['v']) for layer in layers},
+          end_index_equal=bool(np.array_equal(
+              np.asarray(base.cache['layer_0']['end_index']),
+              np.asarray(other.cache['layer_0']['end_index']))))
+
     comparison = dict(
-        first_tokens_equal=bool(np.array_equal(
-            np.asarray(base.token_buffer[:, seq_len]),
-            np.asarray(once.token_buffer[:, seq_len]))),
-        first_logprob_max_abs_diff=float(np.max(np.abs(
-            np.asarray(base.sampled_logprobs_buffer[:, seq_len])
-            - np.asarray(once.sampled_logprobs_buffer[:, seq_len])))),
-        kv_layer0_max_rel_diff=diff(base.cache['layer_0']['k'],
-                                    once.cache['layer_0']['k']),
-        kv_last_layer_max_rel_diff=diff(base.cache[last]['k'],
-                                        once.cache[last]['k']),
-        end_index_equal=bool(np.array_equal(
-            np.asarray(base.cache['layer_0']['end_index']),
-            np.asarray(once.cache['layer_0']['end_index']))))
+        prefill_once=compare(finals[False], finals[True]),
+        extra_padding_window=compare(finals[False], finals['padded']))
     print('PREFILL_COMPARE ' + json.dumps(dict(rank=rank, **comparison)),
           flush=True)
   print('PREFILL_PROFILE_DONE ' + json.dumps(dict(

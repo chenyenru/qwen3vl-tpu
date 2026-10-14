@@ -98,6 +98,7 @@ it saved.
 | `causal_mask` | `QWEN3VL_CAUSAL_MASK` | `index` |
 | `vision_window_max` | `QWEN3VL_VISION_WINDOW_MAX` | `1024` |
 | `actor_vision_min_patches` | `QWEN3VL_ACTOR_VISION_MIN_PATCHES` | `1024` |
+| `prefill_once` | `QWEN3VL_PREFILL_ONCE` | default (off); on in the VisualProbe configs |
 | `sort_micro_by_length` | `QWEN3VL_SORT_MICRO_BY_LENGTH` | `true` |
 | `decode_group` | `QWEN3VL_DECODE_GROUP` | `2` |
 | `decode_cb_slots`, `decode_cb_admit`, `decode_cb_segment`, `decode_cb_min_slots` | `QWEN3VL_DECODE_CB_*` | `32`, `16`, `32`, `16` |

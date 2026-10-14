@@ -119,6 +119,9 @@ performance:
   # Every actor row pads to the 39,204-patch cap, so the update compiles one
   # vision shape per sequence bucket instead of one per power of two.
   actor_vision_min_patches: 39204
+  # Encode and prefill each prompt's image once for its 8 generations
+  # (8 rows -> 1 image, 9 vision attention windows -> 2).
+  prefill_once: true
   sort_micro_by_length: true
   # One 8-row chunk per host: no grouped or continuous decode.
   decode_group: 1

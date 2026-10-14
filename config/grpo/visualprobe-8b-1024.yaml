@@ -107,6 +107,7 @@ performance:
   causal_mask: index
   vision_window_max: 4096
   actor_vision_min_patches: 4096
+  prefill_once: true
   sort_micro_by_length: true
   decode_group: 2
   decode_cb_slots: 32
