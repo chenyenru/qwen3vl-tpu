@@ -70,8 +70,10 @@ about 220× a Geo3K image:
 A 10,240-token prompt costs another ~230 TFLOP of decoder prefill per row. On
 the host, the processor takes about 1 s per 10-megapixel image (0.2 s at
 1024²) and produces 230 MiB of float32 pixels. It runs for every rollout and
-training row, so each prompt's image is processed 24 times per step (8 for
-the rollout shape measurement, 8 rollout rows, 8 actor rows).
+training row, so each prompt's image was processed 24 times per step (8 for
+the rollout shape measurement, 8 rollout rows, 8 actor rows). The shape
+measurement now processes each image once, and with `prefill_once` so does
+the rollout: 10 times per step.
 
 Measured on a v5p-64 (8 hosts × 4 chips) in the smoke runs below (rank 0,
 warm second step unless noted):
@@ -86,11 +88,62 @@ warm second step unless noted):
 | Peak HBM per chip | 53.4 of 95.7 GiB (19.2 GiB between steps) | 80.2 of 95.7 GiB (18.9 GiB between steps) |
 | Trainer start to exit (2 updates, 2 held-out evals, all compiles) | 36.6 min | 13.2 min |
 
-Rollout prefill is the slow part at native resolution. Per-image vision
-attention runs replicated on each host's 4 chips (the windowed Splash call
-is not sharded over windows), and each prompt's image is encoded once per
-generation. Sharding the windows over the local chips and encoding each image
-once per prompt would cut it by up to 4× and 8×.
+The smoke-run numbers above are without `performance.prefill_once`; see
+the next section for what it changes.
+
+## Where the native rollout time goes
+
+`scripts/profile_rollout_prefill.py` builds the rollout exactly as the
+trainer does and times one 8-row native prefill (one 4990 × 3327 VisualProbe
+photo, capped to 39,204 patches) on every host, with an xprof trace on
+process 0. Warm, per host, before `prefill_once`:
+
+| Part | Time |
+| --- | --- |
+| Host image processing (8 copies) | 7 s |
+| Vision tower | 122 s |
+| Decoder prefill (8 × 10,240 tokens, Splash) | about 6 s |
+| Whole prefill | 135 s |
+
+In the trace, 97% of the vision time is the per-image Splash attention kernel
+(`splash_mha_fwd_segment`, 119 s per TensorCore). It runs 9 windows of 39,296
+patches: 8 copies of the same image and the structural padding window, each
+replicated on all 4 chips. That is about 15 TFLOP/s per chip. The dense
+vision layers, the decoder and its attention take a few seconds together.
+
+### Prefill once per prompt
+
+The 8 generations of a GRPO prompt have the same prompt and the same image,
+so their prefill is identical. With `performance.prefill_once: true` (on in
+both VisualProbe configs) the sampler encodes and prefills each distinct
+prompt once, copies its logits and KV cache to its rows, and samples each row
+with its own seed as before. The vision target shrinks with it (one image and
+the padding window: 2 windows instead of 9), and the processor runs once per
+prompt in the rollout. Warm native prefill: 135 s → 29.4 s per host (all 8
+hosts 29.2–29.7 s).
+
+It changes only floating-point rounding. Against the per-row path, on all 8
+hosts, prefill-once gives the same first sampled token in 64 of 64 rows and
+first-token log-probabilities within 0.043. Its K/V caches differ by 1–11%
+(K) and 4–24% (V) relative RMS from the first to the last layer, which is
+exactly the difference from the per-row path with one extra empty padding
+window (62 of 64 first tokens equal): bf16 results depend on array shapes,
+and this stack's KV values already move that much with padding alone.
+
+### Next steps
+
+What remains is still mostly that Splash kernel: in the prefill-once trace it
+is 24.4 s of 28.4 s of device time per TensorCore (2 windows), and the
+decoder's attention is another 2.6 s.
+
+- The padding window is computed as a full 39,296-patch window even when
+  empty; it never holds real patches, so skipping it would halve the vision
+  attention now that there is one image per prompt.
+- The kernel uses Splash's default 128-wide blocks at a head size of 72 for
+  39k-long windows; larger blocks are worth measuring.
+- Every chip of a host computes the whole window; splitting its queries over
+  the 4 chips would divide it by up to 4. The actor's vision tower is
+  likewise replicated across its 4 tensor-parallel chips.
 
 ## Smoke runs
 
@@ -124,9 +177,9 @@ accuracy.
 
 - One image per question. The caps and padding are sized per image; several
   high-resolution images per prompt would multiply every width above.
-- The rollout encodes each prompt's image once per generation (8×), and every
-  actor row recomputes its own vision tower. Encoding each image once per
-  group would cut rollout vision work by 8×.
+- Every actor row recomputes the vision tower forward and backward for its
+  prompt's image (8× per prompt). Sharing it across a group's rows (summing
+  their gradients through one encoding) would cut that by up to 8×.
 - The VisualProbe reward is a normalized (or literal) exact match of the
   last `\boxed{}`. Mini-o3 grades with an LLM judge, which accepts
   paraphrases this rule rejects.
