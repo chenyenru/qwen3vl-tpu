@@ -103,7 +103,7 @@ The launcher (`scripts/run_rl_vanilla.sh`) resolves the YAML on the controller.
 It then runs a preflight on every worker: same checkout and imports, model and
 dataset paths, a same-region bucket mount, and a real cross-host collective.
 After that it starts `python -m qwen3vl.grpo` on all workers with pure-JAX
-multi-host (no Ray).
+multi-host.
 
 ### Adding a task
 
