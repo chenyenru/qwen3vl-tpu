@@ -128,6 +128,8 @@ def test_shared_row_helpers() -> None:
   assert sampler._scale_vision_target((313632, 9, 313632), 1, 8) == (39204, 2, 39204)
   assert sampler._scale_vision_target((65536, 17, 65536), 2, 16) == (8192, 3, 8192)
   assert sampler._scale_vision_target((100, 9, 100), 1, 8) is None
+  # 16,388 / 4 = 4,097 patches cannot be merged 2 x 2: do not share.
+  assert sampler._scale_vision_target((16388, 5, 16388), 1, 4) is None
 
 
 def test_shape_measurement_processes_each_image_once() -> None:

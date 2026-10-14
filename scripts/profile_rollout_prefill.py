@@ -4,8 +4,9 @@ Builds the vanilla rollout exactly as the trainer does (host-local model on
 the rollout mesh, forced vision caps, the config's performance switches) and
 prefills one prompt repeated ``rollout.generations_per_prompt`` times, the
 shape of one GRPO rollout chunk. It reports, per repeat, the host image
-processing time, the vision tower alone and the whole prefill, and writes an
-xprof trace of the last repeat on JAX process 0.
+processing time and the vision tower alone (both for the inputs the selected
+prefill path encodes), then the whole prefill, and writes an xprof trace of
+the last repeat on JAX process 0.
 
 ``--compare`` runs both prefill paths (every row, and once per repeated
 prompt: performance.prefill_once) and reports how far their first sampled
@@ -128,19 +129,24 @@ def main():
     if prefill_once == 'padded' and repeat < args.repeats - 1:
       continue
     sampler_lib.PREFILL_ONCE = prefill_once is True
+    # Component timings follow the path the sampler takes: with prefill_once
+    # one copy of the prompt and its image under the scaled vision target.
+    rows = 1 if sampler_lib.PREFILL_ONCE else generations
+    target = (sampler_lib._scale_vision_target(caps, 1, generations)  # pylint: disable=protected-access
+              if sampler_lib.PREFILL_ONCE else caps)
     tracing = (args.trace_dir and rank == 0 and repeat == args.repeats - 1
                and prefill_once == (True if args.compare else modes[-1]))
     if tracing:
       jax.profiler.start_trace(args.trace_dir)
     started = time.perf_counter()
     batch = encode_batch(
-        processor, prompts, [[image] for image in images],
+        processor, prompts[:rows], [[image] for image in images[:rows]],
         vcfg=model_config.vision_config,
         max_length=config.rollout_prompt_len, padding='max_length',
         truncation=False, pad_to_multiple_of=None, padding_side='left')
     pixels, grid = vision_lib.pad_vision_inputs(
-        batch.pixel_values, batch.vision_grid, target_patches=caps[0],
-        target_windows=caps[1], target_hw=caps[2])
+        batch.pixel_values, batch.vision_grid, target_patches=target[0],
+        target_windows=target[1], target_hw=target[2])
     host_sec = time.perf_counter() - started
 
     started = time.perf_counter()

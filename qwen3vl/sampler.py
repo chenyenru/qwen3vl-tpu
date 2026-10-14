@@ -98,15 +98,22 @@ def _shared_prompt_rows(
 
 
 def _scale_vision_target(
-    target: tuple[int, int, int], unique: int, rows: int
+    target: tuple[int, int, int], unique: int, rows: int, merge_unit: int = 4
 ) -> tuple[int, int, int] | None:
-  """Shrink a ``rows``-row vision target to ``unique`` equally repeated rows."""
+  """Shrink a ``rows``-row vision target to ``unique`` equally repeated rows.
+
+  Returns None (no sharing) unless every dimension scales exactly and the
+  patch target stays a multiple of the spatial-merge unit (2 x 2 patches).
+  """
   patches, windows, hw = target
   if (patches * unique) % rows or (hw * unique) % rows or (
       (windows - 1) * unique) % rows:
     return None
-  return (patches * unique // rows, (windows - 1) * unique // rows + 1,
-          hw * unique // rows)
+  scaled = (patches * unique // rows, (windows - 1) * unique // rows + 1,
+            hw * unique // rows)
+  if scaled[0] % merge_unit:
+    return None
+  return scaled
 
 
 def _log_rollout_stage(stage: str, start: float | None = None, **fields) -> None:
@@ -959,7 +966,8 @@ class Qwen3VLSampler:
         image_lists):
       scaled = _scale_vision_target(
           (forced_vision_length, forced_vision_windows, forced_vision_hw),
-          len(shared_rows[0]), len(prompts))
+          len(shared_rows[0]), len(prompts),
+          merge_unit=self._config.vision_config.spatial_merge_size ** 2)
       if scaled is None:
         shared_rows = None
       else:
