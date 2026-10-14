@@ -14,9 +14,9 @@ bash scripts/run_rl_vanilla.sh --config config/grpo/geo3k-8b.yaml
 
 What happens:
 
-1. On the controller, the YAML is resolved and validated (`python -m
-   qwen3vl.grpo.config`). Every `QWEN3VL_*` setting is forwarded to the
-   workers.
+1. On the controller, the YAML is resolved and validated
+   (`scripts/lib/resolve_config.py`, which needs only PyYAML). Every
+   `QWEN3VL_*` setting is forwarded to the workers.
 2. The preflight runs on every worker. It checks the same checkout, imports,
    model and dataset paths, the same-region gcsfuse mount, the mesh, and a
    cross-host collective.

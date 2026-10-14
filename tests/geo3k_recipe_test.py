@@ -141,3 +141,15 @@ def test_performance_environment_must_match_the_config(recipe):
   config_lib.check_performance_environment(
       config_lib.TrainerConfig.from_dict({}), {'QWEN3VL_GC': 'update'}
   )
+
+
+def test_controller_resolver_matches_config_module(recipe, capsys):
+  import subprocess
+  import sys
+  resolved = subprocess.run(
+      [sys.executable, str(ROOT / 'scripts/lib/resolve_config.py'),
+       '--config', str(RECIPE)],
+      check=True, capture_output=True, text=True,
+  ).stdout
+  config_lib._emit_shell_main(['--config', str(RECIPE)])
+  assert resolved == capsys.readouterr().out

@@ -15,14 +15,18 @@
 set -euo pipefail
 DEFAULT_CONFIG="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/config.sh"
 source "${QWEN3VL_CONFIG_FILE:-$DEFAULT_CONFIG}"
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/forward_env.sh"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/lib/forward_env.sh"
+# The controller (where this script runs) needs only Python 3 with PyYAML;
+# the training environment lives on the workers at $VENV_PYTHON.
+CONTROLLER_PYTHON="${CONTROLLER_PYTHON:-python3}"
 
 # The remote launcher still transports settings as environment variables.
 # Resolve YAML once on the controller, then feed that compatibility transport;
 # the trainer itself never needs to parse dozens of launcher variables.
 if [ "$#" -gt 0 ]; then
   TRAINER_CONFIG_EXPORTS="$(
-    "$VENV_PYTHON" -m qwen3vl.grpo.config "$@"
+    "$CONTROLLER_PYTHON" "$SCRIPT_DIR/lib/resolve_config.py" "$@"
   )"
   eval "$TRAINER_CONFIG_EXPORTS"
   unset TRAINER_CONFIG_EXPORTS
@@ -47,7 +51,7 @@ ENGINE=vanilla
 # so it's importable regardless — the cd below is best-effort and skipped if
 # the dir is absent.
 REPO_DIR="${REPO_DIR:-$REPO_ROOT/qwen3vl-tpu}"
-CONTROLLER_REPO_DIR="${QWEN3VL_CONTROLLER_REPO_DIR:-$REPO_DIR}"
+CONTROLLER_REPO_DIR="${QWEN3VL_CONTROLLER_REPO_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 
 # --- knobs (defaults match the proven smoke) --------------------------------
 QWEN3VL_MODEL_SIZE="${QWEN3VL_MODEL_SIZE:-$MODEL_SIZE}"
@@ -207,7 +211,7 @@ if ! timeout "${QWEN3VL_PREFLIGHT_TIMEOUT_SEC:-1800}" \
   echo "[preflight] worker identity collection failed" >&2
   exit 4
 fi
-"$VENV_PYTHON" "$CONTROLLER_REPO_DIR/scripts/grpo_multihost_preflight.py" \
+"$CONTROLLER_PYTHON" "$CONTROLLER_REPO_DIR/scripts/grpo_multihost_preflight.py" \
   --compare "$PREFLIGHT_REPORT" --expected-workers "$NUM_WORKERS"
 
 PREFLIGHT_COLLECTIVE_CMD="set -euo pipefail; cd '${REPO_DIR}'; \

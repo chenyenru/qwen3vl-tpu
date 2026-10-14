@@ -7,6 +7,9 @@ The scripts fan out to all workers via `--worker=all`.
 ## Pre-requisites
 
 - A Google Cloud project with TPU quota and the `gcloud` CLI, logged in.
+- On the controller machine: `git` and Python 3 with PyYAML
+  (`pip install pyyaml`). JAX and the training environment live only on the
+  workers.
 - A multi-host TPU VM slice.
 - A GCS bucket in the same region as the TPU, mounted with gcsfuse on every
   worker. Checkpoints and evaluation results are saved there.

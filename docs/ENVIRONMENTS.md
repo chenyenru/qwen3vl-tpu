@@ -55,8 +55,13 @@ run a short smoke run before a long one.
 
 ## CPU tests
 
-The tests in `tests/` run on CPU in the same environment:
+The tests in `tests/` run on CPU in the same environment, after adding
+pytest (`setup_env.sh` doesn't install it):
 
 ```bash
+uv pip install --python "$VENV/bin/python" pytest
 JAX_PLATFORMS=cpu $VENV/bin/python -m pytest -q tests/
 ```
+
+`tests/paged_decode_test.py` exercises the optional paged-decode kernel and
+is very slow on CPU; skip it with `--deselect tests/paged_decode_test.py`.
