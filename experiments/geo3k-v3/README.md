@@ -24,5 +24,7 @@ single-boxed training reward, rollout prompt width 384, continuous batching (32 
 - `GOAL.md` - the optimization goal, correctness gate and decision log for the throughput work.
 
 Held-out results (correct/601): 350 at update 0; 356 at 48 (1 pass); 389 at 96; 408 at 144; 422 at 192; 427 at 224;
-440 at 256 (checkpoint pinned at `.../pinned/checkpoint-256-heldout440/`); 444 at 304; 432 at 320. Supporting
+440 at 256 (checkpoint pinned at `.../pinned/checkpoint-256-heldout440/`); 444 at 304; 432 at 320; 445 at 336;
+435 at 352; 453 at 368 (best); 442 at the final update 384 (0 truncated, 0 extraction failures). Final checkpoint:
+`gs://rebecca_central1/qwen3vl-8b-geo3k-v3-v5p64-20261011/checkpoints/384`. Supporting
 measurements and reviews are under the experiment's `analysis/` directory (not copied).
