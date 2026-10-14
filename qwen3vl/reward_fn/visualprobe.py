@@ -4,8 +4,9 @@ VisualProbe answers are short free-form phrases ("blue", "2 o'clock",
 "YE OLDE.") and sometimes read-off words or symbols ("THE", "A", "&").
 Mini-o3 grades them with an LLM judge; this rule-based scorer is stricter:
 the last ``\\boxed{}`` must equal the label after lower-casing and dropping
-punctuation, apostrophes, articles and extra whitespace, or, literally, after
-only lower-casing and dropping LaTeX escapes, spaces and a final period.
+punctuation, apostrophes, articles and extra whitespace. Labels left empty by
+that ("THE", "&") are compared literally instead: lower case, without LaTeX
+escapes, extra whitespace or a final period.
 """
 from __future__ import annotations
 
@@ -16,7 +17,7 @@ INSTRUCTION = (
     'Look closely at the image. Reason inside <think>...</think> tags, then '
     'put the final short answer inside \\boxed{}.'
 )
-SCORER_SEMANTICS = 'visualprobe-normalized-or-literal-exact-last-boxed-v2'
+SCORER_SEMANTICS = 'visualprobe-normalized-exact-literal-if-empty-last-boxed-v3'
 
 _ARTICLES = frozenset(('a', 'an', 'the'))
 
@@ -50,9 +51,9 @@ def normalize(text: str) -> str:
 
 
 def literal(text: str) -> str:
-  """Lower case without LaTeX escapes, whitespace or a final period."""
+  """Lower case without LaTeX escapes, extra whitespace or a final period."""
   text = re.sub(r'\\(?=[^\w\s])', '', _unwrap(text)).lower()
-  return re.sub(r'\s+', '', text).rstrip('.')
+  return ' '.join(text.split()).rstrip('.').rstrip()
 
 
 def format_reward(text: str) -> float:
@@ -64,9 +65,9 @@ def answer_reward(text: str, answer: str) -> float:
   predicted = last_boxed(text)
   if predicted is None:
     return 0.0
-  normalized = normalize(predicted)
-  if normalized and normalized == normalize(answer):
-    return 1.0
+  expected = normalize(answer)
+  if expected:
+    return float(normalize(predicted) == expected)
   # Labels such as "THE", "A" or "&" normalize to nothing.
   exact = literal(predicted)
   return float(bool(exact) and exact == literal(answer))

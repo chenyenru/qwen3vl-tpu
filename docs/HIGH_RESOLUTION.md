@@ -39,9 +39,10 @@ image (`TrainerConfig.max_image_patches`).
   one padding window). Each chunk pads to the next of 65,536 … 524,288
   patches, or the cap.
 - **Actor vision shape**: each training row owns one image and is padded to a
-  per-row target. Rows are now capped at `max_image_patches`, so a
+  per-row bucket. `max_image_patches` is now one of the buckets, so a
   39,204-patch image pads to 39,204 instead of the next power of two (65,536,
-  which would cost 2.8× the vision attention). The native config sets
+  which would cost 2.8× the vision attention); a rare larger row takes the
+  next bucket, up to the `vision.forced_*` caps. The native config sets
   `actor_vision_min_patches: 39204` so every row has that one shape and the
   update compiles once per sequence bucket.
 - **Decoder attention**: the XLA decoder materializes
@@ -69,8 +70,8 @@ about 220× a Geo3K image:
 A 10,240-token prompt costs another ~230 TFLOP of decoder prefill per row. On
 the host, the processor takes about 1 s per 10-megapixel image (0.2 s at
 1024²) and produces 230 MiB of float32 pixels. It runs for every rollout and
-training row, so each prompt is processed 17 times per step (8 rollout rows,
-8 actor rows, one shape measurement).
+training row, so each prompt's image is processed 24 times per step (8 for
+the rollout shape measurement, 8 rollout rows, 8 actor rows).
 
 Measured on a v5p-64 (8 hosts × 4 chips) in the smoke runs below (rank 0,
 warm second step unless noted):
@@ -78,7 +79,7 @@ warm second step unless noted):
 | | Native (≤ 10,036,224 px) | 1024² |
 | --- | --- | --- |
 | Rollout chunk per host | 8 rows, 313,632 patches, 10,240-token prompts | 32 rows in two 16-row admission groups, 1,152-token prompts |
-| Rollout prefill (includes ~8 s of host image processing) | 128 s (178 s with compile) | 3.2 s per 16-row group (38 s with compile) |
+| Rollout prefill (device; host image processing comes on top) | 128 s (178 s with compile) | 3.2 s per 16-row group (38 s with compile) |
 | Whole rollout step (answers ≤ 1.6k tokens) | 139–146 s | 31 s (continuous batching) |
 | Held-out chunk of 4 rows, prefill | 70 s | 1.0 s |
 | Actor rows | 8 per host, (39,204 patches, 11,264 tokens), one compiled shape | 16 micro-batches of 2 rows per host, (4,096 patches, 2,048 or 3,200 tokens) |

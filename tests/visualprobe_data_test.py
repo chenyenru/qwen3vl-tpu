@@ -108,6 +108,9 @@ def test_reward_normalizes_short_answers():
   assert visualprobe.answer_reward(boxed('the cat'), 'The') == 0.0
   assert visualprobe.answer_reward(boxed('a'), 'the') == 0.0
   assert visualprobe.answer_reward(boxed(' '), 'The') == 0.0
+  # Labels with words never fall back to the literal comparison.
+  assert visualprobe.answer_reward(boxed('61/2'), '6 1/2') == 0.0
+  assert visualprobe.answer_reward(boxed('6 1/2'), '6 1/2') == 1.0
   assert visualprobe.answer_reward('blue', 'blue') == 0.0
   # The last balanced box wins, including nested braces.
   text = '\\boxed{red} then \\boxed{{blue}}'
