@@ -297,6 +297,8 @@ class PerformanceSettings:
   actor_vision_min_patches: int | None = None
   # Encode and prefill each GRPO prompt once for all its generations.
   prefill_once: bool | None = None
+  # Rollout vision Splash blocks 'block_q,block_kv,block_kv_compute'.
+  vision_splash_blocks: str | None = None
   # Train each host's micro-batches longest-first.
   sort_micro_by_length: bool | None = None
   # Decode rollout chunks in groups of this many (1 = off).
@@ -321,6 +323,7 @@ _PERFORMANCE_ENV_NAMES = {
     'vision_window_max': 'QWEN3VL_VISION_WINDOW_MAX',
     'actor_vision_min_patches': 'QWEN3VL_ACTOR_VISION_MIN_PATCHES',
     'prefill_once': 'QWEN3VL_PREFILL_ONCE',
+    'vision_splash_blocks': 'QWEN3VL_VISION_SPLASH_BLOCKS',
     'sort_micro_by_length': 'QWEN3VL_SORT_MICRO_BY_LENGTH',
     'decode_group': 'QWEN3VL_DECODE_GROUP',
     'decode_cb_slots': 'QWEN3VL_DECODE_CB_SLOTS',
@@ -352,6 +355,7 @@ _PERFORMANCE_DEFAULTS = {
     'vision_window_max': 0,
     'actor_vision_min_patches': 0,
     'prefill_once': False,
+    'vision_splash_blocks': '',
     'sort_micro_by_length': False,
     'decode_group': 1,
     'decode_cb_slots': 0,
@@ -1144,6 +1148,18 @@ class TrainerConfig:
       value = getattr(self.performance, field)
       if value is not None and value < 0:
         raise ValueError(f'performance.{field} must be non-negative')
+    blocks = self.performance.vision_splash_blocks
+    if blocks:
+      try:
+        values = tuple(int(value) for value in blocks.split(','))
+      except ValueError:
+        values = ()
+      if (len(values) != 3 or any(v <= 0 or v % 128 for v in values)
+          or values[1] % values[2]):
+        raise ValueError(
+            'performance.vision_splash_blocks must be "block_q,block_kv,'
+            'block_kv_compute": positive multiples of 128, block_kv a '
+            f'multiple of block_kv_compute; got {blocks!r}')
     window = self.performance.vision_window_max
     if window:
       if window % 128:

@@ -42,6 +42,31 @@ _VISION_SPLASH_BLOCK_SIZE = 128
 # cu_seqlens window of at most this many patches instead of one FullMask Splash call over every image in the
 # chunk (whose cost grows with the square of the chunk's total patches). 0 keeps the previous path.
 VISION_WINDOW_MAX = int(os.environ.get('QWEN3VL_VISION_WINDOW_MAX', '0'))
+
+
+def parse_splash_blocks(text: str) -> tuple[int, int, int] | None:
+  """Parse 'block_q,block_kv,block_kv_compute' (empty: Splash defaults)."""
+  if not text.strip():
+    return None
+  blocks = tuple(int(value) for value in text.split(','))
+  if (len(blocks) != 3 or any(value <= 0 or value % 128 for value in blocks)
+      or blocks[1] % blocks[2]):
+    raise ValueError(
+        'vision Splash blocks must be three positive multiples of 128, '
+        'block_q,block_kv,block_kv_compute with block_kv a multiple of '
+        f'block_kv_compute; got {text!r}.')
+  return blocks
+
+
+# Forward Splash block sizes of the rollout's per-window vision attention
+# (QWEN3VL_VISION_SPLASH_BLOCKS=block_q,block_kv,block_kv_compute; empty keeps
+# Splash's 128 defaults). Windows are rounded up to a multiple of the blocks.
+VISION_SPLASH_BLOCKS = parse_splash_blocks(
+    os.environ.get('QWEN3VL_VISION_SPLASH_BLOCKS', ''))
+# The rollout's per-window attention skips the structural padding window of
+# pad_vision_inputs, whose outputs are discarded. Exact; a switch only so the
+# profile script can compare against the full computation.
+SKIP_PADDING_WINDOW = True
 VISION_ATTENTION_SEMANTICS = (
     'tpu-splash-batched-fsdp-legacy-mesh-actor-norm-mlp-merger-remat-full-v9'
 )
@@ -55,6 +80,7 @@ def _vision_splash_kernel(
     batched: bool,
     interpret: bool = False,
     role: str = 'default',
+    blocks: tuple[int, int, int] | None = None,
 ) -> Any:
   """Build one reusable full-attention Splash kernel for a static shape.
 
@@ -74,9 +100,14 @@ def _vision_splash_kernel(
     mask = splash_attention.MultiHeadMask(
         tuple(full for _ in range(num_heads))
     )
+    block_sizes = (
+        splash_attention.BlockSizes.get_default() if blocks is None
+        else splash_attention.BlockSizes(
+            block_q=blocks[0], block_kv=blocks[1],
+            block_kv_compute=blocks[2]))
     return splash_attention.make_splash_mha(
         mask,
-        block_sizes=splash_attention.BlockSizes.get_default(),
+        block_sizes=block_sizes,
         head_shards=1,
         q_seq_shards=1,
         interpret=interpret,
@@ -91,6 +122,7 @@ def _local_splash_vision_attention(
     *,
     interpret: bool,
     role: str = 'default',
+    blocks: tuple[int, int, int] | None = None,
 ) -> jax.Array:
   """Execute one per-device Splash kernel inside a shard-map boundary."""
   kernel = _vision_splash_kernel(
@@ -99,6 +131,7 @@ def _local_splash_vision_attention(
       batched=q.ndim == 4,
       role=role,
       interpret=interpret,
+      blocks=blocks,
   )
   segments = splash_attention.SegmentIds(q=segment_ids, kv=segment_ids)
   if q.ndim == 3:
@@ -139,6 +172,7 @@ def _vision_splash_shard_map(
     *,
     interpret: bool,
     role: str = 'default',
+    blocks: tuple[int, int, int] | None = None,
 ) -> Any:
   """Build the explicit per-device boundary for a Mosaic Splash call.
 
@@ -167,7 +201,8 @@ def _vision_splash_shard_map(
   )
   if role != 'default':
     local_attention = functools.partial(
-        _local_splash_vision_attention, interpret=interpret, role=role
+        _local_splash_vision_attention, interpret=interpret, role=role,
+        blocks=blocks,
     )
   return jax.shard_map(
       local_attention,
@@ -325,6 +360,8 @@ def _windowed_splash_vision_attention(
     scale: float,
     window: int,
     interpret: bool = False,
+    skip_last_window: bool = False,
+    blocks: tuple[int, int, int] | None = None,
 ) -> jax.Array:
   """Attention within each ``cu_seqlens`` window, computed window by window.
 
@@ -336,6 +373,11 @@ def _windowed_splash_vision_attention(
   segment ID so they never mix with real patches. Positions of a longer window
   (only the structural padding window) beyond ``window`` produce zeros: that
   window is isolated padding whose outputs are discarded downstream.
+
+  ``skip_last_window`` (inputs from :func:`pad_vision_inputs`) leaves the
+  last window out: there it is always the structural padding window or an
+  empty fill window, never an image, so its patches just get zeros. With
+  ``blocks`` the slot is rounded up to a multiple of the larger Splash block.
   """
   if q.ndim != 3 or k.shape != q.shape or v.shape != q.shape:
     raise ValueError(
@@ -346,6 +388,11 @@ def _windowed_splash_vision_attention(
     raise ValueError(f'Vision window must be a positive multiple of {_VISION_SPLASH_BLOCK_SIZE}; got {window}.')
   sequence_length = int(q.shape[-2])
   cu_seqlens = jnp.asarray(cu_seqlens, dtype=jnp.int32)
+  if skip_last_window and cu_seqlens.shape[0] > 2:
+    cu_seqlens = cu_seqlens[:-1]
+  if blocks is not None:
+    unit = max(blocks[0], blocks[1])
+    window = -(-window // unit) * unit
   starts = cu_seqlens[:-1]
   lengths = cu_seqlens[1:] - starts
   slot = jnp.arange(window, dtype=jnp.int32)
@@ -362,7 +409,7 @@ def _windowed_splash_vision_attention(
   segment_ids = jnp.where(valid, 0, 1).astype(jnp.int32)       # [windows, window]
   mesh = _vision_splash_execution_mesh(qw)
   out = _vision_splash_shard_map(
-      mesh, None, interpret=interpret, role='rollout-windowed'
+      mesh, None, interpret=interpret, role='rollout-windowed', blocks=blocks
   )(qw, kw, vw, segment_ids)                                                            # [windows, heads, window, dim]
   out = jnp.moveaxis(out, 0, 1)                                # [heads, windows, window, dim]
   scatter_index = jnp.where(valid, index, sequence_length)     # invalid slots are dropped
@@ -494,6 +541,9 @@ class VisionGridData:
       jax.Array
   )  # [total_patches] int32  temporal-repeat + merge reorder
   row_token_counts: jax.Array | None = None  # [process-local batch] int32
+  # Set by pad_vision_inputs: the window after the real ones is structural
+  # padding, so the last window never holds an image (static).
+  structural_padding: bool = struct.field(pytree_node=False, default=False)
 
 
 def with_row_owner_axis(
@@ -865,6 +915,7 @@ def pad_vision_inputs(
       cos=cos, sin=sin, cu_seqlens=cu,
       pos_embed_idx=idx, pos_embed_weights=wts, pos_embed_gather=gather,
       row_token_counts=np.asarray(data.row_token_counts),
+      structural_padding=True,
   )
 
 
@@ -1128,6 +1179,7 @@ class VisionAttention(nnx.Module):
       cu_seqlens: jax.Array,
       *,
       data_axis: str | None = None,
+      skip_padding_window: bool = False,
   ) -> jax.Array:
     qkv = self.qkv_proj(x)
     q, k, v = jnp.split(qkv, 3, axis=-1)
@@ -1154,7 +1206,9 @@ class VisionAttention(nnx.Module):
     if jax.default_backend() == 'tpu' and VISION_WINDOW_MAX and q.ndim == 3:
       # Local rollout: many images share one sequence; attend per image window.
       out = _windowed_splash_vision_attention(
-          q, k, v, cu_seqlens, scale=self.scale, window=VISION_WINDOW_MAX
+          q, k, v, cu_seqlens, scale=self.scale, window=VISION_WINDOW_MAX,
+          skip_last_window=skip_padding_window and SKIP_PADDING_WINDOW,
+          blocks=VISION_SPLASH_BLOCKS,
       )
     elif jax.default_backend() == 'tpu':
       # Qwen's production vision path uses Flash Attention. The previous eager
@@ -1293,6 +1347,7 @@ class VisionBlock(nnx.Module):
       cu_seqlens: jax.Array,
       *,
       data_axis: str | None = None,
+      skip_padding_window: bool = False,
   ) -> jax.Array:
     x = x + self.attn(
         self.norm1(x),
@@ -1300,6 +1355,7 @@ class VisionBlock(nnx.Module):
         sin,
         cu_seqlens,
         data_axis=data_axis,
+        skip_padding_window=skip_padding_window,
     )
     if data_axis is not None:
       # Keep norm2 inside the checkpoint. With it outside, each of the 27
@@ -1501,6 +1557,7 @@ class VisionModel(nnx.Module):
           sin,
           cu_seqlens,
           data_axis=data_axis,
+          skip_padding_window=precomputed.structural_padding,
       )
       if i in self.deepstack_visual_indexes:
         feat = self.deepstack_mergers[len(deepstack_feats)](
