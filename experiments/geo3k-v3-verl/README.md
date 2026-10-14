@@ -121,7 +121,7 @@ verl checkout, or activate its `.venv`).
 | Ratio against the sampler's own log-probabilities | `algorithm.rollout_correction.bypass_mode=True`, `loss_type=ppo_clip`, `rollout.calculate_log_probs=True` |
 | Clip 0.2 / 0.28, dual clip 3.0, token-mean over the whole update | `clip_ratio_low=0.2`, `clip_ratio_high=0.28`, `clip_ratio_c=3.0`, `loss_agg_mode=token-mean` |
 | No KL, no entropy bonus | `use_kl_loss=False`, `use_kl_in_reward=False`, `entropy_coeff=0` |
-| AdamW (0.9, 0.999), LR 2e-6, weight decay 0.01, grad clip 1.0 | `optim.lr=2e-6`, `weight_decay=0.01`, `clip_grad=1.0` (betas are verl's default) |
+| AdamW (0.9, 0.999), LR 2e-6, weight decay 0.01, grad clip 1.0 | `optim.lr=2e-6`, `weight_decay=0.01`, `clip_grad=1.0` |
 | LR ramps linearly from 0 over 10 updates, then constant | `optim.lr_warmup_steps=10`, `lr_scheduler_type=constant` |
 | fp32 master weights, bf16 compute | verl's FSDP actor default (`model_dtype: fp32`) |
 | Reward: 0.9 × correct (exactly one `\boxed{}`) + 0.1 × format | `reward.py` (`split == 'train'`) |
