@@ -411,6 +411,8 @@ def make_process_global_vision_inputs(
           row_token_counts=make_process_global_array(
               mesh, owned_grid.row_token_counts, batch_axis=0
           ),
+          # Static; only the rollout's windowed attention reads it.
+          structural_padding=owned_grid.structural_padding,
       ),
   )
 

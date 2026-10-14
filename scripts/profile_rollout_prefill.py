@@ -124,9 +124,12 @@ def main():
                  skip=vision_lib.SKIP_PADDING_WINDOW,
                  blocks=vision_lib.VISION_SPLASH_BLOCKS, padded=False)
   if args.compare:
-    variants = [dict(current, name='per_row', prefill_once=False),
-                dict(current, name='prefill_once', prefill_once=True),
-                dict(current, name='extra_padding_window', prefill_once=False,
+    # The yardstick adds an empty padding window; with the skip on it would be
+    # dropped, so this comparison computes every window.
+    full = dict(current, skip=False)
+    variants = [dict(full, name='per_row', prefill_once=False),
+                dict(full, name='prefill_once', prefill_once=True),
+                dict(full, name='extra_padding_window', prefill_once=False,
                      padded=True)]
   elif args.compare_vision:
     once = dict(current, prefill_once=True)
@@ -157,9 +160,11 @@ def main():
     name = variant['name']
     # Component timings follow the path the sampler takes: with prefill_once
     # one copy of the prompt and its image under the scaled vision target.
-    rows = 1 if sampler_lib.PREFILL_ONCE else generations
-    target = (sampler_lib._scale_vision_target(caps, 1, generations)  # pylint: disable=protected-access
-              if sampler_lib.PREFILL_ONCE else caps)
+    scaled = (sampler_lib._scale_vision_target(caps, 1, generations)  # pylint: disable=protected-access
+              if sampler_lib.PREFILL_ONCE else None)
+    # Without an exact scaled target the sampler encodes every row.
+    rows = 1 if scaled is not None else generations
+    target = scaled or caps
     traced_variant = [v for v in variants if not v['padded']][-1]
     tracing = (args.trace_dir and rank == 0 and repeat == args.repeats - 1
                and variant is traced_variant)
