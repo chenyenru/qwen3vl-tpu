@@ -1,4 +1,4 @@
-"""Held-out evaluation during GRPO training (Geo3K scorer, greedy decoding).
+"""Held-out evaluation during GRPO training (task scorer, greedy decoding).
 
 Enabled by ``evaluation.every_n_updates > 0``. Each evaluation:
 
@@ -7,6 +7,8 @@ Enabled by ``evaluation.every_n_updates > 0``. Each evaluation:
   of hosts;
 * generates greedily with the training rollout model, isolated from the
   training data iterator and RNG;
+* scores with the task's held-out rule: Geo3K's mathruler last-``\\boxed``
+  grade, or VisualProbe's normalized exact match of the last ``\\boxed``;
 * writes each host's scored generations to
   ``<output_dir>/update-<optimizer step>/rank-<i>.jsonl`` (local path or
   ``gs://``), exchanges per-host counts through the JAX coordination service,
@@ -155,11 +157,14 @@ def evaluate(
   from qwen3vl.grpo import data
   from qwen3vl.grpo import runtime
   from qwen3vl.reward_fn import geo3k
+  from qwen3vl.reward_fn import visualprobe
 
   rank = jax.process_index()
   hosts = jax.process_count()
   primary = rank == 0
   root = epath.Path(_output_root(config)) / f'update-{optimizer_step:06d}'
+  dataset_id = evaluation.dataset_id or config.dataset_id
+  is_visualprobe = config.dataset_task == 'visualprobe'
   sequence = [0]
 
   def gather(label: str, values: Any) -> np.ndarray:
@@ -188,7 +193,7 @@ def evaluate(
             'optimizer_step': optimizer_step,
             'run_id': config.run_id,
             'model': config.model_id,
-            'dataset': config.dataset_id,
+            'dataset': dataset_id,
             'system_prompt': config.system_prompt,
             'split': evaluation.split,
             'max_examples': evaluation.max_examples,
@@ -221,12 +226,17 @@ def evaluate(
   local_error: BaseException | None = None
   max_new_tokens = rollout_config.max_tokens_to_generate
   try:
-    dataset = data._load_hf_dataset(config.dataset_id, evaluation.split)  # pylint: disable=protected-access
+    if is_visualprobe:
+      dataset, _ = data.load_visualprobe_rows(dataset_id, evaluation.split)
+      prepare = data.PrepareVisualProbe()
+    else:
+      dataset = data._load_hf_dataset(dataset_id, evaluation.split)  # pylint: disable=protected-access
+      prepare = data.PrepareGeo3K()
     total = len(dataset)
     if evaluation.max_examples is not None:
       total = min(total, evaluation.max_examples)
     positions = host_shard(total, hosts, rank)
-    prepared = [data.PrepareGeo3K().map(dataset[p % total]) for p in positions]
+    prepared = [prepare.map(dataset[p % total]) for p in positions]
     prompts = [
         data.apply_chat_template(processor, b['question'], config.system_prompt)
         for b in prepared
@@ -270,22 +280,31 @@ def evaluate(
     ):
       if position >= total:
         continue  # padding row
-      answer = extract_boxed_content(text)
       label = example['label'][0]
+      if is_visualprobe:
+        answer = visualprobe.last_boxed(text)
+        extraction_failed = answer is None or not visualprobe.normalize(answer)
+        correct = visualprobe.answer_reward(text, label)
+        formatted = visualprobe.format_reward(text)
+      else:
+        answer = extract_boxed_content(text)
+        extraction_failed = not answer or answer == 'None'
+        correct = geo3k.answer_reward(text, label)
+        formatted = geo3k.format_reward(text)
       record = {
           'index': position,
           'output': text,
           'answer': answer,
           'ground_truth': label,
-          'correct': float(geo3k.answer_reward(text, label)),
-          'format': float(geo3k.format_reward(text)),
+          'correct': float(correct),
+          'format': float(formatted),
           'generated_tokens': len(tokens),
           'truncated': (
               not bool(terminated[j])
               if terminated is not None
               else len(tokens) >= max_new_tokens
           ),
-          'extraction_failed': not answer or answer == 'None',
+          'extraction_failed': extraction_failed,
           'optimizer_step': optimizer_step,
           'rollout_step': rollout_step,
       }
@@ -321,7 +340,7 @@ def evaluate(
           rollout_step=rollout_step,
           run_id=config.run_id,
           model=config.model_id,
-          dataset=config.dataset_id,
+          dataset=dataset_id,
           system_prompt=config.system_prompt,
           split=evaluation.split,
           max_examples=evaluation.max_examples,

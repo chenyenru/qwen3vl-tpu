@@ -1,0 +1,116 @@
+# Qwen3-VL-8B GRPO on VisualProbe (Mini-o3) with images downscaled to at most
+# 1024 x 1024 = 1,048,576 pixels (aspect ratio kept; 1,024 vision tokens).
+# Same data and objective as visualprobe-8b-native.yaml; the batch and the
+# speed switches follow the Geo3K recipe. See docs/HIGH_RESOLUTION.md.
+#   VISUALPROBE_TRAIN_DIR=... VISUALPROBE_HARD_DIR=... \
+#   bash scripts/run_rl_vanilla.sh --config config/grpo/visualprobe-8b-1024.yaml
+
+model:
+  path: ${MODEL_DIR}
+  size: 8b
+  decoder_attention: xla
+
+data:
+  id: ${VISUALPROBE_TRAIN_DIR}
+  split: train
+  task: visualprobe
+  train_epochs: 1
+  shuffle_seed: 0
+  replicate_prompts: false
+  system_prompt: You are a helpful assistant.
+
+rollout:
+  engine: vanilla
+  prompts_per_process: 4
+  generations_per_prompt: 8
+  max_new_tokens: 2048
+  # Longest prompt: 1,024 image tokens + 95 text tokens (VisualProbe train).
+  prompt_length: 1152
+  cache_size: 3200
+  batch_size: 32
+  fsdp: true
+  temperature: 1.0
+  top_p: 1.0
+  top_k: null
+  dynamic_sampling_rounds: 1
+
+training:
+  iterations: 1
+  max_sequence_length: 3200
+  sequence_buckets: [2048, 3200]
+  learning_rate: 2.0e-6
+  lr_warmup_steps: 10
+  lr_schedule_updates_per_step: 1
+  weight_decay: 0.01
+  grad_clip: 1.0
+  clip_epsilon_low: 0.2
+  clip_epsilon_high: 0.28
+  clip_ratio_c: 3.0
+  advantage_epsilon: 1.0e-6
+  kl_coefficient: 0.0
+  loss_aggregation: token-mean
+  master_weights_dtype: float32
+  reward_alpha: 0.1
+  dapo_overlong_buffer_length: 512
+  dapo_overlong_buffer_penalty: 1.0
+  dapo_overlong_max_response_length: 2048
+  prompt_micro_batch_size: 32
+  completion_micro_batch_size: 2
+  max_steps: 128
+
+vision:
+  max_image_size: 1024
+  max_image_pixels: 1048576
+  # One rollout chunk: 32 rows x 4,096 patches, plus the padding window.
+  forced_length: 131072
+  forced_windows: 33
+  forced_hw: 131072
+
+checkpoint:
+  directory: ${BUCKET_MOUNT}/qwen3vl-8b-visualprobe-1024/checkpoints
+  every_n_steps: 16
+  disabled: false
+  max_to_keep: 2
+  resume_from: null
+  resume_step: null
+
+evaluation:
+  every_n_updates: 16
+  dataset_id: ${VISUALPROBE_HARD_DIR}
+  split: val
+  max_examples: null
+  max_new_tokens: 2048
+  prompt_length: 1152
+  output_dir: null
+
+logging:
+  sample_dump_directory: ${REMOTE_HOME}/qwen3vl-8b-visualprobe-1024-samples
+  wandb_enabled: false
+  wandb_entropy_every_n_rollouts: 10
+  wandb_resume: allow
+  wandb_project: qwen3vl-8b-visualprobe
+  wandb_entity: null
+  wandb_mode: online
+  wandb_run_name: qwen3vl-8b-visualprobe-1024
+  wandb_run_id: null
+
+runtime:
+  run_id: qwen3vl-8b-visualprobe-1024
+  mesh_shape: [8, 4]
+  overfit: false
+
+performance:
+  logits_f32: true
+  gc: update
+  grad_sharding: param
+  kv_write: shared_cond
+  causal_mask: index
+  vision_window_max: 4096
+  actor_vision_min_patches: 4096
+  sort_micro_by_length: true
+  decode_group: 2
+  decode_cb_slots: 32
+  decode_cb_admit: 16
+  decode_cb_segment: 32
+  decode_cb_min_slots: 16
+  debug_nonfinite: '0'

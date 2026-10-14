@@ -250,13 +250,16 @@ class LoggingSettings:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class EvaluationSettings:
-  """Held-out evaluation during training (Geo3K scorer, greedy decoding).
+  """Held-out evaluation during training (the task's scorer, greedy decoding).
 
   Runs at step 0 (or the resume boundary), every ``every_n_updates`` optimizer
   updates and at the final update. 0 disables it.
   """
 
   every_n_updates: int = 0
+  # Dataset to evaluate; defaults to data.id (VisualProbe keeps its held-out
+  # sets in separate repositories, e.g. Mini-o3/VisualProbe_Hard).
+  dataset_id: str | None = None
   split: str = 'test'
   # Evaluate only the first N examples of the split (None = all).
   max_examples: int | None = None
@@ -585,6 +588,7 @@ _FLAT_PATHS = {
     'system_prompt': ('data', 'system_prompt'),
     'data_exclude_indices_file': ('data', 'exclude_indices_file'),
     'eval_every_n_updates': ('evaluation', 'every_n_updates'),
+    'eval_dataset_id': ('evaluation', 'dataset_id'),
     'eval_split': ('evaluation', 'split'),
     'eval_max_examples': ('evaluation', 'max_examples'),
     'eval_max_new_tokens': ('evaluation', 'max_new_tokens'),
@@ -663,6 +667,7 @@ _LEGACY_ENV_NAMES = {
     'system_prompt': 'QWEN3VL_SYSTEM_PROMPT',
     'data_exclude_indices_file': 'QWEN3VL_DATA_EXCLUDE_INDICES_FILE',
     'eval_every_n_updates': 'QWEN3VL_EVAL_EVERY_N_UPDATES',
+    'eval_dataset_id': 'QWEN3VL_EVAL_DATASET',
     'eval_split': 'QWEN3VL_EVAL_SPLIT',
     'eval_max_examples': 'QWEN3VL_EVAL_MAX_EXAMPLES',
     'eval_max_new_tokens': 'QWEN3VL_EVAL_MAX_NEW_TOKENS',
@@ -703,6 +708,17 @@ class TrainerConfig:
   @property
   def semantics(self) -> str:
     return SEMANTICS_VERSION
+
+  @property
+  def max_image_patches(self) -> int:
+    """Most 16x16 patches one image can have under vision.max_image_pixels.
+
+    The Qwen processor resizes each image to sides that are multiples of 32
+    (16-pixel patches, 2x2 merge) with an area of at most max_image_pixels,
+    so an image holds at most floor(max_image_pixels / 32**2) merged tokens,
+    each 4 patches.
+    """
+    return self.vision.max_image_pixels // 32**2 * 4
 
   @property
   def dapo_overlong_enabled(self) -> bool:
@@ -982,6 +998,7 @@ class TrainerConfig:
             'every_n_updates': int(
                 env.get('QWEN3VL_EVAL_EVERY_N_UPDATES') or '0'
             ),
+            'dataset_id': env.get('QWEN3VL_EVAL_DATASET') or None,
             'split': env.get('QWEN3VL_EVAL_SPLIT') or 'test',
             'max_examples': _optional_int(env, 'QWEN3VL_EVAL_MAX_EXAMPLES'),
             'max_new_tokens': _optional_int(env, 'QWEN3VL_EVAL_MAX_NEW_TOKENS'),
@@ -1034,7 +1051,7 @@ class TrainerConfig:
       raise ValueError(
           'model.decoder_attention must be xla or splash-position-gqa-v1'
       )
-    if self.dataset_task not in {'chartqa', 'geo3k'}:
+    if self.dataset_task not in {'chartqa', 'geo3k', 'visualprobe'}:
       raise ValueError(f'unsupported dataset task: {self.dataset_task}')
     if self.train_epochs < 1:
       raise ValueError('data.train_epochs must be positive')
@@ -1092,8 +1109,10 @@ class TrainerConfig:
     if evaluation.every_n_updates < 0:
       raise ValueError('evaluation.every_n_updates must be non-negative')
     if evaluation.every_n_updates:
-      if self.dataset_task != 'geo3k':
-        raise ValueError('held-out evaluation is implemented for geo3k only')
+      if self.dataset_task not in ('geo3k', 'visualprobe'):
+        raise ValueError(
+            'held-out evaluation is implemented for geo3k and visualprobe'
+        )
       for field in ('max_examples', 'max_new_tokens', 'prompt_length'):
         value = getattr(evaluation, field)
         if value is not None and value < 1:
@@ -1119,6 +1138,16 @@ class TrainerConfig:
       value = getattr(self.performance, field)
       if value is not None and value < 0:
         raise ValueError(f'performance.{field} must be non-negative')
+    window = self.performance.vision_window_max
+    if window:
+      if window % 128:
+        raise ValueError('performance.vision_window_max must be a multiple of 128')
+      if self.dataset_task != 'chartqa' and window < self.max_image_patches:
+        raise ValueError(
+            f'performance.vision_window_max={window} is smaller than the '
+            f'{self.max_image_patches} patches one image can have under '
+            'vision.max_image_pixels'
+        )
 
 
 def load_config(

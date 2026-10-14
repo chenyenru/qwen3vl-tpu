@@ -1,10 +1,14 @@
 # Trainer configuration
 
 GRPO training uses a typed YAML file as its primary configuration interface.
-Two configs are checked in:
+These configs are checked in:
 
 - [`config/grpo/geo3k-8b.yaml`](../config/grpo/geo3k-8b.yaml): the Geo3K
   recipe, with comments on every non-default value.
+- [`config/grpo/visualprobe-8b-native.yaml`](../config/grpo/visualprobe-8b-native.yaml)
+  and [`config/grpo/visualprobe-8b-1024.yaml`](../config/grpo/visualprobe-8b-1024.yaml):
+  VisualProbe with images up to about 10 megapixels or downscaled to 1024²
+  (see [HIGH_RESOLUTION.md](HIGH_RESOLUTION.md)).
 - [`config/grpo/base.yaml`](../config/grpo/base.yaml): a small ChartQA smoke
   run listing most keys with their defaults.
 
@@ -44,7 +48,7 @@ logging settings belong in YAML.
 | Group | What it controls |
 | --- | --- |
 | `model` | Model path (Hugging Face safetensors directory), size, decoder attention |
-| `data` | Dataset id or local directory, split, task (`geo3k` or `chartqa`), epochs, shuffle seed, system prompt, `exclude_indices_file` |
+| `data` | Dataset id or local directory, split, task (`geo3k`, `visualprobe` or `chartqa`), epochs, shuffle seed, system prompt, `exclude_indices_file` |
 | `rollout` | Prompts per host, answers per prompt, token budget, prompt width, KV-cache size, generation chunk size, sampling |
 | `training` | Optimizer, learning-rate schedule, GRPO loss (clipping, KL, aggregation), rewards, micro-batches, number of updates |
 | `vision` | Image size and pixel caps, fixed vision shapes |
@@ -59,16 +63,17 @@ logging settings belong in YAML.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `every_n_updates` | `0` (off) | Evaluate at step 0, every N optimizer updates and at the end |
+| `dataset_id` | `data.id` | Dataset to evaluate (VisualProbe keeps its held-out sets in separate repositories) |
 | `split` | `test` | Dataset split to evaluate |
 | `max_examples` | all | Evaluate only the first N examples |
 | `max_new_tokens` | `rollout.max_new_tokens` | Answer budget |
 | `prompt_length` | `rollout.prompt_length` | Prompt width; keep it fixed across runs you compare |
 | `output_dir` | `<checkpoint dir>/../heldout` | Scored generations and `summary.json` per evaluation |
 
-Evaluation uses greedy decoding and the Geo3K scorer. It runs on any number
-of hosts and is replayed, not rerun, when a resumed run reaches a step that
-already has a `summary.json` written with the same split, budget and prompt
-width. Point `output_dir` at shared storage (the gcsfuse mount or `gs://`), so
+Evaluation uses greedy decoding and the task's scorer (Geo3K or
+VisualProbe). It runs on any number of hosts and is replayed, not rerun, when
+a resumed run reaches a step that already has a `summary.json` written with
+the same dataset, split, budget and prompt width. Point `output_dir` at shared storage (the gcsfuse mount or `gs://`), so
 every host's generations land in one place and a restart finds the summary.
 
 ### performance
@@ -100,6 +105,19 @@ it saved.
 
 `debug_nonfinite` is a string (`'0'`, `'1'` or `lagged`); quote it in
 overrides: `--set "performance.debug_nonfinite='1'"`.
+
+### data.task: visualprobe
+
+[VisualProbe](https://huggingface.co/datasets/Mini-o3/VisualProbe_train)
+(Mini-o3) asks short questions about small details in large photos.
+`data.id` and `evaluation.dataset_id` are local downloads of the
+`Mini-o3/VisualProbe_*` dataset repositories; the split names the JSON file
+(`train` for VisualProbe_train, `val` for VisualProbe_Easy/Medium/Hard).
+Images are read at their stored resolution and the Qwen processor scales them
+under `vision.max_image_pixels`. The reward is a normalized exact match of the
+last `\boxed{}` against the short answer (lower case, no punctuation,
+apostrophes or articles); Mini-o3 grades with an LLM judge instead, so this is
+stricter.
 
 ### data.exclude_indices_file
 

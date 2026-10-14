@@ -1,0 +1,126 @@
+# Qwen3-VL-8B GRPO on VisualProbe (Mini-o3) at native resolution: images keep
+# their stored size up to 3168 x 3168 = 10,036,224 pixels (9,801 vision tokens);
+# larger ones (VisualProbe has up to 7360 x 4912) are downscaled to that area.
+# See docs/HIGH_RESOLUTION.md for the memory and throughput cost.
+#   VISUALPROBE_TRAIN_DIR=... VISUALPROBE_HARD_DIR=... \
+#   bash scripts/run_rl_vanilla.sh --config config/grpo/visualprobe-8b-native.yaml
+# Download the data with
+#   huggingface-cli download Mini-o3/VisualProbe_train --repo-type dataset --local-dir $VISUALPROBE_TRAIN_DIR
+#   huggingface-cli download Mini-o3/VisualProbe_Hard --repo-type dataset --local-dir $VISUALPROBE_HARD_DIR
+
+model:
+  path: ${MODEL_DIR}
+  size: 8b
+  # The XLA decoder materializes [batch, heads, 10k, 12k] attention scores
+  # (tens of GiB per layer at prefill); Splash keeps them O(sequence).
+  decoder_attention: splash-position-gqa-v1
+
+data:
+  id: ${VISUALPROBE_TRAIN_DIR}
+  split: train
+  task: visualprobe
+  train_epochs: 1
+  shuffle_seed: 0
+  replicate_prompts: false
+  system_prompt: You are a helpful assistant.
+
+rollout:
+  engine: vanilla
+  # 8 hosts x 1 prompt x 8 answers = 64 rollouts per update (Geo3K: 256).
+  prompts_per_process: 1
+  generations_per_prompt: 8
+  max_new_tokens: 2048
+  # Longest prompt: 9,801 image tokens + 95 text tokens (VisualProbe train).
+  prompt_length: 10240
+  cache_size: 12288
+  batch_size: 8
+  fsdp: true
+  temperature: 1.0
+  top_p: 1.0
+  top_k: null
+  dynamic_sampling_rounds: 1
+
+training:
+  iterations: 1
+  max_sequence_length: 12288
+  sequence_buckets: [11264, 12288]
+  learning_rate: 2.0e-6
+  lr_warmup_steps: 10
+  lr_schedule_updates_per_step: 1
+  weight_decay: 0.01
+  grad_clip: 1.0
+  clip_epsilon_low: 0.2
+  clip_epsilon_high: 0.28
+  clip_ratio_c: 3.0
+  advantage_epsilon: 1.0e-6
+  kl_coefficient: 0.0
+  loss_aggregation: token-mean
+  master_weights_dtype: float32
+  reward_alpha: 0.1
+  dapo_overlong_buffer_length: 512
+  dapo_overlong_buffer_penalty: 1.0
+  dapo_overlong_max_response_length: 2048
+  # One on-policy optimizer update per rollout of 8 prompts.
+  prompt_micro_batch_size: 8
+  # One 10k-token sequence with a 39k-patch vision tower per micro-step.
+  completion_micro_batch_size: 1
+  max_steps: 128
+
+vision:
+  max_image_size: 3168
+  max_image_pixels: 10036224
+  # One rollout chunk: 8 rows x 39,204 patches, plus the padding window.
+  forced_length: 313632
+  forced_windows: 9
+  forced_hw: 313632
+
+checkpoint:
+  directory: ${BUCKET_MOUNT}/qwen3vl-8b-visualprobe-native/checkpoints
+  every_n_steps: 16
+  disabled: false
+  max_to_keep: 2
+  resume_from: null
+  resume_step: null
+
+evaluation:
+  # Greedy VisualProbe-Hard (106 questions), same prompt width as training.
+  every_n_updates: 16
+  dataset_id: ${VISUALPROBE_HARD_DIR}
+  split: val
+  max_examples: null
+  max_new_tokens: 2048
+  prompt_length: 10240
+  output_dir: null
+
+logging:
+  sample_dump_directory: ${REMOTE_HOME}/qwen3vl-8b-visualprobe-native-samples
+  wandb_enabled: false
+  wandb_entropy_every_n_rollouts: 10
+  wandb_resume: allow
+  wandb_project: qwen3vl-8b-visualprobe
+  wandb_entity: null
+  wandb_mode: online
+  wandb_run_name: qwen3vl-8b-visualprobe-native
+  wandb_run_id: null
+
+runtime:
+  run_id: qwen3vl-8b-visualprobe-native
+  mesh_shape: [8, 4]
+  overfit: false
+
+performance:
+  logits_f32: true
+  gc: update
+  grad_sharding: param
+  kv_write: shared_cond
+  causal_mask: index
+  # One attention window per image: 39,204 patches rounded up to 128.
+  vision_window_max: 39296
+  # Every actor row pads to the 39,204-patch cap, so the update compiles one
+  # vision shape per sequence bucket instead of one per power of two.
+  actor_vision_min_patches: 39204
+  sort_micro_by_length: true
+  # One 8-row chunk per host: no grouped or continuous decode.
+  decode_group: 1
+  decode_cb_slots: 0
+  debug_nonfinite: '0'

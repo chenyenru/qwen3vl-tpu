@@ -65,6 +65,11 @@ ACTOR_VISION_PATCH_BUCKETS = (
     16384,
     32768,
     65536,
+    # Native-resolution rollout chunks: 8 rows x 39,204 patches at ~10M px.
+    # Buckets above a config's hard caps are never used.
+    131072,
+    262144,
+    524288,
 )
 # QWEN3VL_ACTOR_VISION_MIN_PATCHES=<n>: drop patch/hw buckets below n. Each new
 # (sequence bucket x vision bucket) pair costs a ~110 s XLA compile per
@@ -633,20 +638,25 @@ def load_model_stack(
     host_barrier(config, 'model_load_05_after_reference')
     show_hbm_usage()
   processor = load_processor(model_directory)
+  set_max_image_pixels(processor, config.max_image_pixels)
+  logger.info(
+      '[processor] image_size=%s max_image_pixels=%d dataset_task=%s',
+      processor.image_processor.size,
+      config.max_image_pixels,
+      config.dataset_task,
+  )
+  return model, reference_model, processor
+
+
+def set_max_image_pixels(processor: Any, max_pixels: int) -> None:
+  """Cap the processor's per-image area (vision.max_image_pixels)."""
   image_size = getattr(processor.image_processor, 'size', None)
   if not isinstance(image_size, dict):
     raise RuntimeError(
         'Qwen image processor must expose a mutable size mapping.'
     )
-  image_size['longest_edge'] = config.max_image_pixels
-  processor.image_processor.max_pixels = config.max_image_pixels
-  logger.info(
-      '[processor] image_size=%s max_image_pixels=%d dataset_task=%s',
-      image_size,
-      config.max_image_pixels,
-      config.dataset_task,
-  )
-  return model, reference_model, processor
+  image_size['longest_edge'] = max_pixels
+  processor.image_processor.max_pixels = max_pixels
 
 
 def build_rollout_engine(

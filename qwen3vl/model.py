@@ -1496,6 +1496,7 @@ class Qwen3VL(BackendMappingMixin, nnx.Module):
       ).with_batch_dim(
           bsz,
           row_token_counts=vision_precomputed.row_token_counts,
+          max_row_tokens=input_tokens.shape[1],
       )
       # Inject vision tokens at <|image_pad|> positions
       visual_mask = input_tokens == jnp.int32(image_pad_id)

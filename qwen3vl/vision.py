@@ -403,6 +403,7 @@ class VisionEmbeddings:
       self,
       batch: int,
       row_token_counts: jax.Array | None = None,
+      max_row_tokens: int | None = None,
   ) -> "VisionEmbeddings":
     """Pack concatenated vision features into their owning text rows.
 
@@ -417,6 +418,11 @@ class VisionEmbeddings:
     is repeated across the global batch; FSDP materializes only the local row
     shard from the process-local vision replica.  Crucially, distinct owners
     within that local block retain separate feature slices.
+
+    ``max_row_tokens`` (the text width) bounds every row's vision tokens, so
+    each packed row needs only that many slots instead of the whole flat
+    sequence: 8 rows of 9,801-token images would otherwise pack to
+    [8, 78,408, hidden] for each of the four feature tensors.
     """
     if self.tokens.ndim == 3:
       if self.tokens.shape[0] != batch:
@@ -450,12 +456,13 @@ class VisionEmbeddings:
         raise ValueError(
             f'Unbatched vision features must be rank 2, got {feat.shape}.'
         )
-      width = feat.shape[0]
+      total = feat.shape[0]
+      width = total if max_row_tokens is None else min(total, max_row_tokens)
       offsets = jnp.cumsum(counts, dtype=jnp.int32) - counts
       within_row = jnp.arange(width, dtype=jnp.int32)
       indices = offsets[:, None] + within_row[None, :]
       valid = within_row[None, :] < counts[:, None]
-      safe_indices = jnp.clip(indices, 0, max(width - 1, 0))
+      safe_indices = jnp.clip(indices, 0, max(total - 1, 0))
       packed = feat[safe_indices]
       packed = jnp.where(valid[..., None], packed, jnp.zeros_like(packed))
       repeats = batch // owner_batch

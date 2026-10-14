@@ -383,7 +383,7 @@ def main(argv: Sequence[str] | None = None):
   sampling_manifest = data_lib.dataset_sampling_manifest(
       CONFIG, process_count=jax.process_count()
   )
-  if CONFIG.dataset_task == 'geo3k':
+  if CONFIG.dataset_task in data_lib.EPOCH_TASKS:
     # The manifest counts NUM_PROMPTS-sized prompt batches; dynamic sampling
     # draws DYNAMIC_SAMPLING_ROUNDS of them per rollout.
     epoch_updates = (
@@ -392,7 +392,7 @@ def main(argv: Sequence[str] | None = None):
         * optimizer_updates_per_outer_step
     )
     if MAX_STEPS > epoch_updates:
-      raise ValueError(f'Geo3K max_steps={MAX_STEPS} exceeds finite epoch schedule {epoch_updates}')
+      raise ValueError(f'{CONFIG.dataset_task} max_steps={MAX_STEPS} exceeds finite epoch schedule {epoch_updates}')
     # A short final epoch batch is padded with zero-weight copies, which the
     # loss does not mask; stop before it.
     if sampling_manifest['prompt_dataset_target_padding_samples']:
@@ -404,11 +404,11 @@ def main(argv: Sequence[str] | None = None):
       )
       if MAX_STEPS > full_batch_updates:
         raise ValueError(
-            f'Geo3K max_steps={MAX_STEPS} reaches the padded final prompt '
+            f'{CONFIG.dataset_task} max_steps={MAX_STEPS} reaches the padded final prompt '
             f'batch (last full-batch update {full_batch_updates}); raise '
             'data.train_epochs or lower training.max_steps'
         )
-    logger.info('[geo3k] epoch_target_updates=%d requested_updates=%d', epoch_updates, MAX_STEPS)
+    logger.info('[%s] epoch_target_updates=%d requested_updates=%d', CONFIG.dataset_task, epoch_updates, MAX_STEPS)
   logger.info(
       '[preload] proc=%d local_devices=%s',
       jax.process_index(),
@@ -969,7 +969,7 @@ def main(argv: Sequence[str] | None = None):
       chunks.append({'micro_chunks': micro_chunks})
 
     if (
-        CONFIG.dataset_task == 'geo3k'
+        CONFIG.dataset_task in data_lib.EPOCH_TASKS
         and CONFIG.forced_vision_length is not None
     ):
       flat_micros = [
@@ -979,14 +979,20 @@ def main(argv: Sequence[str] | None = None):
       runtime_lib.block_until_ready([
           micro['encoded'].positions for micro in flat_micros
       ])
+      # Every row owns one image, so a row's patches never exceed the
+      # per-image cap; capping there keeps a large image from padding up to
+      # the next power-of-two bucket (39,204 patches would pad to 65,536).
+      row_vision_cap = min(
+          CONFIG.forced_vision_length, CONFIG.max_image_patches
+      )
       vision_targets = (
           runtime_lib.resolve_process_actor_vision_targets(
               [micro['encoded'] for micro in flat_micros],
               config=CONFIG,
               phase=f'actor_vision_shapes_{step}',
-              max_patches=CONFIG.forced_vision_length,
+              max_patches=row_vision_cap,
               max_windows=CONFIG.forced_vision_windows,
-              max_hw=CONFIG.forced_vision_hw,
+              max_hw=min(CONFIG.forced_vision_hw, CONFIG.max_image_patches),
               spatial_merge_size=config.vision_config.spatial_merge_size,
           )
       )

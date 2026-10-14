@@ -114,7 +114,7 @@ def test_performance_and_evaluation_round_trip_through_env(recipe):
 @pytest.mark.parametrize('group,values,match', [
     ('performance', {'kv_write': 'fast'}, 'performance.kv_write'),
     ('performance', {'decode_cb_slots': -1}, 'decode_cb_slots'),
-    ('evaluation', {'every_n_updates': 4}, 'geo3k only'),
+    ('evaluation', {'every_n_updates': 4}, 'implemented for geo3k and visualprobe'),
 ])
 def test_invalid_settings_are_rejected(group, values, match):
   with pytest.raises(ValueError, match=match):

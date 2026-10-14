@@ -54,6 +54,7 @@ def _import_identity(repo: Path, dataset_task: str) -> dict[str, Any]:
   task_modules = {
       'chartqa': 'qwen3vl.reward_fn.chartqa',
       'geo3k': 'qwen3vl.reward_fn.geo3k',
+      'visualprobe': 'qwen3vl.reward_fn.visualprobe',
   }
   module_names = (
       'datasets',
@@ -364,7 +365,7 @@ def parser() -> argparse.ArgumentParser:
   result.add_argument('--dataset-id')
   result.add_argument('--dataset-split')
   result.add_argument(
-      '--dataset-task', choices=('chartqa', 'geo3k')
+      '--dataset-task', choices=('chartqa', 'geo3k', 'visualprobe')
   )
   result.add_argument('--dataset-cache', type=Path)
   result.add_argument('--process-count', type=int)

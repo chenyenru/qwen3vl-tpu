@@ -8,6 +8,7 @@ from io import BytesIO
 import json
 import logging
 import os
+from pathlib import Path, PurePosixPath
 import re
 from typing import Any, Sequence
 
@@ -22,6 +23,7 @@ from qwen3vl import model as model_lib
 from qwen3vl.grpo.config import TrainerConfig
 from qwen3vl.reward_fn import chartqa as chartqa_reward
 from qwen3vl.reward_fn import geo3k as geo3k_reward
+from qwen3vl.reward_fn import visualprobe as visualprobe_reward
 from qwen3vl.utils import EncodedBatch, encode_batch
 from qwen3vl.utils import normalize_image_rows
 
@@ -35,6 +37,8 @@ EPOCH_SAMPLING_SEMANTICS = (
     'rollout-major-global-epoch-shuffle-final-batch-padding-v1'
 )
 _IMAGE_MARKER_RE = re.compile(r'^\s*<image>\s*', flags=re.IGNORECASE)
+# Tasks scheduled as exact epochs of one-image rows (EpochDataSource).
+EPOCH_TASKS = ('geo3k', 'visualprobe')
 
 DATASET_RESUME_FIELDS = (
     'dataset_id',
@@ -118,6 +122,72 @@ class PrepareGeo3K(grain.MapTransform):
     return prepared
 
 
+class PrepareVisualProbe(grain.MapTransform):
+  """Decode one VisualProbe row at its stored resolution.
+
+  The image is not resized here: the Qwen processor scales it under
+  ``vision.max_image_pixels`` (aspect ratio kept, sides multiples of 32).
+  """
+
+  def map(self, element: dict[str, Any]) -> dict[str, Any]:
+    with Image.open(element['image_path']) as image:
+      decoded = image.convert('RGB')
+    prepared = {
+        'image': decoded,
+        'question': (
+            _IMAGE_MARKER_RE.sub('', str(element['problem']), count=1).strip()
+            + ' ' + visualprobe_reward.INSTRUCTION
+        ),
+        'label': [str(element['solution'])],
+        'id': element.get('doc_id'),
+    }
+    for key in ('sample_weight', 'source_index', 'epoch'):
+      if key in element:
+        prepared[key] = element[key]
+    return prepared
+
+
+def load_visualprobe_rows(
+    dataset_dir: str, split: str
+) -> tuple[list[dict[str, Any]], str]:
+  """Read ``<dataset_dir>/<split>.json`` from a local VisualProbe download.
+
+  Each Mini-o3/VisualProbe_* repository stores ``<split>.json`` beside a
+  ``data/`` image folder, and records image paths as
+  ``<repository>/data/<file>``; the first component is replaced by
+  ``dataset_dir``, so the download directory may have any name. Images are
+  opened lazily. Returns the rows and a ``json-sha256:`` selection label.
+  """
+  root = Path(dataset_dir)
+  if not root.is_dir():
+    raise ValueError(
+        f'VisualProbe data.id must be a local directory; got {dataset_dir!r}. '
+        'Download it with huggingface-cli download Mini-o3/VisualProbe_train '
+        '--repo-type dataset --local-dir <dir>.'
+    )
+  path = root / f'{split}.json'
+  payload = path.read_bytes()
+  rows = []
+  for index, record in enumerate(json.loads(payload)):
+    images = record['images']
+    if len(images) != 1:
+      raise ValueError(
+          f'{path} row {index} has {len(images)} images; VisualProbe '
+          'training requires one image per problem'
+      )
+    relative = PurePosixPath(images[0])
+    if relative.is_absolute() or len(relative.parts) < 2:
+      raise ValueError(f'{path} row {index} has image path {images[0]!r}')
+    rows.append({
+        'image_path': str(root.joinpath(*relative.parts[1:])),
+        'problem': str(record['problem']),
+        'solution': str(record['solution']),
+        'doc_id': record.get('doc_id'),
+    })
+  digest = hashlib.sha256(payload).hexdigest()
+  return rows, f'json-sha256:{digest}'
+
+
 def _load_hf_dataset(dataset_id: str, split: str) -> datasets.Dataset:
   """Load either a Hub dataset or a local ``save_to_disk`` artifact."""
   is_saved_to_disk = os.path.isdir(dataset_id) and any(
@@ -174,6 +244,27 @@ def load_geo3k_train_rows(
       len(excluded), len(hf_ds), path, digest[:16],
   )
   return hf_ds.select(kept), len(hf_ds), f'exclude-indices-sha256:{digest}'
+
+
+def load_epoch_rows(config: TrainerConfig) -> tuple[Any, int, str]:
+  """Load the training rows of an epoch-scheduled task (EPOCH_TASKS)."""
+  if config.dataset_task == 'visualprobe':
+    rows, selection = load_visualprobe_rows(
+        config.dataset_id, config.dataset_split
+    )
+    return rows, len(rows), selection
+  return load_geo3k_train_rows(config)
+
+
+def prepare_epoch_row(task: str) -> grain.MapTransform:
+  return PrepareVisualProbe() if task == 'visualprobe' else PrepareGeo3K()
+
+
+def epoch_scorer_semantics(task: str) -> tuple[str, str]:
+  """Return the manifest's (reward types, scorer semantics) for a task."""
+  if task == 'visualprobe':
+    return 'normalized-exact-boxed', visualprobe_reward.SCORER_SEMANTICS
+  return 'mathruler-boxed', 'verl-geo3k-mathruler-boxed-format-v1'
 
 
 def epoch_schedule_counts(
@@ -291,8 +382,8 @@ def dataset_sampling_manifest(
 ) -> dict[str, Any]:
   """Return all fields required to reproduce prompt order after resume."""
   replicated = config.overfit or config.replicate_prompts or process_count == 1
-  if config.dataset_task == 'geo3k':
-    rows, source_rows, selection = load_geo3k_train_rows(config)
+  if config.dataset_task in EPOCH_TASKS:
+    rows, source_rows, selection = load_epoch_rows(config)
     num_records = len(rows)
     counts = epoch_schedule_counts(
         num_records=num_records,
@@ -302,8 +393,9 @@ def dataset_sampling_manifest(
         replicated=replicated,
     )
     selected_rows = num_records
-    reward_types = 'mathruler-boxed'
-    scorer_semantics = 'verl-geo3k-mathruler-boxed-format-v1'
+    reward_types, scorer_semantics = epoch_scorer_semantics(
+        config.dataset_task
+    )
     image_semantics = 'processor-aspect-ratio-area-cap-v1'
     target_real_samples = counts['real_samples']
     target_global_batch = counts['global_batch']
@@ -370,8 +462,8 @@ def dataset_sampling_manifest(
 
 def create_dataset(config: TrainerConfig) -> grain.DataLoader:
   """Create a deterministic prompt stream for the selected dataset task."""
-  if config.dataset_task == 'geo3k':
-    hf_ds, _, _ = load_geo3k_train_rows(config)
+  if config.dataset_task in EPOCH_TASKS:
+    hf_ds, _, _ = load_epoch_rows(config)
     replicated = (
         config.overfit or config.replicate_prompts or jax.process_count() == 1
     )
@@ -416,7 +508,7 @@ def create_dataset(config: TrainerConfig) -> grain.DataLoader:
             shard_options=grain.NoSharding(),
             shuffle=False,
         ),
-        operations=[PrepareGeo3K()],
+        operations=[prepare_epoch_row(config.dataset_task)],
         worker_count=0,
     )
 
@@ -497,6 +589,10 @@ def score_completions(
     raw_accuracy, raw_format = geo3k_reward.score(
         completions, labels, single_boxed=geo3k_single_boxed
     )
+    raw_answer_rewards = np.asarray(raw_accuracy, dtype=np.float32)
+    raw_format_rewards = np.asarray(raw_format, dtype=np.float32)
+  elif dataset_task == 'visualprobe':
+    raw_accuracy, raw_format = visualprobe_reward.score(completions, labels)
     raw_answer_rewards = np.asarray(raw_accuracy, dtype=np.float32)
     raw_format_rewards = np.asarray(raw_format, dtype=np.float32)
   elif dataset_task == 'chartqa':

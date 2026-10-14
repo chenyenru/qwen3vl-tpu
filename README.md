@@ -75,6 +75,7 @@ a bucket in the same region mounted on every worker, and SSH to every worker.
 - [Running GRPO](docs/03-grpo.md)
 - [Trainer configuration](docs/CONFIGURATION.md)
 - [Optimization guide](docs/OPTIMIZATION.md)
+- [High-resolution images (up to ~10 megapixels)](docs/HIGH_RESOLUTION.md)
 
 ## How it fits together
 
@@ -83,7 +84,7 @@ qwen3vl/
   model.py, vision.py, params.py   Qwen3-VL in JAX/Flax NNX, safetensors loader
   sampler.py                       decode loop (KV cache, continuous batching)
   rollout/                         rollout engine used by the trainer
-  reward_fn/                       task rewards (geo3k.py, chartqa.py)
+  reward_fn/                       task rewards (geo3k.py, visualprobe.py, chartqa.py)
   grpo/
     config.py                      typed YAML config
     data.py                        datasets, prompts, epoch schedule, scoring
@@ -91,7 +92,8 @@ qwen3vl/
     training.py                    loss, optimizer, gradient accumulation
     runtime.py                     multi-host helpers, chunked generation
     heldout_eval.py                held-out evaluation during training
-config/grpo/                       base.yaml (small ChartQA smoke), geo3k-8b.yaml
+config/grpo/                       base.yaml (small ChartQA smoke), geo3k-8b.yaml,
+                                   visualprobe-8b-{native,1024}.yaml
 config/geo3k/                      Geo3K question filter
 scripts/                           setup, staging, launch, preflight
 tests/                             CPU tests
@@ -112,7 +114,9 @@ multi-host.
 2. In `qwen3vl/grpo/data.py`:
    - add a `Prepare<Task>` transform that yields `image`, `question` and
      `label`;
-   - add a branch in `create_dataset`;
+   - add a branch in `create_dataset`, or, for one image per question and
+     exact epochs, add the task to `EPOCH_TASKS` and to `load_epoch_rows`
+     and `prepare_epoch_row` (as `visualprobe` does);
    - add a branch in `score_completions`.
 3. Add the task name to the allow-list in `TrainerConfig.validate`
    (`qwen3vl/grpo/config.py`) and to `--dataset-task` in
