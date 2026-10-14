@@ -122,6 +122,20 @@ the padding window: 2 windows instead of 9), and the processor runs once per
 prompt in the rollout. Warm native prefill: 135 s → 29.4 s per host (all 8
 hosts 29.2–29.7 s).
 
+Rerunning both smoke runs with it on (commit 95e5b02, same data and
+overrides):
+
+| Warm rollout step (rank 0) | Before | With `prefill_once` |
+| --- | --- | --- |
+| Native, 8 rows per host | 139 s (prefill 128 s) | 34 s (prefill 28.5 s) |
+| 1024², 32 rows per host | 31 s (prefill 15.0 s) | 11.6 s (prefill 2.6 s) |
+| Trainer start to exit, native / 1024² | 36.6 / 13.2 min | 33.2 / 13.5 min |
+
+Both exited 0 on 8/8 hosts. Every group's 8 answers were distinct; peak
+HBM was unchanged (53.4 and 80.2 GiB). The held-out chunks hold distinct
+questions, so evaluation is unaffected. Most of the remaining wall time in
+these short runs is compilation and the two held-out evaluations.
+
 It changes only floating-point rounding. Against the per-row path, on all 8
 hosts, prefill-once gives the same first sampled token in 64 of 64 rows and
 first-token log-probabilities within 0.043. Its K/V caches differ by 1–11%
