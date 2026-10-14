@@ -122,6 +122,9 @@ performance:
   # Encode and prefill each prompt's image once for its 8 generations
   # (8 rows -> 1 image, 9 vision attention windows -> 2).
   prefill_once: true
+  # Splash blocks for the per-image vision attention: 0.043 s instead of
+  # 0.47 s per 39k-patch window and layer on v5p (scripts/bench_vision_splash.py).
+  vision_splash_blocks: '1024,1024,512'
   sort_micro_by_length: true
   # One 8-row chunk per host: no grouped or continuous decode.
   decode_group: 1

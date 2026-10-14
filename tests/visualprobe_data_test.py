@@ -150,6 +150,16 @@ def test_config_patch_cap_and_window_validation(tmp_path):
     })
 
 
+def test_vision_splash_blocks_are_validated(tmp_path):
+  config = config_lib.TrainerConfig.from_dict({
+      'performance': {'vision_splash_blocks': '1024,1024,512'}})
+  assert config.to_legacy_env()['QWEN3VL_VISION_SPLASH_BLOCKS'] == '1024,1024,512'
+  for bad in ('1024,1024', '1000,1024,512', '512,512,1024', 'big'):
+    with pytest.raises(ValueError, match='vision_splash_blocks'):
+      config_lib.TrainerConfig.from_dict(
+          {'performance': {'vision_splash_blocks': bad}})
+
+
 def test_eval_dataset_round_trips_through_the_launcher_environment(tmp_path):
   config = config_lib.TrainerConfig.from_dict({
       'data': {'id': str(tmp_path), 'task': 'visualprobe'},

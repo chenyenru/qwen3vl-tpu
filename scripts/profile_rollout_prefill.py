@@ -13,6 +13,9 @@ prompt: performance.prefill_once) and reports how far their first sampled
 tokens, first-token log-probabilities and KV caches (real prompt positions,
 relative RMS) differ. As a yardstick it also reruns the per-row path with one
 extra, empty vision padding window, which changes only bf16 rounding.
+``--compare-vision BLOCKS`` (prefill once) compares the full padding window,
+skipping it, and skipping it with Splash blocks BLOCKS
+('block_q,block_kv,block_kv_compute') in the rollout's vision attention.
 
 Run on every worker together (it initializes distributed JAX like the trainer;
 each host then works alone):
@@ -57,6 +60,7 @@ def _parse():
   parser.add_argument('--repeats', type=int, default=3)
   parser.add_argument('--trace-dir', default=None)
   parser.add_argument('--compare', action='store_true')
+  parser.add_argument('--compare-vision', default=None, metavar='BLOCKS')
   return parser.parse_args()
 
 
@@ -107,35 +111,57 @@ def main():
       prompts, rollout_config, images,
       rollout.row_seeds(0, generations), caps)
 
-  def encode_vision(params, pixels, grid):
+  def encode_vision_fn(params, pixels, grid):
     return nnx.merge(sampler._model_graphdef, params).encode_vision(  # pylint: disable=protected-access
         pixels, grid).tokens
 
-  encode_vision = jax.jit(encode_vision)
   mesh_context = lambda: (
       jax.set_mesh(sampler._prefill_mesh)  # pylint: disable=protected-access
       if sampler._prefill_mesh is not None  # pylint: disable=protected-access
       else contextlib.nullcontext())
 
-  modes = ((False, True, 'padded') if args.compare
-           else (sampler_lib.PREFILL_ONCE,))
+  current = dict(prefill_once=sampler_lib.PREFILL_ONCE,
+                 skip=vision_lib.SKIP_PADDING_WINDOW,
+                 blocks=vision_lib.VISION_SPLASH_BLOCKS, padded=False)
+  if args.compare:
+    variants = [dict(current, name='per_row', prefill_once=False),
+                dict(current, name='prefill_once', prefill_once=True),
+                dict(current, name='extra_padding_window', prefill_once=False,
+                     padded=True)]
+  elif args.compare_vision:
+    once = dict(current, prefill_once=True)
+    variants = [dict(once, name='padding_window', skip=False, blocks=None),
+                dict(once, name='skip', skip=True, blocks=None),
+                dict(once, name='skip_blocks', skip=True,
+                     blocks=vision_lib.parse_splash_blocks(args.compare_vision))]
+  else:
+    variants = [dict(current, name='current')]
   padded_kwargs = dict(
       kwargs, forced_vision_length=caps[0] + config.max_image_patches,
       forced_vision_windows=caps[1] + 1,
       forced_vision_hw=caps[2] + config.max_image_patches)
   results, finals = [], {}
-  for prefill_once, repeat in (
-      (mode, repeat) for mode in modes for repeat in range(args.repeats)):
-    if prefill_once == 'padded' and repeat < args.repeats - 1:
+  for variant, repeat in (
+      (variant, repeat) for variant in variants
+      for repeat in range(args.repeats)):
+    if variant['padded'] and repeat < args.repeats - 1:
       continue
-    sampler_lib.PREFILL_ONCE = prefill_once is True
+    if repeat == 0 or variant['padded']:
+      # Module switches are read while tracing: retrace for every variant.
+      sampler_lib.PREFILL_ONCE = variant['prefill_once']
+      vision_lib.SKIP_PADDING_WINDOW = variant['skip']
+      vision_lib.VISION_SPLASH_BLOCKS = variant['blocks']
+      jax.clear_caches()
+      sampler._compiled_prefill_model_fn = jax.jit(sampler._prefill_model_fn)  # pylint: disable=protected-access
+      encode_vision = jax.jit(encode_vision_fn)
+    name = variant['name']
     # Component timings follow the path the sampler takes: with prefill_once
     # one copy of the prompt and its image under the scaled vision target.
     rows = 1 if sampler_lib.PREFILL_ONCE else generations
     target = (sampler_lib._scale_vision_target(caps, 1, generations)  # pylint: disable=protected-access
               if sampler_lib.PREFILL_ONCE else caps)
     tracing = (args.trace_dir and rank == 0 and repeat == args.repeats - 1
-               and prefill_once == (True if args.compare else modes[-1]))
+               and variant is variants[-1] and not variant['padded'])
     if tracing:
       jax.profiler.start_trace(args.trace_dir)
     started = time.perf_counter()
@@ -159,7 +185,7 @@ def main():
 
     started = time.perf_counter()
     pending = sampler._start_generation(  # pylint: disable=protected-access
-        **(padded_kwargs if prefill_once == 'padded' else kwargs))
+        **(padded_kwargs if variant['padded'] else kwargs))
     _block((pending['state'].token_buffer, pending['state'].cache))
     start_generation_sec = time.perf_counter() - started
     if tracing:
@@ -167,7 +193,7 @@ def main():
     hbm = max((d.memory_stats() or {}).get('peak_bytes_in_use', 0)
               for d in jax.local_devices()) / 2**30
     results.append(dict(
-        prefill_once=prefill_once, repeat=repeat,
+        variant=name, repeat=repeat,
         host_encode_sec=round(host_sec, 2),
         vision_tower_sec=round(vision_sec, 2),
         start_generation_sec=round(start_generation_sec, 2),
@@ -175,12 +201,13 @@ def main():
     print('PREFILL_PROFILE ' + json.dumps(dict(rank=rank, **results[-1])),
           flush=True)
     if repeat == args.repeats - 1:
-      finals[prefill_once] = pending
+      finals[name] = pending
     del pending
   comparison = None
-  if args.compare:
-    valid = np.asarray(finals[False]['batch'].input_mask, bool)
-    seq_len = finals[False]['seq_len']
+  if len(variants) > 1:
+    base = finals[variants[0]['name']]
+    valid = np.asarray(base['batch'].input_mask, bool)
+    seq_len = base['seq_len']
     layers = [0, model_config.num_layers // 2, model_config.num_layers - 1]
 
     def compare(base, other):
@@ -206,9 +233,9 @@ def main():
               np.asarray(base.cache['layer_0']['end_index']),
               np.asarray(other.cache['layer_0']['end_index']))))
 
-    comparison = dict(
-        prefill_once=compare(finals[False], finals[True]),
-        extra_padding_window=compare(finals[False], finals['padded']))
+    comparison = {
+        variant['name']: compare(base, finals[variant['name']])
+        for variant in variants[1:]}
     print('PREFILL_COMPARE ' + json.dumps(dict(rank=rank, **comparison)),
           flush=True)
   print('PREFILL_PROFILE_DONE ' + json.dumps(dict(

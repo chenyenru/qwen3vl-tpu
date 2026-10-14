@@ -108,6 +108,8 @@ performance:
   vision_window_max: 4096
   actor_vision_min_patches: 4096
   prefill_once: true
+  # 1.1 ms instead of 5.1 ms per 4,096-patch window and layer on v5p.
+  vision_splash_blocks: '1024,1024,512'
   sort_micro_by_length: true
   decode_group: 2
   decode_cb_slots: 32
