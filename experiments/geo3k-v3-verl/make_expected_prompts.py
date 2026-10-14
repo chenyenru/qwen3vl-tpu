@@ -6,8 +6,8 @@ For the 1,532 distinct training questions in train-order.json and the 601
 test problems: the prompt exactly as the TPU trainer built it (PrepareGeo3K,
 chat template, Qwen processor capped at 262,144 pixels), as token count, image
 grid and the SHA-256 of the token ids; for the first 32 training questions (in
-training order) and test problems also the per-dimension mean of the image's
-pixel values. check_prompts.py compares verl's prompts against this file.
+training order) and test problems also a pixel fingerprint (pixel_fingerprint).
+check_prompts.py compares verl's prompts against this file.
 """
 
 import hashlib
@@ -15,12 +15,7 @@ import json
 from pathlib import Path
 import sys
 
-import datasets
 import numpy as np
-
-from qwen3vl.grpo import data
-from qwen3vl.grpo import runtime
-from qwen3vl.utils import load_processor
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -31,6 +26,7 @@ PIXEL_PROFILES = 32
 
 
 def prompt_record(processor, example, split, index, profile=False):
+  from qwen3vl.grpo import data  # pylint: disable=import-outside-toplevel
   item = data.PrepareGeo3K().map(example)
   text = data.apply_chat_template(processor, item['question'], prepare_data.SYSTEM_PROMPT)
   out = processor(text=[text], images=[item['image']], return_tensors=None)
@@ -41,12 +37,25 @@ def prompt_record(processor, example, split, index, profile=False):
       'ids_sha256': hashlib.sha256(json.dumps(ids).encode()).hexdigest(),
   }
   if profile:
-    pixels = np.asarray(out['pixel_values'], np.float64)
-    record['pixel_profile'] = [round(float(v), 5) for v in pixels.mean(axis=0)]
+    record.update(pixel_fingerprint(out['pixel_values']))
   return record, ids
 
 
+def pixel_fingerprint(pixel_values):
+  """Mean over patches per dimension, and mean and RMS per patch (in order)."""
+  pixels = np.asarray(pixel_values, np.float64)
+  return {name: [round(float(v), 7) for v in values] for name, values in (
+      ('pixel_profile', pixels.mean(axis=0)),
+      ('patch_mean', pixels.mean(axis=1)),
+      ('patch_rms', np.sqrt((pixels ** 2).mean(axis=1))))}
+
+
 def main():
+  # The TPU stack is imported here so check_prompts.py can use pixel_fingerprint.
+  import datasets  # pylint: disable=import-outside-toplevel
+  from qwen3vl.grpo import runtime  # pylint: disable=import-outside-toplevel
+  from qwen3vl.utils import load_processor  # pylint: disable=import-outside-toplevel
+
   processor = load_processor(sys.argv[1])
   runtime.set_max_image_pixels(processor, prepare_data.MAX_PIXELS)
   order = json.loads((HERE / 'train-order.json').read_text())
