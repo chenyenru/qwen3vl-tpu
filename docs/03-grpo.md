@@ -28,6 +28,37 @@ On a v5p-64 the recipe takes about 77 s per optimizer update, including the
 held-out evaluation every 16 updates. The 384 updates take about 8 hours.
 [README](../README.md) shows the expected held-out accuracy.
 
+### What a run looks like
+
+Curves from the reference run (the same settings, on a v5p-64). The
+per-update training curves are noisy; the bold lines are 16-update moving
+averages.
+
+![Held-out accuracy on the 601 Geo3K test problems](images/geo3k-v3-heldout.svg)
+
+![Training reward and training answer accuracy](images/geo3k-v3-train-reward.svg)
+
+![Mean answer length of training rollouts](images/geo3k-v3-length.svg)
+
+- **Held-out accuracy** goes from 350 of 601 (the base model) to 422 after 4
+  passes over the training questions, then fluctuates between 427 and 453.
+  It ends at 442 after 8 passes. One eval's standard error is about ±12, so
+  differences between neighboring points are mostly noise.
+- **Training reward** starts near zero. About a quarter of the base model's
+  answers run into the 4,096-token cap and get the overlong penalty. It
+  climbs to about 0.57 as answers stop being cut off. Training answer
+  accuracy rises from 0.33 to 0.63; its reward requires exactly one
+  `\boxed{}`, so it reads lower than the held-out score.
+- **Mean answer length** falls from about 2,050 to about 600 tokens during
+  the first pass, as truncation drops from 26% to near 0. It then grows
+  slowly back to 1,000–1,500 tokens as the model writes longer correct
+  solutions.
+
+If held-out extraction failures climb instead of falling, or answer length
+keeps shrinking while held-out accuracy drops, stop and check the reward
+setup. Those were the signs of the collapse described in
+[OPTIMIZATION.md](OPTIMIZATION.md#batch-size-learning-rate-and-reward).
+
 ### Smaller slices
 
 The recipe uses 32 prompts × 8 answers per update. Keep that product when you

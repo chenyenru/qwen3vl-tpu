@@ -25,9 +25,13 @@ Held-out accuracy is greedy decoding with a 4,096-token answer budget on all
 | 368 (best) | 7.7 | 453 / 601 | 75.4% |
 | 384 (final) | 8 | 442 / 601 | 73.5% |
 
+![Held-out accuracy on the 601 Geo3K test problems](docs/images/geo3k-v3-heldout.svg)
+
 After about 5 passes, scores fluctuate between 427 and 453; one eval's standard
 error is about ±12. The final answers had no truncations and no extraction
-failures.
+failures. To run it yourself, follow the quickstart below and
+[docs/03-grpo.md](docs/03-grpo.md#geo3k-the-reference-recipe), which also
+shows the training reward and answer-length curves to expect.
 
 The recipe:
 - 256 answers per optimizer update (32 prompts × 8), one on-policy update per

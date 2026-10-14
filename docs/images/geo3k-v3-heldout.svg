@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 380" width="760" height="380" font-family="Helvetica, Arial, sans-serif">
+<rect width="760" height="380" fill="#ffffff"/>
+<text x="70" y="22" font-size="16" font-weight="bold" fill="#1f2433">Held-out accuracy (Geo3K test, 601 problems)</text>
+<text x="70" y="38" font-size="12" fill="#5b6275">Greedy decoding, 4,096-token budget; Qwen3-VL-8B-Instruct, config/grpo/geo3k-8b.yaml on a v5p-64</text>
+<line x1="70" x2="736" y1="300.8" y2="300.8" stroke="#e3e6ee"/>
+<text x="62" y="304.8" font-size="11" text-anchor="end" fill="#5b6275">340</text>
+<line x1="70" x2="736" y1="258.3" y2="258.3" stroke="#e3e6ee"/>
+<text x="62" y="262.3" font-size="11" text-anchor="end" fill="#5b6275">360</text>
+<line x1="70" x2="736" y1="215.8" y2="215.8" stroke="#e3e6ee"/>
+<text x="62" y="219.8" font-size="11" text-anchor="end" fill="#5b6275">380</text>
+<line x1="70" x2="736" y1="173.4" y2="173.4" stroke="#e3e6ee"/>
+<text x="62" y="177.4" font-size="11" text-anchor="end" fill="#5b6275">400</text>
+<line x1="70" x2="736" y1="130.9" y2="130.9" stroke="#e3e6ee"/>
+<text x="62" y="134.9" font-size="11" text-anchor="end" fill="#5b6275">420</text>
+<line x1="70" x2="736" y1="88.5" y2="88.5" stroke="#e3e6ee"/>
+<text x="62" y="92.5" font-size="11" text-anchor="end" fill="#5b6275">440</text>
+<line x1="70" x2="736" y1="46.0" y2="46.0" stroke="#e3e6ee"/>
+<text x="62" y="50.0" font-size="11" text-anchor="end" fill="#5b6275">460</text>
+<line x1="70.0" x2="70.0" y1="322" y2="326" stroke="#5b6275"/>
+<text x="70.0" y="339" font-size="11" text-anchor="middle" fill="#5b6275">0</text>
+<text x="70.0" y="353" font-size="10" text-anchor="middle" fill="#5b6275">0 passes</text>
+<line x1="153.2" x2="153.2" y1="322" y2="326" stroke="#5b6275"/>
+<text x="153.2" y="339" font-size="11" text-anchor="middle" fill="#5b6275">48</text>
+<text x="153.2" y="353" font-size="10" text-anchor="middle" fill="#5b6275">1 pass</text>
+<line x1="236.5" x2="236.5" y1="322" y2="326" stroke="#5b6275"/>
+<text x="236.5" y="339" font-size="11" text-anchor="middle" fill="#5b6275">96</text>
+<text x="236.5" y="353" font-size="10" text-anchor="middle" fill="#5b6275">2 passes</text>
+<line x1="319.8" x2="319.8" y1="322" y2="326" stroke="#5b6275"/>
+<text x="319.8" y="339" font-size="11" text-anchor="middle" fill="#5b6275">144</text>
+<text x="319.8" y="353" font-size="10" text-anchor="middle" fill="#5b6275">3 passes</text>
+<line x1="403.0" x2="403.0" y1="322" y2="326" stroke="#5b6275"/>
+<text x="403.0" y="339" font-size="11" text-anchor="middle" fill="#5b6275">192</text>
+<text x="403.0" y="353" font-size="10" text-anchor="middle" fill="#5b6275">4 passes</text>
+<line x1="486.2" x2="486.2" y1="322" y2="326" stroke="#5b6275"/>
+<text x="486.2" y="339" font-size="11" text-anchor="middle" fill="#5b6275">240</text>
+<text x="486.2" y="353" font-size="10" text-anchor="middle" fill="#5b6275">5 passes</text>
+<line x1="569.5" x2="569.5" y1="322" y2="326" stroke="#5b6275"/>
+<text x="569.5" y="339" font-size="11" text-anchor="middle" fill="#5b6275">288</text>
+<text x="569.5" y="353" font-size="10" text-anchor="middle" fill="#5b6275">6 passes</text>
+<line x1="652.8" x2="652.8" y1="322" y2="326" stroke="#5b6275"/>
+<text x="652.8" y="339" font-size="11" text-anchor="middle" fill="#5b6275">336</text>
+<text x="652.8" y="353" font-size="10" text-anchor="middle" fill="#5b6275">7 passes</text>
+<line x1="736.0" x2="736.0" y1="322" y2="326" stroke="#5b6275"/>
+<text x="736.0" y="339" font-size="11" text-anchor="middle" fill="#5b6275">384</text>
+<text x="736.0" y="353" font-size="10" text-anchor="middle" fill="#5b6275">8 passes</text>
+<line x1="70" x2="736" y1="322" y2="322" stroke="#5b6275"/>
+<text x="403.0" y="374" font-size="12" text-anchor="middle" fill="#1f2433">optimizer update (256 answers each)</text>
+<text transform="translate(16 184.0) rotate(-90)" font-size="12" text-anchor="middle" fill="#1f2433">correct of 601</text>
+<path d="M70.0,279.5 L83.9,305.0 L97.8,271.0 L111.6,222.2 L125.5,249.8 L139.4,256.2 L153.2,266.8 L181.0,218.0 L208.8,213.7 L236.5,196.7 L264.2,190.4 L292.0,152.2 L319.8,156.4 L347.5,162.8 L375.2,179.8 L403.0,126.7 L430.8,124.6 L458.5,116.1 L486.2,99.1 L514.0,88.5 L541.8,105.4 L569.5,116.1 L597.2,80.0 L625.0,105.4 L652.8,77.8 L680.5,99.1 L708.2,60.9 L736.0,84.2" fill="none" stroke="#3d5afe" stroke-width="2.2" stroke-opacity="1.0" stroke-linejoin="round"/>
+<circle cx="70.0" cy="279.5" r="3.2" fill="#3d5afe"/>
+<circle cx="83.9" cy="305.0" r="3.2" fill="#3d5afe"/>
+<circle cx="97.8" cy="271.0" r="3.2" fill="#3d5afe"/>
+<circle cx="111.6" cy="222.2" r="3.2" fill="#3d5afe"/>
+<circle cx="125.5" cy="249.8" r="3.2" fill="#3d5afe"/>
+<circle cx="139.4" cy="256.2" r="3.2" fill="#3d5afe"/>
+<circle cx="153.2" cy="266.8" r="3.2" fill="#3d5afe"/>
+<circle cx="181.0" cy="218.0" r="3.2" fill="#3d5afe"/>
+<circle cx="208.8" cy="213.7" r="3.2" fill="#3d5afe"/>
+<circle cx="236.5" cy="196.7" r="3.2" fill="#3d5afe"/>
+<circle cx="264.2" cy="190.4" r="3.2" fill="#3d5afe"/>
+<circle cx="292.0" cy="152.2" r="3.2" fill="#3d5afe"/>
+<circle cx="319.8" cy="156.4" r="3.2" fill="#3d5afe"/>
+<circle cx="347.5" cy="162.8" r="3.2" fill="#3d5afe"/>
+<circle cx="375.2" cy="179.8" r="3.2" fill="#3d5afe"/>
+<circle cx="403.0" cy="126.7" r="3.2" fill="#3d5afe"/>
+<circle cx="430.8" cy="124.6" r="3.2" fill="#3d5afe"/>
+<circle cx="458.5" cy="116.1" r="3.2" fill="#3d5afe"/>
+<circle cx="486.2" cy="99.1" r="3.2" fill="#3d5afe"/>
+<circle cx="514.0" cy="88.5" r="3.2" fill="#3d5afe"/>
+<circle cx="541.8" cy="105.4" r="3.2" fill="#3d5afe"/>
+<circle cx="569.5" cy="116.1" r="3.2" fill="#3d5afe"/>
+<circle cx="597.2" cy="80.0" r="3.2" fill="#3d5afe"/>
+<circle cx="625.0" cy="105.4" r="3.2" fill="#3d5afe"/>
+<circle cx="652.8" cy="77.8" r="3.2" fill="#3d5afe"/>
+<circle cx="680.5" cy="99.1" r="3.2" fill="#3d5afe"/>
+<circle cx="708.2" cy="60.9" r="3.2" fill="#3d5afe"/>
+<circle cx="736.0" cy="84.2" r="3.2" fill="#3d5afe"/>
+<text x="174.1" y="304.8" font-size="11" text-anchor="start" fill="#5b6275" font-weight="bold">update 0 = base model: 350</text>
+<text x="708.2" y="51.9" font-size="11" text-anchor="end" fill="#1f2433" font-weight="bold">best 453</text>
+<text x="736.0" y="102.2" font-size="11" text-anchor="end" fill="#1f2433" font-weight="bold">442</text>
+</svg>
