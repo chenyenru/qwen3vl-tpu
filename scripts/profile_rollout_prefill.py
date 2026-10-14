@@ -160,8 +160,9 @@ def main():
     rows = 1 if sampler_lib.PREFILL_ONCE else generations
     target = (sampler_lib._scale_vision_target(caps, 1, generations)  # pylint: disable=protected-access
               if sampler_lib.PREFILL_ONCE else caps)
+    traced_variant = [v for v in variants if not v['padded']][-1]
     tracing = (args.trace_dir and rank == 0 and repeat == args.repeats - 1
-               and variant is variants[-1] and not variant['padded'])
+               and variant is traced_variant)
     if tracing:
       jax.profiler.start_trace(args.trace_dir)
     started = time.perf_counter()

@@ -144,20 +144,50 @@ exactly the difference from the per-row path with one extra empty padding
 window (62 of 64 first tokens equal): bf16 results depend on array shapes,
 and this stack's KV values already move that much with padding alone.
 
-### Next steps
+### Skip the padding window, larger Splash blocks
 
-What remains is still mostly that Splash kernel: in the prefill-once trace it
-is 24.4 s of 28.4 s of device time per TensorCore (2 windows), and the
-decoder's attention is another 2.6 s.
+After prefill-once the Splash kernel was still 24.4 s of 28.4 s of device
+time per TensorCore (2 windows), with the decoder's attention another 2.6 s.
+Two changes address it:
 
-- The padding window is computed as a full 39,296-patch window even when
-  empty; it never holds real patches, so skipping it would halve the vision
-  attention now that there is one image per prompt.
-- The kernel uses Splash's default 128-wide blocks at a head size of 72 for
-  39k-long windows; larger blocks are worth measuring.
-- Every chip of a host computes the whole window; splitting its queries over
-  the 4 chips would divide it by up to 4. The actor's vision tower is
-  likewise replicated across its 4 tensor-parallel chips.
+- **Skip the padding window.** `pad_vision_inputs` marks its grid as
+  structurally padded. The rollout's per-window attention then leaves out the
+  last window: in a padded grid that is always the padding window or an
+  empty fill window, never an image, and its outputs are discarded. Always
+  on; exact.
+- **Splash block sizes.** The kernel ran with Splash's default 128 × 128
+  blocks: 307 × 307 tiles per head for a 39,296-patch window, with 72-wide
+  heads. `performance.vision_splash_blocks` sets them, and windows are rounded
+  up to a multiple of both blocks (39,296 → 39,936 for 1,024).
+  `scripts/bench_vision_splash.py` timed one window and layer on one v5p
+  chip:
+
+| Blocks (q, kv, kv_compute) | 39,204-patch window | 4,096-patch window |
+| --- | --- | --- |
+| 128, 128, 128 (default) | 0.470 s (15 TFLOP/s) | 5.1 ms |
+| 256, 256, 256 | 0.140 s | 2.0 ms |
+| 512, 512, 512 | 0.055 s | 1.2 ms |
+| **1024, 1024, 512** (both configs) | **0.043 s (164 TFLOP/s)** | **1.1 ms** |
+| 1024, 2048, 512 | 0.042 s | 1.0 ms |
+| 2048, 2048, 1024 | out of on-chip memory | out of on-chip memory |
+
+On the real native prefill (prefill once, warm, every host; `scripts/profile_rollout_prefill.py --compare-vision 1024,1024,512`):
+
+| | Vision tower | Whole prefill | Against the row above |
+| --- | --- | --- | --- |
+| Full padding window | 25.1 s | 29.4 s | |
+| Skip it | 12.5 s | 16.8 s | bit-identical KV caches and log-probabilities |
+| Skip it, blocks 1024, 1024, 512 | 1.8 s | 6.1 s | first tokens 64 / 64 equal, log-probabilities within 0.09, KV differences at the bf16 level above |
+
+From the first profile to here, a native 8-row prefill went from 135 s to
+6.1 s per host.
+
+What is left is small: the dense vision layers, the decoder prefill and about
+1 s of host image processing. Further options are splitting each window over
+a host's 4 chips (every chip still computes all of it) and the same block
+sizes for the actor's vision attention, which also replicates the tower over
+its 4 tensor-parallel chips and still uses the 128 defaults in both
+directions.
 
 ## Smoke runs
 

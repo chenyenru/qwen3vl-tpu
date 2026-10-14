@@ -36,6 +36,8 @@ def main():
   parser.add_argument('--window', type=int, default=39296)
   parser.add_argument('--repeats', type=int, default=5)
   args = parser.parse_args()
+  if args.patches > args.window:
+    parser.error('--patches must not exceed --window (one image per window)')
   runtime_lib.initialize_jax(rollout_engine='vanilla')
   rank, count = jax.process_index(), jax.process_count()
   device = jax.local_devices()[0]

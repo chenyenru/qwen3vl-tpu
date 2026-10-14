@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 import dataclasses
 import functools
+import math
 import os
 from typing import Any, Optional
 
@@ -60,7 +61,7 @@ def parse_splash_blocks(text: str) -> tuple[int, int, int] | None:
 
 # Forward Splash block sizes of the rollout's per-window vision attention
 # (QWEN3VL_VISION_SPLASH_BLOCKS=block_q,block_kv,block_kv_compute; empty keeps
-# Splash's 128 defaults). Windows are rounded up to a multiple of the blocks.
+# Splash's 128 defaults). Windows are rounded up to a multiple of both blocks.
 VISION_SPLASH_BLOCKS = parse_splash_blocks(
     os.environ.get('QWEN3VL_VISION_SPLASH_BLOCKS', ''))
 # The rollout's per-window attention skips the structural padding window of
@@ -377,7 +378,7 @@ def _windowed_splash_vision_attention(
   ``skip_last_window`` (inputs from :func:`pad_vision_inputs`) leaves the
   last window out: there it is always the structural padding window or an
   empty fill window, never an image, so its patches just get zeros. With
-  ``blocks`` the slot is rounded up to a multiple of the larger Splash block.
+  ``blocks`` the slot is rounded up to a multiple of both Splash blocks.
   """
   if q.ndim != 3 or k.shape != q.shape or v.shape != q.shape:
     raise ValueError(
@@ -391,7 +392,7 @@ def _windowed_splash_vision_attention(
   if skip_last_window and cu_seqlens.shape[0] > 2:
     cu_seqlens = cu_seqlens[:-1]
   if blocks is not None:
-    unit = max(blocks[0], blocks[1])
+    unit = math.lcm(blocks[0], blocks[1])
     window = -(-window // unit) * unit
   starts = cu_seqlens[:-1]
   lengths = cu_seqlens[1:] - starts

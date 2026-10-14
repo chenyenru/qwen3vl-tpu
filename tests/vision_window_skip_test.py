@@ -72,8 +72,13 @@ def test_larger_blocks_round_the_window_up():
   attend = lambda **kw: np.asarray(vision._windowed_splash_vision_attention(
       q, k, v, jnp.asarray(cu), scale=DIM ** -0.5, window=256, interpret=True,
       skip_last_window=True, **kw))
-  default, blocked = attend(), attend(blocks=(384, 384, 128))  # slot 256 -> 384
-  np.testing.assert_allclose(blocked[:, :328], default[:, :328], rtol=2e-5, atol=2e-5)
+  default = attend()
+  # Slot 256 -> 384, and -> lcm(384, 256) = 768 for blocks that do not divide
+  # each other.
+  for blocks in ((384, 384, 128), (384, 256, 128)):
+    blocked = attend(blocks=blocks)
+    np.testing.assert_allclose(
+        blocked[:, :328], default[:, :328], rtol=2e-5, atol=2e-5)
 
 
 def test_block_parsing():
